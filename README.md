@@ -20,7 +20,7 @@ WASMshark brings high-throughput network forensics directly to your browser—co
 
 - **L2–L7, TLS, QUIC, PQC & JA4 Dissection:** Bounds-checked Blood WASM32 parsers for libpcap (`.pcap`) and PCAPNG (`.pcapng`) captures covering Ethernet, IPv4/IPv6, TCP/UDP, DNS, HTTP, QUIC, TLS records/handshakes, PQC posture classification, and JA4 fingerprinting (`src/`).
 - **3D Constellation & Waterfall Views:** Interactive Three.js WebGL2 visualisations for exploring host/ASN topology (`3D Constellation`) and time-ordered packet/flow sequences (`3D Waterfall`) (`web/src/viz3d/`).
-- **Virtualised Packet Inspector:** High-frame-rate virtualised packet list, hierarchical protocol tree, and hex/ASCII byte inspector (`web/src/components/inspector/`).
+- **Virtualised Packet Inspector:** High-frame-rate virtualised packet list with relative capture timestamps (`+0.000000s` from the first packet, with absolute timestamps on hover), hierarchical protocol tree, and hex/ASCII byte inspector (`web/src/components/inspector/`).
 - **Display Filter Bar:** Fast client-side expression filtering over protocol, IP, port, ASN, PQC posture, and packet metadata (`web/src/filter/`).
 - **Session Stream Follower:** Reassemble and inspect TCP/application payload streams across client and server directions (`web/src/components/stream/`).
 - **Offline ASN Lookup:** Built-in, zero-network IPv4/ASN prefix resolution for instant autonomous system attribution (`web/src/asn/`).
@@ -96,7 +96,7 @@ env -u BLOOD_DB blood --db .blood-db test
 
 ### Built-in Synthetic Sample Captures
 
-No capture file on hand? Load any of the deterministic synthetic captures built into [`web/src/samples/index.ts`](web/src/samples/index.ts) directly from the UI:
+No capture file on hand? Load any of the deterministic synthetic captures built into [`web/src/samples/index.ts`](web/src/samples/index.ts) directly from the hero intake stage (each sample card displays format, packet count, and protocol highlight pills):
 
 | Filename | Format | Highlights |
 | --- | --- | --- |

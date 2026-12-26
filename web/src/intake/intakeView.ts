@@ -67,6 +67,49 @@ function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.slice().buffer;
 }
 
+const HIGHLIGHT_PROTOCOL_PATTERN =
+  /\b(PQC|QUIC|TLS\s*1\.[0-3]|TLS|DNS|HTTP|TCP|UDP|ARP|ICMP)\b/gi;
+
+function extractHighlightPills(
+  highlights: readonly string[],
+  maxPills = 4,
+): string[] {
+  const pills: string[] = [];
+  const seen = new Set<string>();
+
+  const addPill = (label: string): void => {
+    const normalized = label.trim().replace(/\s+/g, ' ');
+    if (normalized.length === 0) {
+      return;
+    }
+    const key = normalized.toUpperCase();
+    if (seen.has(key) || pills.length >= maxPills) {
+      return;
+    }
+    seen.add(key);
+    pills.push(normalized);
+  };
+
+  for (const highlight of highlights) {
+    if (pills.length >= maxPills) {
+      break;
+    }
+    const matches = highlight.match(HIGHLIGHT_PROTOCOL_PATTERN);
+    if (matches && matches.length > 0) {
+      for (const match of matches) {
+        addPill(match.toUpperCase());
+      }
+      continue;
+    }
+    const trimmed = highlight.trim();
+    if (trimmed.length > 0) {
+      addPill(trimmed.length <= 24 ? trimmed : `${trimmed.slice(0, 21)}...`);
+    }
+  }
+
+  return pills;
+}
+
 function createSummaryRow(
   doc: Document,
   label: string,
@@ -111,6 +154,10 @@ export function createIntakeView(
   dropZone.setAttribute('aria-label', 'Packet capture drop zone');
   dropZone.tabIndex = 0;
 
+  const radarRing = doc.createElement('div');
+  radarRing.className = 'drop-zone-radar';
+  radarRing.setAttribute('aria-hidden', 'true');
+
   const dropTitle = doc.createElement('p');
   dropTitle.className = 'drop-zone-title';
   dropTitle.textContent = 'Drop a .pcap or .pcapng capture file here';
@@ -131,7 +178,7 @@ export function createIntakeView(
   fileInput.setAttribute('aria-label', 'Choose a .pcap or .pcapng file');
 
   fileLabel.append(fileInput);
-  dropZone.append(dropTitle, dropHint, fileLabel);
+  dropZone.append(radarRing, dropTitle, dropHint, fileLabel);
 
   // One-click sample buttons
   const samplesSection = doc.createElement('div');
@@ -160,8 +207,29 @@ export function createIntakeView(
     nameSpan.textContent = sample.name;
 
     const metaSpan = doc.createElement('span');
-    metaSpan.className = 'sample-meta';
-    metaSpan.textContent = sample.format.toUpperCase();
+    metaSpan.className = 'sample-meta sample-pills';
+
+    const formatPill = doc.createElement('span');
+    formatPill.className = 'sample-pill sample-pill--format';
+    formatPill.textContent = sample.format.toUpperCase();
+    metaSpan.append(formatPill);
+
+    if (sample.packetCount !== undefined) {
+      const countPill = doc.createElement('span');
+      countPill.className = 'sample-pill sample-pill--count';
+      const plural = sample.packetCount === 1 ? 'packet' : 'packets';
+      countPill.textContent = `${sample.packetCount} ${plural}`;
+      metaSpan.append(countPill);
+    }
+
+    if (sample.highlights && sample.highlights.length > 0) {
+      for (const label of extractHighlightPills(sample.highlights)) {
+        const highlightPill = doc.createElement('span');
+        highlightPill.className = 'sample-pill sample-pill--highlight';
+        highlightPill.textContent = label;
+        metaSpan.append(highlightPill);
+      }
+    }
 
     const descSpan = doc.createElement('span');
     descSpan.className = 'sample-desc';
