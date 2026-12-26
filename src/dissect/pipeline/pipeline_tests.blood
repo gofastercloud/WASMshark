@@ -1,0 +1,297 @@
+namespace wasmshark.dissect.pipeline
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+}
+
+priv fn push_eth_header(mut buf: std.bytes.Bytes, ethertype: u16) {
+    // dst MAC
+    buf.push_bytes(b"\x00\x11\x22\x33\x44\x55")
+    // src MAC
+    buf.push_bytes(b"\x66\x77\x88\x99\xAA\xBB")
+    buf.push_u16_be(ethertype)
+}
+
+priv fn push_ipv4_header(mut buf: std.bytes.Bytes, total_len: u16, proto: u8) {
+    buf.push_byte(0x45) // version=4, ihl=5
+    buf.push_byte(0x00) // DSCP/ECN
+    buf.push_u16_be(total_len)
+    buf.push_u16_be(0x1234) // identification
+    buf.push_u16_be(0x4000) // DF
+    buf.push_byte(64) // TTL
+    buf.push_byte(proto)
+    buf.push_u16_be(0x0000) // checksum
+    // src 10.0.0.1, dst 10.0.0.2
+    buf.push_bytes(b"\x0A\x00\x00\x01")
+    buf.push_bytes(b"\x0A\x00\x00\x02")
+}
+
+priv fn push_ipv6_header(mut buf: std.bytes.Bytes, payload_len: u16, next_hdr: u8) {
+    buf.push_u32_be(0x6000_0000) // version=6
+    buf.push_u16_be(payload_len)
+    buf.push_byte(next_hdr)
+    buf.push_byte(64) // hop limit
+    // src ::1
+    buf.push_u64_be(0)
+    buf.push_u64_be(1)
+    // dst ::2
+    buf.push_u64_be(0)
+    buf.push_u64_be(2)
+}
+
+priv fn push_udp_header(mut buf: std.bytes.Bytes, src_port: u16, dst_port: u16, payload_len: u16) {
+    buf.push_u16_be(src_port)
+    buf.push_u16_be(dst_port)
+    buf.push_u16_be(8 + payload_len)
+    buf.push_u16_be(0)
+}
+
+priv fn push_tcp_header(
+    mut buf: std.bytes.Bytes,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+) {
+    buf.push_u16_be(src_port)
+    buf.push_u16_be(dst_port)
+    buf.push_u32_be(seq)
+    buf.push_u32_be(ack)
+    buf.push_byte(0x50) // data_offset = 5
+    buf.push_byte(flags)
+    buf.push_u16_be(65535)
+    buf.push_u16_be(0)
+    buf.push_u16_be(0)
+}
+
+test "pipeline end-to-end Ethernet + VLAN -> IPv4 -> UDP -> DNS + session tracking" {
+    let dns = std.bytes.Bytes.new()
+    dns.push_u16_be(0xBEEF) // ID
+    dns.push_u16_be(0x0100) // standard query RD=1
+    dns.push_u16_be(1) // QDCOUNT
+    dns.push_u16_be(0)
+    dns.push_u16_be(0)
+    dns.push_u16_be(0)
+    // QNAME: example.com
+    dns.push_byte(7)
+    dns.push_bytes(b"example")
+    dns.push_byte(3)
+    dns.push_bytes(b"com")
+    dns.push_byte(0)
+    dns.push_u16_be(1) // TYPE A
+    dns.push_u16_be(1) // CLASS IN
+
+    let frame = std.bytes.Bytes.new()
+    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_VLAN)
+    // VLAN 100 -> IPv4
+    frame.push_u16_be(100)
+    frame.push_u16_be(wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
+    let dns_len = dns.len().to_u16()
+    push_ipv4_header(mut frame, 20 + 8 + dns_len, wasmshark.dissect.l2l3.IP_PROTO_UDP)
+    push_udp_header(mut frame, 53535, 53, dns_len)
+    frame.push_bytes(dns.view_of())
+
+    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let summary = dissect_packet(
+        frame.view_of(),
+        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        1_000_000,
+        mut tracker,
+    )
+
+    assert summary.diagnostics.is_empty()
+    let .Some(link) = summary.link else {
+        assert false
+        return
+    }
+    assert link.vlan_count == 1
+    assert link.ethertype == wasmshark.dissect.l2l3.ETHERTYPE_IPV4
+
+    assert summary.network is .Ipv4(_)
+    assert summary.transport is .Udp(_)
+    let .Some(flow) = summary.flow else {
+        assert false
+        return
+    }
+    assert flow.direction == .InitiatorToResponder
+    assert tracker.len() == 1
+
+    let .Dns(dns_msg) = summary.app else {
+        assert false
+        return
+    }
+    assert dns_msg.header.id == 0xBEEF
+    assert dns_msg.questions.len() == 1
+    assert dns_msg.questions[0].qname == "example.com"
+}
+
+test "pipeline end-to-end IPv6 -> UDP -> QUIC Initial + session tracking" {
+    let quic = std.bytes.Bytes.new()
+    quic.push_byte(0xC3) // Long header Initial
+    quic.push_u32_be(wasmshark.dissect.quic.QUIC_VERSION_1)
+    quic.push_byte(4)
+    quic.push_bytes(b"\x11\x22\x33\x44") // DCID
+    quic.push_byte(2)
+    quic.push_bytes(b"\xAA\xBB") // SCID
+    quic.push_byte(0) // token len
+    quic.push_byte(4) // payload len
+    quic.push_bytes(b"\x01\x02\x03\x04")
+
+    let quic_len = quic.len().to_u16()
+    let frame = std.bytes.Bytes.new()
+    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV6)
+    push_ipv6_header(mut frame, 8 + quic_len, wasmshark.dissect.l2l3.IP_PROTO_UDP)
+    push_udp_header(mut frame, 49152, 443, quic_len)
+    frame.push_bytes(quic.view_of())
+
+    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let summary = dissect_packet(
+        frame.view_of(),
+        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        2_000_000,
+        mut tracker,
+    )
+
+    assert summary.diagnostics.is_empty()
+    assert summary.network is .Ipv6(_)
+    assert summary.transport is .Udp(_)
+    assert summary.flow.is_some()
+    let .Quic(qhdr) = summary.app else {
+        assert false
+        return
+    }
+    assert qhdr.packet_type == .Initial
+    assert qhdr.dcid.len() == 4
+    assert qhdr.scid.len() == 2
+    assert qhdr.payload_len == 4
+}
+
+test "pipeline end-to-end IPv4 -> TCP -> HTTP/1.1 + bidirectional session" {
+    let http_req = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let frame = std.bytes.Bytes.new()
+    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
+    push_ipv4_header(mut frame, 20 + 20 + http_req.len().to_u16(), wasmshark.dissect.l2l3.IP_PROTO_TCP)
+    push_tcp_header(mut frame, 50000, 80, 100, 1, 0x18) // PSH+ACK
+    frame.push_bytes(http_req)
+
+    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let summary = dissect_packet(
+        frame.view_of(),
+        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        10_000,
+        mut tracker,
+    )
+
+    assert summary.diagnostics.is_empty()
+    assert summary.network is .Ipv4(_)
+    assert summary.transport is .Tcp(_)
+    let .Http1(msg) = summary.app else {
+        assert false
+        return
+    }
+    assert msg.method == .Some("GET")
+    assert msg.target == .Some("/index.html")
+    assert tracker.len() == 1
+}
+
+test "pipeline end-to-end IPv4 -> ICMP Echo Request" {
+    let frame = std.bytes.Bytes.new()
+    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
+    push_ipv4_header(mut frame, 20 + 8, wasmshark.dissect.l2l3.IP_PROTO_ICMP)
+    frame.push_byte(8) // Echo Request
+    frame.push_byte(0)
+    frame.push_u16_be(0x1234)
+    frame.push_u16_be(0x0001) // id
+    frame.push_u16_be(0x0002) // seq
+
+    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let summary = dissect_packet(
+        frame.view_of(),
+        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        500,
+        mut tracker,
+    )
+    assert summary.diagnostics.is_empty()
+    let .Icmp(icmp) = summary.transport else {
+        assert false
+        return
+    }
+    assert icmp.icmp_type == 8
+    assert icmp.echo.is_some()
+}
+
+test "pipeline partial-dissection resilience preserves L2-L4 when L7 is truncated" {
+    // Valid Ethernet + IPv4 + UDP(53), but truncated DNS payload (only 4 bytes)
+    let bad_dns = b"\x12\x34\x01\x00"
+    let frame = std.bytes.Bytes.new()
+    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
+    push_ipv4_header(mut frame, 20 + 8 + 4, wasmshark.dissect.l2l3.IP_PROTO_UDP)
+    push_udp_header(mut frame, 12345, 53, 4)
+    frame.push_bytes(bad_dns)
+
+    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let summary = dissect_packet(
+        frame.view_of(),
+        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        999,
+        mut tracker,
+    )
+
+    assert summary.link.is_some()
+    assert summary.network is .Ipv4(_)
+    assert summary.transport is .Udp(_)
+    assert summary.flow.is_some()
+    assert summary.app is .None
+    assert summary.diagnostics.len() == 1
+    assert summary.diagnostics[0].layer == .Application
+    assert summary.diagnostics[0].kind == .Truncated
+}
+
+test "pipeline partial-dissection resilience preserves L2-L3 when L4 TCP is truncated" {
+    // Valid Ethernet + IPv4, but only 8 bytes of TCP header
+    let frame = std.bytes.Bytes.new()
+    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
+    push_ipv4_header(mut frame, 20 + 8, wasmshark.dissect.l2l3.IP_PROTO_TCP)
+    frame.push_bytes(b"\x00\x50\x01\xBB\x00\x00\x00\x01")
+
+    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let summary = dissect_packet(
+        frame.view_of(),
+        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        100,
+        mut tracker,
+    )
+
+    assert summary.link.is_some()
+    assert summary.network is .Ipv4(_)
+    assert summary.transport is .None
+    assert summary.flow.is_none()
+    assert summary.diagnostics.len() == 1
+    assert summary.diagnostics[0].layer == .Transport
+    assert summary.diagnostics[0].kind == .Truncated
+}
+
+test "pipeline zero-panic on empty and out-of-bounds PacketMeta" {
+    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let empty_summary = dissect_packet(b"", wasmshark.dissect.l2l3.LINKTYPE_ETHERNET, 0, mut tracker)
+    assert empty_summary.link.is_none()
+    assert empty_summary.diagnostics.len() == 1
+    assert empty_summary.diagnostics[0].layer == .Link
+    assert empty_summary.diagnostics[0].kind == .Truncated
+
+    let bad_meta = wasmshark.types.PacketMeta {
+        index: 0,
+        ts_sec: 1,
+        ts_nsec: 0,
+        cap_len: 100,
+        orig_len: 100,
+        data_offset: 10,
+        link_type: wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        interface_id: 0,
+    }
+    let oob_summary = dissect_packet_meta(bad_meta, b"\x00\x01\x02", mut tracker)
+    assert oob_summary.link.is_none()
+    assert oob_summary.diagnostics.len() == 1
+    assert oob_summary.diagnostics[0].kind == .Truncated
+}
