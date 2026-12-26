@@ -35,19 +35,21 @@ WASMshark is designed for local, client-side packet inspection with minimal exte
 
 ### 2. Strict Content Security Policy (CSP)
 
-A strict CSP is enforced in both `web/index.html` (`<meta http-equiv="Content-Security-Policy">`) and `web/vite.config.ts` (`CSP_POLICY` for `server` and `preview` headers), and verified in sync by `web/src/csp.test.ts`:
+A strict Content Security Policy is enforced in both [`web/index.html`](web/index.html) (`<meta http-equiv="Content-Security-Policy">`) and [`web/vite.config.ts`](web/vite.config.ts) (`CSP_POLICY` for `server` and `preview` headers), verified in sync by [`web/src/csp.test.ts`](web/src/csp.test.ts):
 
-- `default-src 'self'`
-- `script-src 'self' 'wasm-unsafe-eval'`
-- `worker-src 'self' blob:` (required for Web Workers and ONNX WASM worker threads)
-- `connect-src 'self' https://huggingface.co https://*.hf.co https://cas-bridge.xethub.hf.co`
-- `img-src 'self' data:`
-- `style-src 'self'`
-- `object-src 'none'`
-- `base-uri 'none'`
-- `form-action 'none'`
+| Directive | Value | Purpose |
+| --- | --- | --- |
+| `default-src` | `'self'` | Restrict all resource loading to same-origin by default |
+| `script-src` | `'self' 'wasm-unsafe-eval'` | Allow same-origin scripts and WebAssembly compilation (no `'unsafe-inline'` or `'unsafe-eval'`) |
+| `worker-src` | `'self' blob:` | Allow dedicated Web Workers and ONNX WASM worker threads |
+| `connect-src` | `'self' https://huggingface.co https://*.hf.co https://cas-bridge.xethub.hf.co` | Restrict outbound requests solely to opt-in Hugging Face model weight downloads |
+| `img-src` | `'self' data:` | Allow same-origin images and inline SVG/data URLs |
+| `style-src` | `'self'` | Allow only same-origin stylesheets |
+| `object-src` | `'none'` | Block legacy plugins (`<object>`, `<embed>`) |
+| `base-uri` | `'none'` | Prevent `<base>` tag injection |
+| `form-action` | `'none'` | Disallow form submissions |
 
-Unsafe directives (`'unsafe-inline'`, `'unsafe-eval'`) and wildcard sources (`*`, `https:`, `http:`) are disallowed.
+Unsafe directives (`'unsafe-inline'`, `'unsafe-eval'`) and wildcard sources (`*`, `https:`, `http:`) are disallowed. No capture telemetry or uploads occur—`.pcap`/`.pcapng` bytes never leave the browser.
 
 ### 3. Opt-In Local AI Model Weights
 
@@ -60,5 +62,5 @@ Unsafe directives (`'unsafe-inline'`, `'unsafe-eval'`) and wildcard sources (`*`
 
 ### 4. Untrusted `.pcap` / `.pcapng` Parser Hardening
 
-- Client-side intake validation (`web/src/intake/validate.ts`) checks file extensions (`.pcap`, `.pcapng`), enforces a default maximum capture size (`DEFAULT_MAX_CAPTURE_BYTES = 100 MiB`), and sniffs libpcap / PCAPNG Section Header Block magic bytes before dissection.
+- Client-side intake validation (`web/src/intake/validate.ts`) checks file extensions (`.pcap`, `.pcapng`), enforces a default maximum capture size (`DEFAULT_MAX_CAPTURE_BYTES = 512 MiB`), and sniffs libpcap / PCAPNG Section Header Block magic bytes before dissection.
 - Packet and protocol dissection runs in Blood compiled to `wasm32` (`src/`) inside a WebAssembly linear-memory sandbox with bounds-checked cursor parsing, isolating malformed capture inputs from the host OS and browser UI thread.
