@@ -1,0 +1,299 @@
+namespace wasmshark.tls
+
+/// Transport protocol indicator for JA4/JA4S fingerprinting.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Ja4Transport {
+    Tcp
+    Quic
+    Dtls
+}
+
+/// Complete JA4 client fingerprint with component breakdown.
+@derive(Eq, Show, std.Json)
+pub struct Ja4Fingerprint {
+    pub fingerprint: str,
+    pub ja4_a: str,
+    pub ja4_b: str,
+    pub ja4_c: str,
+    pub ja4_b_raw: str,
+    pub ja4_c_raw: str,
+}
+
+/// Complete JA4S server fingerprint with component breakdown.
+@derive(Eq, Show, std.Json)
+pub struct Ja4sFingerprint {
+    pub fingerprint: str,
+    pub ja4s_a: str,
+    pub ja4s_b: str,
+    pub ja4s_c: str,
+    pub ja4s_c_raw: str,
+}
+
+/// Returns `true` when `val` is an RFC 8701 GREASE codepoint (`0x?A?A`).
+pub fn is_grease(val: u16) -> bool {
+    let hi = val >> 8
+    let lo = val & 0x00FF
+    hi == lo && (lo & 0x0F) == 0x0A
+}
+
+priv fn transport_char(transport: Ja4Transport) -> str {
+    match transport {
+        .Tcp => "t",
+        .Quic => "q",
+        .Dtls => "d",
+    }
+}
+
+priv fn map_tls_version(raw: u16) -> str {
+    if raw == 0x0304 { return "13" }
+    if raw == 0x0303 { return "12" }
+    if raw == 0x0302 { return "11" }
+    if raw == 0x0301 { return "10" }
+    if raw == 0x0300 { return "s3" }
+    if raw == 0x0002 { return "s2" }
+    if raw == 0xFEFF { return "d1" }
+    if raw == 0xFEFD { return "d2" }
+    if raw == 0xFEFC { return "d3" }
+    "00"
+}
+
+priv fn resolve_client_version(ch: ClientHello) -> u16 {
+    let best: u16 = 0
+    let found = false
+    for v in ch.extensions.supported_versions {
+        if !is_grease(v) {
+            if !found || v > best {
+                best = v
+                found = true
+            }
+        }
+    }
+    if found {
+        return best
+    }
+    ch.legacy_version_raw
+}
+
+priv fn resolve_server_version(sh: ServerHello) -> u16 {
+    let best: u16 = 0
+    let found = false
+    for v in sh.extensions.supported_versions {
+        if !is_grease(v) {
+            if !found || v > best {
+                best = v
+                found = true
+            }
+        }
+    }
+    if found {
+        return best
+    }
+    sh.legacy_version_raw
+}
+
+priv fn ascii_bytes_to_str(b: std.bytes.Bytes, fallback: str) -> str {
+    b.to_str() catch { std.Malformed => fallback }
+}
+
+priv fn format_two_digit_capped(count: u64) -> str {
+    let capped = if count > 99 { 99 } else { count }
+    let d0 = (capped / 10).to_u8() + 48
+    let d1 = (capped % 10).to_u8() + 48
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_byte(d0)
+    b.push_byte(d1)
+    ascii_bytes_to_str(b, "00")
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 {
+        n + 48
+    } else {
+        (n - 10) + 97
+    }
+}
+
+priv fn push_u16_hex_lower(mut b: std.bytes.Bytes, val: u16) {
+    b.push_byte(hex_nibble(((val >> 12) & 0x0F).to_u8()))
+    b.push_byte(hex_nibble(((val >> 8) & 0x0F).to_u8()))
+    b.push_byte(hex_nibble(((val >> 4) & 0x0F).to_u8()))
+    b.push_byte(hex_nibble((val & 0x0F).to_u8()))
+}
+
+priv fn format_u16_hex4(val: u16) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    push_u16_hex_lower(mut b, val)
+    ascii_bytes_to_str(b, "0000")
+}
+
+priv fn format_u16_csv(vals: [u16]) -> str {
+    if vals.is_empty() {
+        return ""
+    }
+    let parts: Vec<str> = Vec.with_capacity(vals.len())
+    for v in vals {
+        parts.push(format_u16_hex4(v))
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn sha256_prefix12(input: str) -> str {
+    if input.is_empty() {
+        return "000000000000"
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(input))
+    let b = std.bytes.Bytes.with_capacity(12)
+    for i in 0..6 {
+        let byte = digest[i]
+        b.push_byte(hex_nibble((byte >> 4) & 0x0F))
+        b.push_byte(hex_nibble(byte & 0x0F))
+    }
+    ascii_bytes_to_str(b, "000000000000")
+}
+
+priv fn is_ascii_alnum(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) ||
+        (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122)
+}
+
+priv fn format_alpn_pair(alpn_list: [str]) -> str {
+    if alpn_list.is_empty() {
+        return "00"
+    }
+    let first_proto = alpn_list[0]
+    let len = first_proto.len()
+    if len == 0 {
+        return "00"
+    }
+    let c0 = first_proto.byte(0)
+    let c1 = first_proto.byte(len - 1)
+    if is_ascii_alnum(c0) && is_ascii_alnum(c1) {
+        let b = std.bytes.Bytes.with_capacity(2)
+        b.push_byte(c0)
+        b.push_byte(c1)
+        return ascii_bytes_to_str(b, "00")
+    }
+    // Non-alphanumeric ALPN endpoints fall back to hex nibbles per JA4 spec.
+    let b = std.bytes.Bytes.with_capacity(2)
+    if is_ascii_alnum(c0) {
+        b.push_byte(c0)
+    } else {
+        b.push_byte(hex_nibble((c0 >> 4) & 0x0F))
+    }
+    if is_ascii_alnum(c1) {
+        b.push_byte(c1)
+    } else {
+        b.push_byte(hex_nibble(c1 & 0x0F))
+    }
+    ascii_bytes_to_str(b, "00")
+}
+
+priv fn count_non_grease(vals: [u16]) -> u64 {
+    let count: u64 = 0
+    for v in vals {
+        if !is_grease(v) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn filter_non_grease(vals: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for v in vals {
+        if !is_grease(v) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Computes the deterministic FoxIO JA4 client fingerprint for a parsed `ClientHello`.
+pub fn compute_ja4(ch: ClientHello, transport: Ja4Transport) -> Ja4Fingerprint {
+    let proto = transport_char(transport)
+    let ver = map_tls_version(resolve_client_version(ch))
+    let sni_ind = if ch.extensions.sni.is_empty() { "i" } else { "d" }
+    let cipher_count = format_two_digit_capped(count_non_grease(ch.cipher_suites))
+    let ext_count = format_two_digit_capped(count_non_grease(ch.extensions.raw_extension_ids))
+    let alpn_pair = format_alpn_pair(ch.extensions.alpn)
+
+    let ja4_a = "${proto}${ver}${sni_ind}${cipher_count}${ext_count}${alpn_pair}"
+
+    let ciphers = filter_non_grease(ch.cipher_suites)
+    ciphers.sort()
+    let ja4_b_raw = format_u16_csv(ciphers)
+    let ja4_b = sha256_prefix12(ja4_b_raw)
+
+    let exts: Vec<u16> = []
+    for ext_id in ch.extensions.raw_extension_ids {
+        if !is_grease(ext_id) && ext_id != EXT_SERVER_NAME && ext_id != EXT_ALPN {
+            exts.push(ext_id)
+        }
+    }
+    exts.sort()
+    let exts_csv = format_u16_csv(exts)
+    let sig_algs = filter_non_grease(ch.extensions.signature_algorithms)
+    let sig_csv = format_u16_csv(sig_algs)
+
+    let ja4_c_raw = if !sig_csv.is_empty() {
+        "${exts_csv}_${sig_csv}"
+    } else {
+        exts_csv
+    }
+    let ja4_c = sha256_prefix12(ja4_c_raw)
+    let fingerprint = "${ja4_a}_${ja4_b}_${ja4_c}"
+
+    Ja4Fingerprint {
+        fingerprint,
+        ja4_a,
+        ja4_b,
+        ja4_c,
+        ja4_b_raw,
+        ja4_c_raw,
+    }
+}
+
+/// Computes the canonical JA4 fingerprint string (`{JA4_a}_{JA4_b}_{JA4_c}`).
+pub fn compute_ja4_str(ch: ClientHello, transport: Ja4Transport) -> str {
+    compute_ja4(ch, transport).fingerprint
+}
+
+/// Computes the deterministic FoxIO JA4S server fingerprint for a parsed `ServerHello`.
+pub fn compute_ja4s(sh: ServerHello, transport: Ja4Transport) -> Ja4sFingerprint {
+    compute_ja4s_with_alpn(sh, transport, sh.extensions.alpn)
+}
+
+/// Computes JA4S using an explicit ALPN list (e.g. from TLS 1.3 `EncryptedExtensions`).
+pub fn compute_ja4s_with_alpn(
+    sh: ServerHello,
+    transport: Ja4Transport,
+    alpn: [str],
+) -> Ja4sFingerprint {
+    let proto = transport_char(transport)
+    let ver = map_tls_version(resolve_server_version(sh))
+    let ext_count = format_two_digit_capped(count_non_grease(sh.extensions.raw_extension_ids))
+    let alpn_pair = format_alpn_pair(alpn)
+
+    let ja4s_a = "${proto}${ver}${ext_count}${alpn_pair}"
+    let ja4s_b = format_u16_hex4(sh.cipher_suite)
+
+    // JA4S preserves ServerHello extension wire order (no sorting, no SNI/ALPN exclusion).
+    let exts = filter_non_grease(sh.extensions.raw_extension_ids)
+    let ja4s_c_raw = format_u16_csv(exts)
+    let ja4s_c = sha256_prefix12(ja4s_c_raw)
+    let fingerprint = "${ja4s_a}_${ja4s_b}_${ja4s_c}"
+
+    Ja4sFingerprint {
+        fingerprint,
+        ja4s_a,
+        ja4s_b,
+        ja4s_c,
+        ja4s_c_raw,
+    }
+}
+
+/// Computes the canonical JA4S fingerprint string (`{JA4S_a}_{JA4S_b}_{JA4S_c}`).
+pub fn compute_ja4s_str(sh: ServerHello, transport: Ja4Transport) -> str {
+    compute_ja4s(sh, transport).fingerprint
+}

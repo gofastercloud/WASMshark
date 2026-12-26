@@ -1,0 +1,326 @@
+namespace wasmshark.tls
+
+/// Unified TLS/QUIC dissection, JA4/JA4S fingerprinting, and PQC posture result.
+@derive(Eq, Show, std.Json)
+pub struct TlsDissectionResult {
+    pub transport: Ja4Transport,
+    pub records: Vec<TlsRecord>,
+    pub handshakes: Vec<TlsHandshake>,
+    pub client_hello: Option<ClientHello>,
+    pub server_hello: Option<ServerHello>,
+    pub hello_retry_request: Option<HelloRetryRequest>,
+    pub encrypted_extensions: Option<EncryptedExtensions>,
+    pub certificates: Vec<X509Certificate>,
+    pub ja4: Option<Ja4Fingerprint>,
+    pub ja4s: Option<Ja4sFingerprint>,
+    pub posture: PostureReport,
+}
+
+/// Summary of JA4/JA4S fingerprints and PQC posture for pre-parsed handshake messages.
+@derive(Eq, Show, std.Json)
+pub struct TlsSessionAnalysis {
+    pub transport: Ja4Transport,
+    pub ja4: Option<Ja4Fingerprint>,
+    pub ja4s: Option<Ja4sFingerprint>,
+    pub posture: PostureReport,
+}
+
+/// Unified L2-L7 pipeline summary augmented with optional TLS/QUIC dissection.
+pub struct PipelineTlsSummary {
+    pub packet: wasmshark.dissect.pipeline.PacketSummary,
+    pub tls: Option<TlsDissectionResult>,
+}
+
+priv fn is_tls13_negotiated(sh: Option<ServerHello>, transport: Ja4Transport) -> bool {
+    if transport == .Quic {
+        return true
+    }
+    if sh is .Some(s) {
+        for v in s.extensions.supported_versions {
+            if v == TLS_VERSION_1_3 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Analyzes pre-parsed handshake messages and certificates for JA4/JA4S and PQC posture.
+pub fn analyze_session(
+    client_hello: Option<ClientHello>,
+    server_hello: Option<ServerHello>,
+    certificates: Vec<X509Certificate>,
+    transport: Ja4Transport,
+    now_unix_seconds: i64,
+) -> TlsSessionAnalysis {
+    let ja4: Option<Ja4Fingerprint> = if client_hello is .Some(ch) {
+        .Some(compute_ja4(ch, transport))
+    } else {
+        .None
+    }
+    let ja4s: Option<Ja4sFingerprint> = if server_hello is .Some(sh) {
+        .Some(compute_ja4s(sh, transport))
+    } else {
+        .None
+    }
+    let posture = classify_quantum_posture(SessionInput {
+        client_hello: client_hello.clone(),
+        server_hello: server_hello.clone(),
+        certificates: certificates.clone(),
+        is_quic: transport == .Quic,
+        now_unix_seconds,
+    })
+    TlsSessionAnalysis {
+        transport,
+        ja4,
+        ja4s,
+        posture,
+    }
+}
+
+priv fn build_dissection_result(
+    move records: Vec<TlsRecord>,
+    move handshakes: Vec<TlsHandshake>,
+    transport: Ja4Transport,
+    now_unix_seconds: i64,
+) -> TlsDissectionResult fails { X509Error } {
+    let client_hello: Option<ClientHello> = .None
+    let server_hello: Option<ServerHello> = .None
+    let hello_retry_request: Option<HelloRetryRequest> = .None
+    let encrypted_extensions: Option<EncryptedExtensions> = .None
+    let cert_raw_bodies: Vec<Vec<u8>> = []
+
+    for i in 0..handshakes.len() {
+        match handshakes[i] {
+            .ClientHello(ch) => {
+                if client_hello.is_none() {
+                    client_hello = .Some(ch.clone())
+                }
+            }
+            .ServerHello(sh) => {
+                if server_hello.is_none() {
+                    server_hello = .Some(sh.clone())
+                }
+            }
+            .HelloRetryRequest(hrr) => {
+                if hello_retry_request.is_none() {
+                    hello_retry_request = .Some(hrr.clone())
+                }
+            }
+            .EncryptedExtensions(ee) => {
+                if encrypted_extensions.is_none() {
+                    encrypted_extensions = .Some(ee.clone())
+                }
+            }
+            .Other { msg_type, length: _, raw } => {
+                if msg_type == HANDSHAKE_CERTIFICATE {
+                    cert_raw_bodies.push(raw.clone())
+                }
+            }
+        }
+    }
+
+    let certificates: Vec<X509Certificate> = []
+    let tls13 = is_tls13_negotiated(server_hello, transport)
+    for body in cert_raw_bodies {
+        let cert_msg = parse_certificate_body(body, tls13)?
+        for c in cert_msg.certificates {
+            certificates.push(c.clone())
+        }
+    }
+
+    let ja4: Option<Ja4Fingerprint> = if client_hello is .Some(ch) {
+        .Some(compute_ja4(ch, transport))
+    } else {
+        .None
+    }
+
+    let ja4s: Option<Ja4sFingerprint> = if server_hello is .Some(sh) {
+        let use_ee_alpn = if sh.extensions.alpn.is_empty() {
+            if encrypted_extensions is .Some(ee) {
+                !ee.extensions.alpn.is_empty()
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if use_ee_alpn {
+            if encrypted_extensions is .Some(ee) {
+                .Some(compute_ja4s_with_alpn(sh, transport, ee.extensions.alpn))
+            } else {
+                .Some(compute_ja4s(sh, transport))
+            }
+        } else {
+            .Some(compute_ja4s(sh, transport))
+        }
+    } else {
+        .None
+    }
+
+    let posture = classify_quantum_posture(SessionInput {
+        client_hello: client_hello.clone(),
+        server_hello: server_hello.clone(),
+        certificates: certificates.clone(),
+        is_quic: transport == .Quic,
+        now_unix_seconds,
+    })
+
+    TlsDissectionResult {
+        transport,
+        records,
+        handshakes,
+        client_hello,
+        server_hello,
+        hello_retry_request,
+        encrypted_extensions,
+        certificates,
+        ja4,
+        ja4s,
+        posture,
+    }
+}
+
+/// Dissects a raw TLS-over-TCP record stream into records, handshakes, JA4/JA4S, and PQC posture.
+pub fn dissect_tls_stream(
+    data: [u8],
+    now_unix_seconds: i64,
+) -> TlsDissectionResult fails { TlsParseError, X509Error } {
+    let records = parse_records(data)?
+    let hs_buf = std.bytes.Bytes.new()
+    for i in 0..records.len() {
+        // Once ChangeCipherSpec is seen, subsequent Handshake records (e.g., TLS 1.2
+        // encrypted Finished) are ciphertext and must not be fed to parse_handshakes.
+        if records[i].content_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC {
+            break
+        }
+        if records[i].content_type == CONTENT_TYPE_HANDSHAKE {
+            hs_buf.push_bytes(records[i].payload)
+        }
+    }
+    let handshakes: Vec<TlsHandshake> = if !hs_buf.is_empty() {
+        parse_handshakes(hs_buf.view_of())?
+    } else {
+        []
+    }
+    build_dissection_result(move records, move handshakes, .Tcp, now_unix_seconds)?
+}
+
+/// Dissects an unprotected QUIC Initial packet into TLS handshakes, JA4, and PQC posture.
+pub fn dissect_quic_initial(
+    packet_bytes: [u8],
+    now_unix_seconds: i64,
+) -> TlsDissectionResult fails { QuicError, TlsParseError, X509Error } {
+    let pkt = parse_initial_packet(packet_bytes)?
+    let frames = parse_crypto_frames(pkt.payload)?
+    let handshakes = parse_quic_crypto_handshakes(frames)?
+    build_dissection_result([], move handshakes, .Quic, now_unix_seconds)?
+}
+
+priv fn extract_l7_slice(
+    data: [u8],
+    summary: wasmshark.dissect.pipeline.PacketSummary,
+) -> Option<[u8]> {
+    let .Some(link) = summary.link else { return .None }
+    let l3_start = link.header_len
+    let l4_start: u64 = match summary.network {
+        .Ipv4(v4) => l3_start + v4.header_len,
+        .Ipv6(v6) => {
+            if v6.truncated || v6.l4_payload_len > data.len() {
+                return .None
+            }
+            data.len() - v6.l4_payload_len
+        }
+        _ => return .None,
+    }
+
+    match summary.transport {
+        .Tcp(tcp) => {
+            if tcp.payload_len == 0 {
+                return .None
+            }
+            let l7_start = l4_start + tcp.header_len
+            let l7_end = l7_start + tcp.payload_len
+            if l7_start > data.len() || l7_end > data.len() {
+                return .None
+            }
+            .Some(data[l7_start..l7_end])
+        }
+        .Udp(udp) => {
+            if udp.payload_len == 0 {
+                return .None
+            }
+            let l7_start = l4_start + 8
+            let l7_end = l7_start + udp.payload_len
+            if l7_start > data.len() || l7_end > data.len() {
+                return .None
+            }
+            .Some(data[l7_start..l7_end])
+        }
+        _ => .None,
+    }
+}
+
+/// Runs the L2-L7 WASMshark dissector pipeline and enriches TCP/TLS or UDP/QUIC packets
+/// with unified TLS/QUIC dissection, JA4/JA4S fingerprints, and PQC posture.
+pub fn dissect_packet_with_tls(
+    data: [u8],
+    link_type: u32,
+    timestamp_ns: u64,
+    mut tracker: wasmshark.dissect.session.SessionTracker,
+    now_unix_seconds: i64,
+) -> PipelineTlsSummary {
+    let packet = wasmshark.dissect.pipeline.dissect_packet(
+        data,
+        link_type,
+        timestamp_ns,
+        mut tracker,
+    )
+    let tls: Option<TlsDissectionResult> = .None
+    if extract_l7_slice(data, packet) is .Some(l7) {
+        match packet.transport {
+            .Tcp(_) => {
+                let is_non_tls = match packet.app {
+                    .None => false,
+                    _ => true,
+                }
+                if !is_non_tls {
+                    tls = try { dissect_tls_stream(l7, now_unix_seconds)? }
+                }
+            }
+            .Udp(_) => {
+                let is_quic = match packet.app {
+                    .Quic(_) => true,
+                    _ => false,
+                }
+                if is_quic {
+                    tls = try { dissect_quic_initial(l7, now_unix_seconds)? }
+                }
+            }
+            _ => {}
+        }
+    }
+    PipelineTlsSummary { packet, tls }
+}
+
+/// Runs `dissect_packet_meta` from the L2-L7 pipeline and enriches TLS/QUIC packets.
+pub fn dissect_packet_meta_with_tls(
+    meta: wasmshark.types.PacketMeta,
+    capture_data: [u8],
+    mut tracker: wasmshark.dissect.session.SessionTracker,
+    now_unix_seconds: i64,
+) -> PipelineTlsSummary {
+    let start = meta.data_offset.to_u64()
+    let len = meta.cap_len.to_u64()
+    if start > capture_data.len() || len > capture_data.len() - start {
+        let packet = wasmshark.dissect.pipeline.dissect_packet_meta(
+            meta,
+            capture_data,
+            mut tracker,
+        )
+        return PipelineTlsSummary { packet, tls: .None }
+    }
+    let slice = capture_data[start..(start + len)]
+    let ts_ns = (meta.ts_sec * 1_000_000_000) + meta.ts_nsec.to_u64()
+    dissect_packet_with_tls(slice, meta.link_type, ts_ns, mut tracker, now_unix_seconds)
+}

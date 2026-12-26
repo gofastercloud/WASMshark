@@ -1,0 +1,196 @@
+namespace wasmshark.tls
+
+priv fn make_ja4_test_ch(
+    legacy_ver: u16,
+    ciphers: Vec<u16>,
+    raw_exts: Vec<u16>,
+    sni: Vec<str>,
+    alpn: Vec<str>,
+    supported_vers: Vec<u16>,
+    sig_algs: Vec<u16>,
+) -> ClientHello {
+    let exts = TlsExtensions.empty()
+    exts.raw_extension_ids = raw_exts.clone()
+    exts.sni = sni.clone()
+    exts.alpn = alpn.clone()
+    exts.supported_versions = supported_vers.clone()
+    exts.signature_algorithms = sig_algs.clone()
+    ClientHello {
+        legacy_version: TlsVersion.from_u16(legacy_ver),
+        legacy_version_raw: legacy_ver,
+        random: [],
+        legacy_session_id: [],
+        cipher_suites: ciphers.clone(),
+        legacy_compression_methods: [0x00],
+        extensions: exts,
+    }
+}
+
+priv fn make_ja4s_test_sh(
+    legacy_ver: u16,
+    cipher_suite: u16,
+    raw_exts: Vec<u16>,
+    alpn: Vec<str>,
+    supported_vers: Vec<u16>,
+) -> ServerHello {
+    let exts = TlsExtensions.empty()
+    exts.raw_extension_ids = raw_exts.clone()
+    exts.alpn = alpn.clone()
+    exts.supported_versions = supported_vers.clone()
+    ServerHello {
+        legacy_version: TlsVersion.from_u16(legacy_ver),
+        legacy_version_raw: legacy_ver,
+        random: [],
+        legacy_session_id_echo: [],
+        cipher_suite,
+        legacy_compression_method: 0,
+        extensions: exts,
+    }
+}
+
+test "JA4 GREASE detection rejects non-matching nibbles" {
+    assert is_grease(0x0A0A)
+    assert is_grease(0x1A1A)
+    assert is_grease(0x7A7A)
+    assert is_grease(0xFAFA)
+    assert !is_grease(0x1A2A)
+    assert !is_grease(0x0000)
+    assert !is_grease(0x1301)
+    assert !is_grease(0x0304)
+}
+
+test "JA4 TLS 1.3 ClientHello reference vector with GREASE stripping and sorting" {
+    let ch = make_ja4_test_ch(
+        TLS_VERSION_1_2,
+        [0x0A0A, 0x1302, 0x1301, 0xC02F, 0xFAFA],
+        [0x1A1A, 0x0000, 0x0017, 0x0010, 0x002B, 0x000D, 0x0033, 0xEAEA],
+        ["example.com"],
+        ["h2", "http/1.1"],
+        [0x0A0A, TLS_VERSION_1_3, TLS_VERSION_1_2],
+        [0x0403, 0x0804, 0x0401],
+    )
+    let fp = compute_ja4(ch, .Tcp)
+    assert fp.ja4_a == "t13d0306h2"
+    assert fp.ja4_b_raw == "1301,1302,c02f"
+    assert fp.ja4_b == "40b44b994229"
+    assert fp.ja4_c_raw == "000d,0017,002b,0033_0403,0804,0401"
+    assert fp.ja4_c == "fc07bd2b9d55"
+    assert fp.fingerprint == "t13d0306h2_40b44b994229_fc07bd2b9d55"
+}
+
+test "JA4 QUIC prefix with missing SNI and h3 ALPN" {
+    let ch = make_ja4_test_ch(
+        TLS_VERSION_1_2,
+        [0x1301, 0x1303, 0x1302],
+        [0x0010, 0x002B, 0x0033, 0x0039],
+        [],
+        ["h3"],
+        [TLS_VERSION_1_3],
+        [],
+    )
+    let fp = compute_ja4(ch, .Quic)
+    assert fp.ja4_a == "q13i0304h3"
+    assert fp.ja4_b == "55b375c5d22e"
+    assert fp.ja4_c_raw == "002b,0033,0039"
+    assert fp.ja4_c == "71b61a32c433"
+    assert fp.fingerprint == "q13i0304h3_55b375c5d22e_71b61a32c433"
+}
+
+test "JA4 TLS 1.2 precedence without supported_versions and missing SNI/ALPN" {
+    let ch12 = make_ja4_test_ch(
+        TLS_VERSION_1_2,
+        [0xC02F, 0x002F],
+        [0x000D, 0x000A],
+        [],
+        [],
+        [],
+        [0x0401, 0x0201],
+    )
+    let fp12 = compute_ja4(ch12, .Tcp)
+    assert fp12.ja4_a == "t12i020200"
+    assert fp12.ja4_b == "37f356531c84"
+    assert fp12.ja4_c == "82ff2c996b89"
+    assert fp12.fingerprint == "t12i020200_37f356531c84_82ff2c996b89"
+
+    // Adding supported_versions with TLS 1.3 overrides legacy_version 0x0303.
+    let ch13 = make_ja4_test_ch(
+        TLS_VERSION_1_2,
+        [0xC02F, 0x002F],
+        [0x000D, 0x000A],
+        [],
+        [],
+        [0x0A0A, TLS_VERSION_1_3],
+        [0x0401, 0x0201],
+    )
+    let fp13 = compute_ja4(ch13, .Tcp)
+    assert fp13.ja4_a == "t13i020200"
+}
+
+test "JA4 empty lists produce 12-zero hashes and counts cap at 99" {
+    let empty_ch = make_ja4_test_ch(
+        TLS_VERSION_1_2,
+        [0x0A0A],
+        [0x0000, 0x0010, 0x1A1A],
+        ["only-sni.example"],
+        ["h2"],
+        [],
+        [],
+    )
+    let empty_fp = compute_ja4(empty_ch, .Tcp)
+    assert empty_fp.ja4_a == "t12d0002h2"
+    assert empty_fp.ja4_b == "000000000000"
+    assert empty_fp.ja4_c == "000000000000"
+
+    let many_ciphers: Vec<u16> = []
+    for i in 0..120 {
+        many_ciphers.push((0xC000 + i).to_u16())
+    }
+    let many_exts: Vec<u16> = []
+    for i in 0..105 {
+        many_exts.push((0x0100 + i).to_u16())
+    }
+    let capped_ch = make_ja4_test_ch(
+        TLS_VERSION_1_2,
+        many_ciphers,
+        many_exts,
+        [],
+        [],
+        [],
+        [],
+    )
+    let capped_fp = compute_ja4(capped_ch, .Tcp)
+    assert capped_fp.ja4_a == "t12i999900"
+}
+
+test "JA4S server reference vectors preserve extension wire order" {
+    let sh13 = make_ja4s_test_sh(
+        TLS_VERSION_1_2,
+        0x1301,
+        [0x0033, 0x002B],
+        [],
+        [TLS_VERSION_1_3],
+    )
+    let fp13 = compute_ja4s(sh13, .Tcp)
+    assert fp13.ja4s_a == "t130200"
+    assert fp13.ja4s_b == "1301"
+    assert fp13.ja4s_c_raw == "0033,002b"
+    assert fp13.ja4s_c == "234ea6891581"
+    assert fp13.fingerprint == "t130200_1301_234ea6891581"
+
+    let sh12 = make_ja4s_test_sh(
+        TLS_VERSION_1_2,
+        0xC02F,
+        [0xFF01, 0x0010, 0x0017],
+        ["http/1.1"],
+        [],
+    )
+    let fp12 = compute_ja4s(sh12, .Tcp)
+    assert fp12.ja4s_a == "t1203h1"
+    assert fp12.ja4s_b == "c02f"
+    assert fp12.ja4s_c_raw == "ff01,0010,0017"
+    assert fp12.ja4s_c == "f90b16d5c5e4"
+    assert fp12.fingerprint == "t1203h1_c02f_f90b16d5c5e4"
+
+    let sh_empty = make_ja4s_test_sh(TLS_VERSION_1_2, 0x002F, [], [], [])
+    assert compute_ja4s_str(sh_empty, .Quic) == "q120000_002f_000000000000"
+}
