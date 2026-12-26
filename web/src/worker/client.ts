@@ -1,5 +1,6 @@
 import type {
   CaptureIndex,
+  DissectedCapture,
   WorkerRequest,
   WorkerResponse,
 } from './types.ts';
@@ -14,11 +15,12 @@ export interface WorkerLike {
 
 export interface WasmWorkerClient {
   parseCapture(buffer: ArrayBuffer): Promise<CaptureIndex>;
+  dissectCapture(buffer: ArrayBuffer): Promise<DissectedCapture>;
   terminate(): void;
 }
 
-interface PendingRequest {
-  resolve(value: CaptureIndex): void;
+interface PendingRequest<T = CaptureIndex | DissectedCapture> {
+  resolve(value: T): void;
   reject(reason: Error): void;
 }
 
@@ -68,32 +70,45 @@ export function createWasmWorkerClient(
     rejectAll(new WasmAbiError('WORKER_ERROR', message));
   };
 
-  return {
-    parseCapture(buffer: ArrayBuffer): Promise<CaptureIndex> {
-      if (terminated) {
-        return Promise.reject(
-          new WasmAbiError(
-            'WORKER_TERMINATED',
-            'WASM worker client has been terminated',
-          ),
+  const sendRequest = <T extends CaptureIndex | DissectedCapture>(
+    type: 'parse' | 'dissect',
+    buffer: ArrayBuffer,
+  ): Promise<T> => {
+    if (terminated) {
+      return Promise.reject(
+        new WasmAbiError(
+          'WORKER_TERMINATED',
+          'WASM worker client has been terminated',
+        ),
+      );
+    }
+    const id = nextId;
+    nextId += 1;
+    return new Promise<T>((resolve, reject) => {
+      pending.set(id, {
+        resolve: resolve as (value: CaptureIndex | DissectedCapture) => void,
+        reject,
+      });
+      const req: WorkerRequest = { id, type, buffer };
+      try {
+        worker.postMessage(req, [buffer]);
+      } catch (err) {
+        pending.delete(id);
+        reject(
+          err instanceof Error
+            ? err
+            : new WasmAbiError('WORKER_ERROR', String(err)),
         );
       }
-      const id = nextId;
-      nextId += 1;
-      return new Promise<CaptureIndex>((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        const req: WorkerRequest = { id, type: 'parse', buffer };
-        try {
-          worker.postMessage(req, [buffer]);
-        } catch (err) {
-          pending.delete(id);
-          reject(
-            err instanceof Error
-              ? err
-              : new WasmAbiError('WORKER_ERROR', String(err)),
-          );
-        }
-      });
+    });
+  };
+
+  return {
+    parseCapture(buffer: ArrayBuffer): Promise<CaptureIndex> {
+      return sendRequest<CaptureIndex>('parse', buffer);
+    },
+    dissectCapture(buffer: ArrayBuffer): Promise<DissectedCapture> {
+      return sendRequest<DissectedCapture>('dissect', buffer);
     },
     terminate(): void {
       if (terminated) {
