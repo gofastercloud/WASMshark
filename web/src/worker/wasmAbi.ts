@@ -5,12 +5,18 @@ import {
   type DissectedApp,
   type DissectedCapture,
   type DissectedDiagnostic,
+  type DissectedJa4Fingerprint,
+  type DissectedJa4sFingerprint,
   type DissectedLink,
   type DissectedNetwork,
   type DissectedPacket,
   type DissectedPacketFlow,
+  type DissectedPostureReport,
+  type DissectedQuantumPosture,
   type DissectedSession,
+  type DissectedTcpAnomalies,
   type DissectedTlsSummary,
+  type DissectedTlsVersion,
   type DissectedTransport,
   type PacketMeta,
   type SerializedError,
@@ -310,11 +316,11 @@ interface RawDissectPacketJson {
   readonly link_type: number;
   readonly interface_id: number;
   readonly link: DissectedLink | null;
-  readonly network: DissectedNetwork | null;
-  readonly transport: DissectedTransport | null;
-  readonly app: DissectedApp | null;
+  readonly network: unknown;
+  readonly transport: unknown;
+  readonly app: unknown;
   readonly flow: DissectedPacketFlow | null;
-  readonly tls: DissectedTlsSummary | null;
+  readonly tls: unknown;
   readonly diagnostics: readonly DissectedDiagnostic[];
 }
 
@@ -324,7 +330,228 @@ interface RawDissectResultJson {
   readonly truncated: boolean;
   readonly packet_count: number;
   readonly packets: readonly RawDissectPacketJson[];
-  readonly sessions: readonly DissectedSession[];
+  readonly sessions: readonly unknown[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Unwraps Blood `@derive(std.Json)` enum variants:
+ * - unit variants (`"Http2Preface"`, `"Tls13"`) -> `{ tag, value: undefined }`
+ * - tuple variants (`{ "Ipv4": { "0": { ... } } }`) -> `{ tag: "Ipv4", value: { ... } }`
+ * - canonical tagged objects (`{ "Ipv4": { ... } }`) -> `{ tag: "Ipv4", value: { ... } }`
+ */
+function unwrapEnumVariant(
+  raw: unknown,
+): { readonly tag: string; readonly value: unknown } | null {
+  if (raw === null || raw === undefined || raw === 'None') {
+    return null;
+  }
+  if (typeof raw === 'string') {
+    return { tag: raw, value: undefined };
+  }
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const keys = Object.keys(raw);
+  if (keys.length === 0) {
+    return null;
+  }
+  const tag = keys[0]!;
+  if (tag === 'None') {
+    return null;
+  }
+  const inner = raw[tag];
+  if (isRecord(inner) && '0' in inner) {
+    return { tag, value: inner['0'] };
+  }
+  return { tag, value: inner };
+}
+
+function normalizeUnitEnum(raw: unknown): string | null {
+  const variant = unwrapEnumVariant(raw);
+  return variant ? variant.tag : null;
+}
+
+function normalizeNetwork(raw: unknown): DissectedNetwork | null {
+  const variant = unwrapEnumVariant(raw);
+  if (!variant || !isRecord(variant.value)) {
+    return null;
+  }
+  switch (variant.tag) {
+    case 'Arp':
+      return { Arp: variant.value } as unknown as DissectedNetwork;
+    case 'Ipv4':
+      return { Ipv4: variant.value } as unknown as DissectedNetwork;
+    case 'Ipv6':
+      return { Ipv6: variant.value } as unknown as DissectedNetwork;
+    default:
+      return null;
+  }
+}
+
+function normalizeTransport(raw: unknown): DissectedTransport | null {
+  const variant = unwrapEnumVariant(raw);
+  if (!variant || !isRecord(variant.value)) {
+    return null;
+  }
+  switch (variant.tag) {
+    case 'Tcp':
+      return { Tcp: variant.value } as unknown as DissectedTransport;
+    case 'Udp':
+      return { Udp: variant.value } as unknown as DissectedTransport;
+    case 'Icmp':
+      return { Icmp: variant.value } as unknown as DissectedTransport;
+    default:
+      return null;
+  }
+}
+
+function normalizeApp(raw: unknown): DissectedApp | null {
+  const variant = unwrapEnumVariant(raw);
+  if (!variant) {
+    return null;
+  }
+  if (variant.tag === 'Http2Preface') {
+    return 'Http2Preface';
+  }
+  if (!isRecord(variant.value)) {
+    return null;
+  }
+  switch (variant.tag) {
+    case 'Dns':
+      return { Dns: variant.value } as unknown as DissectedApp;
+    case 'Http1':
+      return { Http1: variant.value } as unknown as DissectedApp;
+    case 'Quic':
+      return { Quic: variant.value } as unknown as DissectedApp;
+    default:
+      return null;
+  }
+}
+
+function normalizeTlsVersion(raw: unknown): DissectedTlsVersion | null {
+  const variant = unwrapEnumVariant(raw);
+  if (!variant) {
+    return null;
+  }
+  if (variant.tag === 'Unknown') {
+    const code =
+      typeof variant.value === 'number'
+        ? variant.value
+        : Number(variant.value);
+    return Number.isFinite(code) ? { Unknown: code } : null;
+  }
+  return variant.tag;
+}
+
+function normalizeStringArray(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw
+    .map((item) => (typeof item === 'string' ? item : normalizeUnitEnum(item)))
+    .filter((item): item is string => item !== null);
+}
+
+function normalizePostureReport(raw: unknown): DissectedPostureReport {
+  if (!isRecord(raw)) {
+    return {
+      posture: 'CLASSICAL_HNDL_EXPOSED',
+      is_quic: false,
+      negotiated_version: null,
+      selected_cipher_suite: null,
+      client_offered_kems: [],
+      server_selected_kem: null,
+      client_offered_sigs: [],
+      cert_pqc_sigs: [],
+      has_pqc_kem_negotiated: false,
+      has_pqc_signature: false,
+      is_hybrid_kem: false,
+      is_draft_kem: false,
+      weak_reasons: [],
+    };
+  }
+  const postureTag =
+    (normalizeUnitEnum(raw.posture) as DissectedQuantumPosture | null) ??
+    'CLASSICAL_HNDL_EXPOSED';
+  return {
+    posture: postureTag,
+    is_quic: Boolean(raw.is_quic),
+    negotiated_version: normalizeTlsVersion(raw.negotiated_version),
+    selected_cipher_suite:
+      typeof raw.selected_cipher_suite === 'number'
+        ? raw.selected_cipher_suite
+        : null,
+    client_offered_kems: normalizeStringArray(raw.client_offered_kems),
+    server_selected_kem:
+      typeof raw.server_selected_kem === 'string'
+        ? raw.server_selected_kem
+        : normalizeUnitEnum(raw.server_selected_kem),
+    client_offered_sigs: normalizeStringArray(raw.client_offered_sigs),
+    cert_pqc_sigs: normalizeStringArray(raw.cert_pqc_sigs),
+    has_pqc_kem_negotiated: Boolean(raw.has_pqc_kem_negotiated),
+    has_pqc_signature: Boolean(raw.has_pqc_signature),
+    is_hybrid_kem: Boolean(raw.is_hybrid_kem),
+    is_draft_kem: Boolean(raw.is_draft_kem),
+    weak_reasons: normalizeStringArray(raw.weak_reasons),
+  };
+}
+
+function normalizeTlsSummary(raw: unknown): DissectedTlsSummary | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  return {
+    transport: normalizeUnitEnum(raw.transport) ?? 'Tcp',
+    ja4: isRecord(raw.ja4)
+      ? (raw.ja4 as unknown as DissectedJa4Fingerprint)
+      : null,
+    ja4s: isRecord(raw.ja4s)
+      ? (raw.ja4s as unknown as DissectedJa4sFingerprint)
+      : null,
+    posture: normalizePostureReport(raw.posture),
+    sni: typeof raw.sni === 'string' ? raw.sni : null,
+    alpn: typeof raw.alpn === 'string' ? raw.alpn : null,
+    tls_version: normalizeTlsVersion(raw.tls_version),
+    pqc_key_exchange: normalizeUnitEnum(raw.pqc_key_exchange),
+    certificate_count:
+      typeof raw.certificate_count === 'number' ? raw.certificate_count : 0,
+  };
+}
+
+function normalizeSession(raw: unknown): DissectedSession | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const anomaliesRaw = isRecord(raw.anomalies) ? raw.anomalies : {};
+  const anomalies: DissectedTcpAnomalies = {
+    retransmission: Boolean(anomaliesRaw.retransmission),
+    out_of_order: Boolean(anomaliesRaw.out_of_order),
+    rst_abort: Boolean(anomaliesRaw.rst_abort),
+    syn_only_scan: Boolean(anomaliesRaw.syn_only_scan),
+  };
+  return {
+    flow_id: Number(raw.flow_id ?? 0),
+    proto: Number(raw.proto ?? 0),
+    initiator_ip: typeof raw.initiator_ip === 'string' ? raw.initiator_ip : '',
+    initiator_port: Number(raw.initiator_port ?? 0),
+    responder_ip: typeof raw.responder_ip === 'string' ? raw.responder_ip : '',
+    responder_port: Number(raw.responder_port ?? 0),
+    packet_count: Number(raw.packet_count ?? 0),
+    byte_count: Number(raw.byte_count ?? 0),
+    fwd_packets: Number(raw.fwd_packets ?? 0),
+    fwd_bytes: Number(raw.fwd_bytes ?? 0),
+    rev_packets: Number(raw.rev_packets ?? 0),
+    rev_bytes: Number(raw.rev_bytes ?? 0),
+    start_ts_ns: Number(raw.start_ts_ns ?? 0),
+    end_ts_ns: Number(raw.end_ts_ns ?? 0),
+    duration_ns: Number(raw.duration_ns ?? 0),
+    anomalies,
+    tls: normalizeTlsSummary(raw.tls),
+  };
 }
 
 function normalizeCaptureFormat(format: unknown): CaptureFormat {
@@ -416,13 +643,21 @@ function decodeDissectResult(
       meta,
       bytes: sliceFrameBytes(input, raw.data_offset, raw.cap_len),
       link: raw.link ?? null,
-      network: raw.network ?? null,
-      transport: raw.transport ?? null,
-      app: raw.app ?? null,
+      network: normalizeNetwork(raw.network),
+      transport: normalizeTransport(raw.transport),
+      app: normalizeApp(raw.app),
       flow: raw.flow ?? null,
-      tls: raw.tls ?? null,
+      tls: normalizeTlsSummary(raw.tls),
       diagnostics: Array.isArray(raw.diagnostics) ? raw.diagnostics : [],
     };
+  }
+
+  const sessions: DissectedSession[] = [];
+  for (const rawSess of parsed.sessions) {
+    const normalized = normalizeSession(rawSess);
+    if (normalized) {
+      sessions.push(normalized);
+    }
   }
 
   const index: CaptureIndex = {
@@ -438,7 +673,7 @@ function decodeDissectResult(
   return {
     index,
     packets,
-    sessions: parsed.sessions,
+    sessions,
   };
 }
 
