@@ -46,6 +46,7 @@ priv struct InterfaceDesc {
 }
 
 /// Bounds-checked block-relative endian reader over `data[base..]`.
+@derive(Copy, Eq, Show)
 priv struct BlockSlice {
     pub base: u64
     pub is_le: bool
