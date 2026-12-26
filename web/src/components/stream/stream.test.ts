@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createApp, type WorkspaceDataset } from '../../App.ts';
 import { parseFilter } from '../../filter/index.ts';
+import { createMockDoc, MockElement } from '../mockDom.ts';
 import {
   buildSessionFilterExpr,
   createSessionStreamFollower,
@@ -8,166 +9,6 @@ import {
   formatStreamHex,
   type SessionStreamData,
 } from './index.ts';
-
-type Listener = (event: unknown) => void;
-
-class MockClassList {
-  private readonly classes = new Set<string>();
-
-  syncFromString(value: string): void {
-    this.classes.clear();
-    for (const part of value.split(/\s+/)) {
-      if (part) this.classes.add(part);
-    }
-  }
-
-  add(...tokens: string[]): void {
-    for (const token of tokens) this.classes.add(token);
-  }
-
-  remove(...tokens: string[]): void {
-    for (const token of tokens) this.classes.delete(token);
-  }
-
-  toggle(token: string, force?: boolean): boolean {
-    if (force === true) {
-      this.classes.add(token);
-      return true;
-    }
-    if (force === false) {
-      this.classes.delete(token);
-      return false;
-    }
-    if (this.classes.has(token)) {
-      this.classes.delete(token);
-      return false;
-    }
-    this.classes.add(token);
-    return true;
-  }
-
-  contains(token: string): boolean {
-    return this.classes.has(token);
-  }
-}
-
-class MockElement {
-  readonly tagName: string;
-  readonly children: MockElement[] = [];
-  readonly attributes = new Map<string, string>();
-  readonly listeners = new Map<string, Set<Listener>>();
-  readonly classList = new MockClassList();
-  readonly dataset: Record<string, string> = {};
-  readonly style: Record<string, string> = {};
-
-  private _className = '';
-  private _textContent = '';
-
-  hidden = false;
-  disabled = false;
-  tabIndex = -1;
-  type = '';
-  accept = '';
-  placeholder = '';
-  title = '';
-  value = '';
-  scrollTop = 0;
-  selectionStart: number | null = null;
-  parentNode: MockElement | null = null;
-
-  constructor(tagName: string) {
-    this.tagName = tagName.toUpperCase();
-  }
-
-  get className(): string {
-    return this._className;
-  }
-
-  set className(val: string) {
-    this._className = val;
-    this.classList.syncFromString(val);
-  }
-
-  get textContent(): string {
-    if (this.children.length === 0) return this._textContent;
-    return this._textContent + this.children.map((c) => c.textContent).join('');
-  }
-
-  set textContent(val: string) {
-    this._textContent = val;
-    this.children.length = 0;
-  }
-
-  setAttribute(name: string, value: string): void {
-    this.attributes.set(name, value);
-  }
-
-  getAttribute(name: string): string | null {
-    return this.attributes.get(name) ?? null;
-  }
-
-  append(...nodes: MockElement[]): void {
-    for (const node of nodes) {
-      node.parentNode = this;
-      this.children.push(node);
-    }
-  }
-
-  replaceChildren(...nodes: MockElement[]): void {
-    for (const child of this.children) child.parentNode = null;
-    this.children.length = 0;
-    this.append(...nodes);
-  }
-
-  remove(): void {
-    if (!this.parentNode) return;
-    const idx = this.parentNode.children.indexOf(this);
-    if (idx >= 0) this.parentNode.children.splice(idx, 1);
-    this.parentNode = null;
-  }
-
-  addEventListener(type: string, listener: Listener): void {
-    let set = this.listeners.get(type);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(type, set);
-    }
-    set.add(listener);
-  }
-
-  removeEventListener(type: string, listener: Listener): void {
-    this.listeners.get(type)?.delete(listener);
-  }
-
-  dispatchEvent(event: { type: string; [key: string]: unknown }): void {
-    const evt = { preventDefault: () => {}, ...event };
-    for (const listener of this.listeners.get(event.type) ?? []) {
-      listener(evt);
-    }
-  }
-
-  click(): void {
-    if (!this.disabled) {
-      this.dispatchEvent({ type: 'click', target: this });
-    }
-  }
-
-  findAll(predicate: (el: MockElement) => boolean): MockElement[] {
-    const out: MockElement[] = [];
-    const walk = (node: MockElement): void => {
-      if (predicate(node)) out.push(node);
-      for (const child of node.children) walk(child);
-    };
-    walk(this);
-    return out;
-  }
-}
-
-function createMockDoc(): Document {
-  return {
-    createElement: (tag: string) => new MockElement(tag),
-  } as unknown as Document;
-}
 
 describe('SessionStreamFollower', () => {
   const sampleStream: SessionStreamData = {
@@ -382,6 +223,71 @@ describe('App workspace integration', () => {
     expect(app.getFilteredPackets()).toHaveLength(1);
     expect(app.postureBar.getSummary().totalSessions).toBe(1);
     expect(app.postureBar.getSummary().pqcProtectedPct).toBe(100);
+
+    app.dispose();
+  });
+
+  it('clears packet selection, dissection, hex, and stream views when setDataset replaces the dataset', () => {
+    const doc = createMockDoc();
+    const container = new MockElement('div');
+    const app = createApp(container as unknown as HTMLElement, {
+      doc,
+      initialDataset: dataset,
+    });
+
+    app.selectPacket(0);
+    const root = app.root as unknown as MockElement;
+    expect(app.streamFollower.getSession()?.sessionId).toBe('sess-1');
+    expect(root.textContent).toContain('TLS 1.3 Handshake');
+    expect(root.findAll((el) => el.classList.contains('packet-row--selected'))).toHaveLength(1);
+    expect(root.findAll((el) => el.classList.contains('hex-row'))).not.toHaveLength(0);
+
+    const nextDataset: WorkspaceDataset = {
+      packets: [
+        {
+          row: {
+            index: 0,
+            frameNumber: 1,
+            timestampSec: 1.5,
+            srcIp: '198.51.100.1',
+            dstIp: '198.51.100.2',
+            srcPort: 4444,
+            dstPort: 80,
+            protocol: 'HTTP',
+            length: 4,
+            info: 'GET /',
+          },
+          filterRecord: {
+            session: 'sess-new',
+            ipSrc: '198.51.100.1',
+            ipDst: '198.51.100.2',
+            proto: 'http',
+          },
+          sessionId: 'sess-new',
+          dissection: [
+            { id: 'http-1', label: 'HTTP Request', offset: 0, length: 4 },
+          ],
+          bytes: new Uint8Array([0x47, 0x45, 0x54, 0x20]),
+        },
+      ],
+      streams: [
+        {
+          sessionId: 'sess-new',
+          clientEndpoint: '198.51.100.1:4444',
+          serverEndpoint: '198.51.100.2:80',
+          protocol: 'HTTP',
+          turns: [{ direction: 'c2s', payload: new Uint8Array([0x47, 0x45, 0x54, 0x20]) }],
+        },
+      ],
+    };
+
+    app.setDataset(nextDataset);
+
+    expect(app.streamFollower.getSession()).toBeNull();
+    expect(root.textContent).not.toContain('TLS 1.3 Handshake');
+    expect(root.textContent).not.toContain('HTTP Request');
+    expect(root.findAll((el) => el.classList.contains('packet-row--selected'))).toHaveLength(0);
+    expect(root.findAll((el) => el.classList.contains('hex-row'))).toHaveLength(0);
 
     app.dispose();
   });

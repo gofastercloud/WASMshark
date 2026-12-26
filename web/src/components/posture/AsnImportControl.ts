@@ -1,4 +1,4 @@
-import type { AsnResolver, ImportAsnResult } from '../../asn/index.ts';
+import { AsnTrie, type AsnResolver, type ImportAsnResult } from '../../asn/index.ts';
 
 /** Snapshot of the local ASN table state managed by {@link AsnImportControl}. */
 export interface AsnImportState {
@@ -118,10 +118,21 @@ export function createAsnImportControl(
     resetBtn.disabled = !state.isCustom;
   };
 
+  const emptyImportResult = (): ImportAsnResult => ({
+    trie: new AsnTrie(),
+    importedCount: 0,
+    skippedCount: 0,
+    truncated: false,
+    diagnostics: [],
+  });
+
   const importText = (
     text: string,
     sourceName: string = 'custom-asn.csv',
   ): ImportAsnResult => {
+    if (disposed) {
+      return emptyImportResult();
+    }
     const result = resolver.importTable(text);
     state = {
       sourceName,
@@ -132,27 +143,25 @@ export function createAsnImportControl(
       isCustom: true,
     };
     render();
-    if (!disposed) {
-      options.onChange?.(state, result);
-    }
+    options.onChange?.(state, result);
     return result;
   };
 
   const importFile = async (file: File): Promise<ImportAsnResult> => {
+    if (disposed) {
+      return emptyImportResult();
+    }
     const text = await file.text();
     if (disposed) {
-      return {
-        trie: resolver.importTable('').trie,
-        importedCount: 0,
-        skippedCount: 0,
-        truncated: false,
-        diagnostics: [],
-      };
+      return emptyImportResult();
     }
     return importText(text, file.name);
   };
 
   const reset = (): void => {
+    if (disposed) {
+      return;
+    }
     resolver.reset();
     state = {
       sourceName: null,
@@ -164,9 +173,7 @@ export function createAsnImportControl(
     };
     fileInput.value = '';
     render();
-    if (!disposed) {
-      options.onChange?.(state);
-    }
+    options.onChange?.(state);
   };
 
   const onFileChange = (): void => {

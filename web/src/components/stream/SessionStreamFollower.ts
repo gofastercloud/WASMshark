@@ -1,4 +1,4 @@
-import type { TlsPostureValue } from '../../filter/index.ts';
+import { escapeFilterString, type TlsPostureValue } from '../../filter/index.ts';
 
 /** Direction of a reassembled stream turn within a session. */
 export type StreamDirection = 'c2s' | 's2c';
@@ -51,10 +51,6 @@ export interface SessionStreamFollowerHandle {
   getViewMode(): StreamViewMode;
   getSession(): SessionStreamData | null;
   dispose(): void;
-}
-
-function escapeFilterString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
 /** Builds a valid `web/src/filter/` query matching a session identifier. */

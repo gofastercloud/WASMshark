@@ -1,4 +1,4 @@
-import type { TlsPostureValue } from '../../filter/index.ts';
+import { escapeFilterString, type TlsPostureValue } from '../../filter/index.ts';
 
 /** Session-level TLS & PQC posture record aggregated by {@link PqcPostureBar}. */
 export interface PostureSessionRecord {
@@ -47,10 +47,6 @@ const DEFAULT_MAX_TOP_JA4 = 5;
 export const PQC_PROTECTED_FILTER = 'tls.posture == pqc || tls.posture == hybrid';
 export const CLASSICAL_EXPOSED_FILTER =
   'tls.posture == classical || tls.posture == legacy';
-
-function escapeFilterString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-}
 
 /** Builds a valid `web/src/filter/` query matching a JA4 fingerprint. */
 export function buildJa4FilterExpr(ja4: string): string {

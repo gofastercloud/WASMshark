@@ -424,7 +424,7 @@ export function createApp(
     }
     dataset = nextDataset;
     streamById = new Map(dataset.streams.map((s) => [s.sessionId, s]));
-    selectedPacketIndex = null;
+    selectPacket(null);
     recomputeView();
   };
 
