@@ -14,7 +14,6 @@ export interface SampleCapture {
 }
 
 /** Deterministic catalog of built-in synthetic sample captures. */
-//bsq:future-use gofastercloud/wasmshark#26
 export const SAMPLE_CAPTURES: readonly SampleCapture[] = [
   {
     id: 'dns-http-pcap',
@@ -35,7 +34,6 @@ export const SAMPLE_CAPTURES: readonly SampleCapture[] = [
 ];
 
 /** Looks up a sample capture by its stable identifier. */
-//bsq:future-use gofastercloud/wasmshark#26
 export function getSampleById(id: string): SampleCapture | undefined {
   return SAMPLE_CAPTURES.find((sample) => sample.id === id);
 }
