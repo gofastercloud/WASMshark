@@ -1,5 +1,5 @@
 import type { SessionSummaryInput } from './ai/classifier/index.ts';
-import { LocalAiClient } from './ai/runtime/index.ts';
+import { LocalAiClient, type CaptureSummary } from './ai/runtime/index.ts';
 import { AsnResolver } from './asn/index.ts';
 import {
   createAiOptInControls,
@@ -346,6 +346,103 @@ function buildPacketSessionSummaryInput(
   };
 }
 
+function buildAggregateCaptureSummary(
+  dataset: WorkspaceDataset,
+  streamById: ReadonlyMap<string, SessionStreamData>,
+  packetsBySessionId: ReadonlyMap<string, WorkspacePacketRecord[]>,
+  asnResolver: AsnResolver,
+): CaptureSummary {
+  let totalBytes = 0;
+  const protocolCounts: Record<string, number> = {};
+  const sniCounts = new Map<string, number>();
+  const asnCounts = new Map<string, number>();
+
+  for (const pkt of dataset.packets) {
+    totalBytes += pkt.row.length;
+    const proto = (pkt.row.protocol || 'UNKNOWN').toLowerCase();
+    protocolCounts[proto] = (protocolCounts[proto] ?? 0) + 1;
+
+    const sni = pkt.filterRecord.tlsSni;
+    if (sni) {
+      sniCounts.set(sni, (sniCounts.get(sni) ?? 0) + 1);
+    }
+
+    const dstAsn = pkt.row.dstIp ? asnResolver.lookup(pkt.row.dstIp)?.asn : undefined;
+    const srcAsn = pkt.row.srcIp ? asnResolver.lookup(pkt.row.srcIp)?.asn : undefined;
+    const asn = dstAsn ?? srcAsn ?? pkt.filterRecord.asnDst ?? pkt.filterRecord.asnSrc;
+    if (asn) {
+      asnCounts.set(asn, (asnCounts.get(asn) ?? 0) + 1);
+    }
+  }
+
+  const postureCounts = {
+    pqc: 0,
+    hybrid: 0,
+    classical: 0,
+    legacy: 0,
+    unknown: 0,
+  };
+  let retransmitSessions = 0;
+  let resetSessions = 0;
+  let nxdomainSessions = 0;
+
+  for (const [sid, sessionPackets] of packetsBySessionId) {
+    const stream = streamById.get(sid);
+    const posture = (stream?.tls?.posture ??
+      firstDefined(
+        sessionPackets,
+        (p) => p.filterRecord.tlsPosture ?? p.row.tlsPosture,
+      )) as TlsPostureValue | undefined;
+    if (posture === 'pqc') postureCounts.pqc += 1;
+    else if (posture === 'hybrid') postureCounts.hybrid += 1;
+    else if (posture === 'classical') postureCounts.classical += 1;
+    else if (posture === 'legacy') postureCounts.legacy += 1;
+    else postureCounts.unknown += 1;
+
+    if (sessionPackets.some((p) => p.filterRecord.tcpRetransmit === true)) {
+      retransmitSessions += 1;
+    }
+    if (sessionPackets.some((p) => p.filterRecord.tcpFlagsRst === true)) {
+      resetSessions += 1;
+    }
+    if (
+      sessionPackets.some((p) => {
+        const rcode = p.filterRecord.dnsRcode;
+        return (
+          rcode !== undefined &&
+          (String(rcode).toUpperCase() === 'NXDOMAIN' || String(rcode) === '3')
+        );
+      })
+    ) {
+      nxdomainSessions += 1;
+    }
+  }
+
+  const topSni = [...sniCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([sni]) => sni);
+  const topAsns = [...asnCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([asn]) => asn);
+
+  return {
+    totalPackets: dataset.packets.length,
+    totalBytes,
+    sessionCount: packetsBySessionId.size,
+    protocolCounts,
+    postureCounts,
+    anomalyCounts: {
+      retransmitSessions,
+      resetSessions,
+      nxdomainSessions,
+    },
+    ...(topSni.length > 0 ? { topSni } : {}),
+    ...(topAsns.length > 0 ? { topAsns } : {}),
+  };
+}
+
 function toVizPacketInputs(
   records: readonly WorkspacePacketRecord[],
   asnResolver: AsnResolver,
@@ -660,6 +757,12 @@ export function createApp(
   const insightPanel = createSessionInsightPanel(insightHost, {
     client: aiClient,
     doc,
+    captureSummary: buildAggregateCaptureSummary(
+      dataset,
+      streamById,
+      packetsBySessionId,
+      asnResolver,
+    ),
     onApplyFilter: (expr) => {
       applyFilter(expr);
     },
@@ -694,6 +797,14 @@ export function createApp(
     dataset = nextDataset;
     streamById = new Map(dataset.streams.map((s) => [s.sessionId, s]));
     packetsBySessionId = buildPacketsBySessionMap(dataset.packets);
+    insightPanel.setCaptureSummary?.(
+      buildAggregateCaptureSummary(
+        dataset,
+        streamById,
+        packetsBySessionId,
+        asnResolver,
+      ),
+    );
     selectPacket(null);
     viz3dViewport.setPackets(toVizPacketInputs(dataset.packets, asnResolver));
     recomputeView();

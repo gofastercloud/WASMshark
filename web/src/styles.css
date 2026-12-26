@@ -981,6 +981,277 @@ dialog.shortcuts-dialog::backdrop {
   color: var(--text-primary);
 }
 
+.ai-analyst-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.ai-analyst-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-primary);
+}
+
+.ai-analyst-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.ai-analyst-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-well);
+  color: var(--text-muted);
+  padding: 0.18rem 0.65rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.ai-analyst-pill--local-llm-webgpu,
+.ai-analyst-pill--local-llm-wasm,
+.ai-analyst-pill--ai {
+  border-color: color-mix(in oklab, var(--accent-emerald) 65%, var(--accent-cyan));
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--accent-emerald) 18%, transparent),
+    color-mix(in oklab, var(--accent-cyan) 18%, transparent)
+  );
+  color: var(--accent-emerald);
+  box-shadow:
+    0 0 12px color-mix(in oklab, var(--accent-emerald) 28%, transparent),
+    inset 0 0 0 1px color-mix(in oklab, var(--accent-cyan) 22%, transparent);
+}
+
+.ai-latency-badge,
+.ai-ask-latency {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--bg-well);
+  color: var(--text-muted);
+  padding: 0.12rem 0.48rem;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-generating-indicator {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.38rem 0.6rem;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--accent-bg);
+  color: var(--accent-cyan);
+  font-size: 0.76rem;
+  font-weight: 600;
+}
+
+.ai-generating-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-emerald);
+  box-shadow: 0 0 8px var(--accent-emerald);
+  animation: ai-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes ai-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+.ai-fallback-disclosure {
+  margin: 0;
+  padding: 0.35rem 0.55rem;
+  border-left: 2px solid var(--accent-amber);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: color-mix(in oklab, var(--accent-amber) 10%, var(--bg-well));
+  color: var(--text-muted);
+  font-size: 0.74rem;
+  line-height: 1.35;
+}
+
+.ai-shortcut-enable-btn,
+.ai-shortcut-reanalyse-btn {
+  border: 1px solid var(--emerald-border);
+  border-radius: var(--radius-sm);
+  background: var(--emerald-bg);
+  color: var(--accent-emerald);
+  padding: 0.35rem 0.7rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ai-shortcut-reanalyse-btn {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+  color: var(--accent-cyan);
+}
+
+.ai-shortcut-enable-btn:disabled,
+.ai-shortcut-reanalyse-btn:disabled,
+.ai-ask-chip:disabled,
+.ai-ask-submit:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ai-ask-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-top: 0.3rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ai-ask-label {
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.ai-ask-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.ai-ask-chip {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-well);
+  color: var(--text-primary);
+  padding: 0.22rem 0.6rem;
+  font-size: 0.73rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ai-ask-chip:hover:not(:disabled) {
+  border-color: var(--accent-cyan);
+  color: var(--accent-cyan);
+}
+
+.ai-ask-row {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.ai-ask-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-well);
+  color: var(--text-primary);
+  padding: 0.38rem 0.6rem;
+  font-size: 0.8rem;
+}
+
+.ai-ask-input:focus {
+  outline: none;
+  border-color: var(--accent-cyan);
+}
+
+.ai-ask-submit {
+  border: 1px solid var(--accent-cyan);
+  border-radius: var(--radius-sm);
+  background: var(--accent-bg);
+  color: var(--accent-cyan);
+  padding: 0.38rem 0.8rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ai-ask-response {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-well);
+}
+
+.ai-ask-response--ai {
+  border-color: var(--emerald-border);
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklab, var(--accent-emerald) 10%, var(--bg-well)),
+    var(--bg-well)
+  );
+  box-shadow: 0 0 14px color-mix(in oklab, var(--accent-emerald) 14%, transparent);
+}
+
+.ai-ask-response--fallback {
+  border-color: var(--border-hairline);
+}
+
+.ai-ask-response--loading {
+  border-color: var(--accent-border);
+}
+
+.ai-ask-response-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.ai-ask-source-badge {
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+}
+
+.ai-ask-source-badge--local-llm-webgpu,
+.ai-ask-source-badge--local-llm-wasm {
+  color: var(--accent-emerald);
+}
+
+.ai-ask-answer {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+}
+
+.ai-ask-note {
+  margin: 0;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
 /* 3D Viewport & ControlsBar */
 .viz3d-viewport {
   display: flex;

@@ -93,13 +93,13 @@ function formatBackendLabel(status: LocalAiStatus): string {
 function formatStatusText(status: LocalAiStatus): string {
   switch (status.state) {
     case 'idle':
-      return 'Not enabled — heuristic insights active.';
+      return 'On-device AI off — Deterministic Heuristic insights active.';
     case 'downloading':
       return 'Downloading model weights into browser Cache Storage…';
     case 'ready':
       return `Ready (${status.backend === 'webgpu' ? 'WebGPU' : 'WASM'} backend)`;
     case 'inferring':
-      return `Analyzing session (${status.backend === 'webgpu' ? 'WebGPU' : 'WASM'})…`;
+      return `Generating on-device analysis (${status.backend === 'webgpu' ? 'WebGPU' : 'WASM'})…`;
     case 'error':
       return status.error || 'Local AI initialization failed.';
     case 'unsupported':
@@ -130,7 +130,7 @@ export function createAiOptInControls(
 
   const titleEl = doc.createElement('span');
   titleEl.className = 'ai-optin-title';
-  titleEl.textContent = 'Local AI (On-Device)';
+  titleEl.textContent = 'On-Device AI Analyst';
 
   const backendBadge = doc.createElement('span');
   backendBadge.className = 'ai-backend-badge';
