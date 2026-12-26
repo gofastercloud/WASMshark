@@ -51,6 +51,9 @@ export interface SessionSummary {
   readonly byteCount: number;
   readonly hasRetransmit: boolean;
   readonly hasReset: boolean;
+  readonly retransmitCount?: number;
+  readonly resetCount?: number;
+  readonly nxdomainCount?: number;
   readonly anomalyFlags: readonly string[];
 }
 
@@ -106,6 +109,9 @@ export interface SessionSummaryInput {
   readonly tcpRetransmit?: boolean;
   readonly hasReset?: boolean;
   readonly tcpFlagsRst?: boolean;
+  readonly retransmitCount?: number;
+  readonly resetCount?: number;
+  readonly nxdomainCount?: number;
   readonly anomalyFlags?: readonly string[];
   readonly tls?: SessionSummaryTlsInput;
   readonly dns?: SessionSummaryDnsInput;

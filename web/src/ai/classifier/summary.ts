@@ -93,6 +93,13 @@ function normalizeCount(value: unknown): number {
   return Math.floor(value);
 }
 
+function normalizeOptionalCount(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  return Math.floor(value);
+}
+
 function normalizeBoolean(value: unknown): boolean {
   return value === true;
 }
@@ -221,12 +228,17 @@ export function buildSessionSummary(
 
   const packetCount = normalizeCount(session.packetCount);
   const byteCount = normalizeCount(session.byteCount);
+  const retransmitCount = normalizeOptionalCount(session.retransmitCount);
+  const resetCount = normalizeOptionalCount(session.resetCount);
+  const nxdomainCount = normalizeOptionalCount(session.nxdomainCount);
   const hasRetransmit =
     normalizeBoolean(session.hasRetransmit) ||
-    normalizeBoolean(session.tcpRetransmit);
+    normalizeBoolean(session.tcpRetransmit) ||
+    (retransmitCount !== undefined && retransmitCount > 0);
   const hasReset =
     normalizeBoolean(session.hasReset) ||
-    normalizeBoolean(session.tcpFlagsRst);
+    normalizeBoolean(session.tcpFlagsRst) ||
+    (resetCount !== undefined && resetCount > 0);
   const anomalyFlags = normalizeAnomalyFlags(session.anomalyFlags);
 
   return {
@@ -248,6 +260,9 @@ export function buildSessionSummary(
     byteCount,
     hasRetransmit,
     hasReset,
+    ...(retransmitCount !== undefined ? { retransmitCount } : {}),
+    ...(resetCount !== undefined ? { resetCount } : {}),
+    ...(nxdomainCount !== undefined ? { nxdomainCount } : {}),
     anomalyFlags,
   };
 }

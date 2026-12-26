@@ -124,6 +124,33 @@ describe('buildSessionSummary', () => {
     expect(summary.dstPort).toBeUndefined();
     expect(summary.anomalyFlags).toHaveLength(12);
   });
+
+  it('normalizes optional retransmitCount, resetCount, and nxdomainCount strictly', () => {
+    const withCounts = buildSessionSummary({
+      sessionId: 'sess-counts',
+      protocol: 'tcp',
+      retransmitCount: 4.8,
+      resetCount: 0,
+      nxdomainCount: 2,
+    });
+    expect(withCounts.retransmitCount).toBe(4);
+    expect(withCounts.resetCount).toBe(0);
+    expect(withCounts.nxdomainCount).toBe(2);
+    expect(withCounts.hasRetransmit).toBe(true);
+    expect(withCounts.hasReset).toBe(false);
+
+    const invalidCounts = buildSessionSummary({
+      sessionId: 'sess-invalid-counts',
+      protocol: 'tcp',
+      retransmitCount: -3,
+      resetCount: Number.NaN,
+      nxdomainCount: '5' as unknown as number,
+    });
+    expect(invalidCounts.retransmitCount).toBeUndefined();
+    expect(invalidCounts.resetCount).toBeUndefined();
+    expect(invalidCounts.nxdomainCount).toBeUndefined();
+    expect(Object.keys(invalidCounts)).not.toContain('retransmitCount');
+  });
 });
 
 describe('classifySessionHeuristic', () => {
@@ -361,5 +388,131 @@ describe('classifySessionHeuristic', () => {
     expect(validInsight.category).toBe('Suspicious DNS / High Entropy');
     expect(validInsight.filterChip.filterExpr).toBe('dns.rcode == SERVFAIL');
     expect(parseFilter(validInsight.filterChip.filterExpr).diagnostics).toEqual([]);
+  });
+
+  it('cites concrete observed SessionSummary facts in every category explanation', () => {
+    const factChecks: ReadonlyArray<{
+      input: SessionSummaryInput;
+      expectedCategory: SessionCategory;
+      requiredFacts: readonly string[];
+    }> = [
+      {
+        input: {
+          sessionId: 'f-pqc',
+          protocol: 'tls',
+          dstPort: 443,
+          tlsVersion: 'TLS 1.3',
+          tlsPosture: 'hybrid',
+          pqcKeyExchange: 'X25519MLKEM768',
+          sni: 'api.pqc.example',
+          alpn: 'h2',
+          packetCount: 14,
+          byteCount: 3200,
+        },
+        expectedCategory: 'PQC-Secured API',
+        requiredFacts: ['api.pqc.example', 'X25519MLKEM768', '14 packets (3200 bytes)'],
+      },
+      {
+        input: {
+          sessionId: 'f-legacy',
+          protocol: 'tls',
+          dstPort: 443,
+          tlsVersion: 'TLS 1.2',
+          tlsPosture: 'classical',
+          sni: 'legacy.example.com',
+          packetCount: 22,
+          byteCount: 6400,
+        },
+        expectedCategory: 'HNDL-Exposed Legacy TLS',
+        requiredFacts: ['legacy.example.com', 'TLS 1.2', 'classical', '22 packets (6400 bytes)'],
+      },
+      {
+        input: {
+          sessionId: 'f-dns',
+          protocol: 'dns',
+          dstPort: 53,
+          dnsQname: 'missing.internal.example',
+          dnsRcode: 'NXDOMAIN',
+          nxdomainCount: 5,
+          packetCount: 10,
+          byteCount: 750,
+        },
+        expectedCategory: 'Suspicious DNS / High Entropy',
+        requiredFacts: ['missing.internal.example', 'NXDOMAIN', '5 NXDOMAIN responses'],
+      },
+      {
+        input: {
+          sessionId: 'f-retx',
+          protocol: 'tcp',
+          srcPort: 51234,
+          dstPort: 443,
+          retransmitCount: 7,
+          resetCount: 2,
+          packetCount: 19,
+          byteCount: 1900,
+        },
+        expectedCategory: 'Retransmit / Reset Anomaly',
+        requiredFacts: ['7 TCP retransmissions', '2 TCP resets', '51234->443', '19 packets (1900 bytes)'],
+      },
+      {
+        input: {
+          sessionId: 'f-quic',
+          protocol: 'quic',
+          dstPort: 443,
+          alpn: 'h3',
+          sni: 'cdn.media.example',
+          asn: 'AS13335',
+          packetCount: 120,
+          byteCount: 98000,
+        },
+        expectedCategory: 'QUIC Media/Web',
+        requiredFacts: ['cdn.media.example', 'h3', 'AS13335', '120 packets (98000 bytes)'],
+      },
+      {
+        input: {
+          sessionId: 'f-local',
+          protocol: 'udp',
+          dstPort: 5353,
+          asn: 'RFC1918',
+          packetCount: 6,
+          byteCount: 720,
+        },
+        expectedCategory: 'Local Control Plane',
+        requiredFacts: ['5353', 'RFC1918', '6 packets (720 bytes)'],
+      },
+      {
+        input: {
+          sessionId: 'f-enc',
+          protocol: 'tls',
+          dstPort: 443,
+          sni: 'app.example.org',
+          ja4: 't13d1516h2_8daaf615',
+          packetCount: 30,
+          byteCount: 12000,
+        },
+        expectedCategory: 'Encrypted Web/API',
+        requiredFacts: ['app.example.org', 't13d1516h2_8daaf615', '30 packets (12000 bytes)'],
+      },
+      {
+        input: {
+          sessionId: 'f-unclassified',
+          protocol: 'udp',
+          dstPort: 9000,
+          packetCount: 4,
+          byteCount: 512,
+        },
+        expectedCategory: 'Unclassified Flow',
+        requiredFacts: ['UDP', '9000', '4 packets (512 bytes)'],
+      },
+    ];
+
+    for (const tc of factChecks) {
+      const insight = classifySessionHeuristic(buildSessionSummary(tc.input));
+      expect(insight.category).toBe(tc.expectedCategory);
+      expect(countSentences(insight.explanation)).toBe(2);
+      for (const fact of tc.requiredFacts) {
+        expect(insight.explanation).toContain(fact);
+      }
+    }
   });
 });

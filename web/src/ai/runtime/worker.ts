@@ -1,4 +1,9 @@
-import { parseFilter } from '../../filter/index.ts';
+import {
+  compileFilter,
+  parseFilter,
+  type FilterableRecord,
+  type FilterExpr,
+} from '../../filter/index.ts';
 import {
   classifySessionHeuristic,
   SESSION_CATEGORIES,
@@ -8,11 +13,14 @@ import {
   type SessionInsight,
   type SessionSummary,
 } from '../classifier/index.ts';
+import { isCategoryConsistentWithSummary } from '../classifier/heuristic.ts';
 import {
   DEFAULT_INFER_TIMEOUT_MS,
+  formatLocalAiError,
   LOCAL_AI_MODEL_MANIFEST,
   type DownloadProgress,
   type LocalAiBackend,
+  type LocalAiDiagnostic,
   type LocalAiWorkerRequest,
   type LocalAiWorkerResponse,
 } from './protocol.ts';
@@ -164,12 +172,185 @@ function extractJsonObject(text: string): Record<string, unknown> | null {
   return null;
 }
 
-function parseFilterChip(
+function buildFilterableRecord(summary: SessionSummary): FilterableRecord {
+  return {
+    session: summary.sessionId,
+    proto: summary.protocol,
+    ...(summary.srcPort !== undefined ? { srcPort: summary.srcPort } : {}),
+    ...(summary.dstPort !== undefined ? { dstPort: summary.dstPort } : {}),
+    ...(summary.hasReset ? { tcpFlagsRst: true } : {}),
+    ...(summary.hasRetransmit ? { tcpRetransmit: true } : {}),
+    ...(summary.tlsVersion !== undefined
+      ? { tlsVersion: summary.tlsVersion }
+      : {}),
+    ...(summary.tlsPosture === 'pqc' || summary.tlsPosture === 'hybrid'
+      ? { tlsPqc: true }
+      : summary.tlsPosture !== undefined
+        ? { tlsPqc: false }
+        : {}),
+    ...(summary.tlsPosture !== undefined
+      ? { tlsPosture: summary.tlsPosture }
+      : {}),
+    ...(summary.sni !== undefined ? { tlsSni: summary.sni } : {}),
+    ...(summary.ja4 !== undefined ? { tlsJa4: summary.ja4 } : {}),
+    ...(summary.dnsQname !== undefined ? { dnsQname: summary.dnsQname } : {}),
+    ...(summary.dnsRcode !== undefined ? { dnsRcode: summary.dnsRcode } : {}),
+    ...(summary.asn !== undefined ? { asnDst: summary.asn } : {}),
+    ...(summary.asnOrg !== undefined ? { asnOrgDst: summary.asnOrg } : {}),
+  };
+}
+
+function normalizeAsnLiteral(raw: string): string {
+  const trimmed = raw.trim().toUpperCase();
+  return trimmed.startsWith('AS') ? trimmed : `AS${trimmed}`;
+}
+
+function matchStringField(
+  candidate: string | undefined,
+  operator: '==' | '!=' | 'contains',
+  literal: string,
+  caseInsensitive: boolean,
+): boolean {
+  if (candidate === undefined || operator === '!=') {
+    return false;
+  }
+  const left = caseInsensitive ? candidate.toLowerCase() : candidate;
+  const right = caseInsensitive ? literal.toLowerCase() : literal;
+  return operator === 'contains' ? left.includes(right) : left === right;
+}
+
+function isNonEnumLiteralValid(
+  node: FilterExpr,
+  summary: SessionSummary,
+): boolean {
+  switch (node.kind) {
+    case 'logical':
+      return (
+        isNonEnumLiteralValid(node.left, summary) &&
+        isNonEnumLiteralValid(node.right, summary)
+      );
+    case 'not':
+      return isNonEnumLiteralValid(node.operand, summary);
+    case 'flag':
+      return true;
+    case 'comparison': {
+      const { field, operator, value } = node;
+      if (
+        field === 'ip' ||
+        field === 'ip.src' ||
+        field === 'ip.dst' ||
+        field === 'net' ||
+        operator === '!='
+      ) {
+        return false;
+      }
+      const strVal = String(value.value);
+      switch (field) {
+        case 'session':
+          return matchStringField(summary.sessionId, operator, strVal, false);
+        case 'asn':
+          return (
+            summary.asn !== undefined &&
+            normalizeAsnLiteral(summary.asn) === normalizeAsnLiteral(strVal)
+          );
+        case 'asn.org':
+          return matchStringField(summary.asnOrg, operator, strVal, false);
+        case 'port':
+          return (
+            typeof value.value === 'number' &&
+            (summary.srcPort === value.value || summary.dstPort === value.value)
+          );
+        case 'tls.version':
+          return matchStringField(summary.tlsVersion, operator, strVal, true);
+        case 'tls.sni':
+          return matchStringField(summary.sni, operator, strVal, true);
+        case 'tls.ja4':
+          return matchStringField(summary.ja4, operator, strVal, true);
+        case 'dns.qname':
+          return matchStringField(summary.dnsQname, operator, strVal, true);
+        case 'dns.rcode':
+          return matchStringField(summary.dnsRcode, operator, strVal, true);
+        default:
+          return true;
+      }
+    }
+  }
+}
+
+function isAstGroundedInSummary(
+  node: FilterExpr,
+  summary: SessionSummary,
+): boolean {
+  switch (node.kind) {
+    case 'logical':
+      if (node.operator === '&&') {
+        return (
+          isAstGroundedInSummary(node.left, summary) &&
+          isAstGroundedInSummary(node.right, summary)
+        );
+      }
+      return (
+        isAstGroundedInSummary(node.left, summary) ||
+        isAstGroundedInSummary(node.right, summary)
+      );
+    case 'not':
+      return false;
+    case 'flag':
+      switch (node.field) {
+        case 'tcp.retransmit':
+          return summary.hasRetransmit || (summary.retransmitCount ?? 0) > 0;
+        case 'tcp.flags.rst':
+          return summary.hasReset || (summary.resetCount ?? 0) > 0;
+        case 'tls.pqc':
+          return (
+            summary.tlsPosture === 'pqc' || summary.tlsPosture === 'hybrid'
+          );
+        default:
+          return false;
+      }
+    case 'comparison': {
+      const { field, operator, value } = node;
+      if (operator === '!=') {
+        return false;
+      }
+      switch (field) {
+        case 'proto':
+          return (
+            summary.protocol.toLowerCase() === String(value.value).toLowerCase()
+          );
+        case 'tls.posture':
+          return (
+            summary.tlsPosture !== undefined &&
+            summary.tlsPosture.toLowerCase() ===
+              String(value.value).toLowerCase()
+          );
+        case 'tls.pqc': {
+          const isPqc =
+            summary.tlsPosture === 'pqc' || summary.tlsPosture === 'hybrid';
+          return summary.tlsPosture !== undefined && value.value === isPqc;
+        }
+        case 'tcp.retransmit':
+          return (
+            value.value ===
+            (summary.hasRetransmit || (summary.retransmitCount ?? 0) > 0)
+          );
+        case 'tcp.flags.rst':
+          return (
+            value.value === (summary.hasReset || (summary.resetCount ?? 0) > 0)
+          );
+        default:
+          return isNonEnumLiteralValid(node, summary);
+      }
+    }
+  }
+}
+
+function parseValidatedFilterChip(
   raw: unknown,
-  fallbackChip: FilterChipSpec,
-): FilterChipSpec {
+  summary: SessionSummary,
+): FilterChipSpec | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return fallbackChip;
+    return null;
   }
   const obj = raw as {
     label?: unknown;
@@ -182,13 +363,26 @@ function parseFilterChip(
     typeof obj.filterExpr !== 'string' ||
     obj.filterExpr.trim().length === 0
   ) {
-    return fallbackChip;
+    return null;
   }
 
   const filterExpr = obj.filterExpr.trim();
   const parsedFilter = parseFilter(filterExpr);
   if (!parsedFilter.ast || parsedFilter.diagnostics.length > 0) {
-    return fallbackChip;
+    return null;
+  }
+
+  const compiled = compileFilter(filterExpr);
+  if (!compiled.ok || compiled.diagnostics.length > 0) {
+    return null;
+  }
+
+  if (
+    !isNonEnumLiteralValid(parsedFilter.ast, summary) ||
+    !isAstGroundedInSummary(parsedFilter.ast, summary) ||
+    !compiled.predicate(buildFilterableRecord(summary))
+  ) {
+    return null;
   }
 
   return {
@@ -200,9 +394,74 @@ function parseFilterChip(
   };
 }
 
+function hasGroundedExplanation(
+  explanation: string,
+  summary: SessionSummary,
+): boolean {
+  const lower = explanation.toLowerCase();
+  const factTokens: string[] = [];
+
+  const pushStr = (val: string | undefined): void => {
+    if (val && val.trim().length > 0) {
+      factTokens.push(val.trim().toLowerCase());
+    }
+  };
+
+  pushStr(summary.sni);
+  pushStr(summary.pqcKeyExchange);
+  pushStr(summary.ja4);
+  pushStr(summary.dnsQname);
+  pushStr(summary.dnsRcode);
+  pushStr(summary.alpn);
+  pushStr(summary.asn);
+  pushStr(summary.asnOrg);
+
+  if (summary.tlsVersion) {
+    const ver = summary.tlsVersion.trim().toLowerCase();
+    factTokens.push(ver);
+    const numMatch = ver.match(/\d+\.\d+/);
+    if (numMatch) {
+      factTokens.push(numMatch[0]);
+    }
+  }
+  if (summary.tlsPosture && summary.tlsPosture !== 'unknown') {
+    factTokens.push(summary.tlsPosture.toLowerCase());
+  }
+  if (summary.protocol && summary.protocol !== 'unknown') {
+    factTokens.push(summary.protocol.toLowerCase());
+  }
+  if (summary.sessionId && summary.sessionId !== 'unknown-session') {
+    factTokens.push(summary.sessionId.toLowerCase());
+  }
+  if (summary.srcPort !== undefined) {
+    factTokens.push(String(summary.srcPort));
+  }
+  if (summary.dstPort !== undefined) {
+    factTokens.push(String(summary.dstPort));
+  }
+  if (summary.packetCount > 0) {
+    factTokens.push(String(summary.packetCount));
+  }
+  if (summary.byteCount > 0) {
+    factTokens.push(String(summary.byteCount));
+  }
+  if (summary.retransmitCount !== undefined && summary.retransmitCount > 0) {
+    factTokens.push(String(summary.retransmitCount));
+  }
+  if (summary.resetCount !== undefined && summary.resetCount > 0) {
+    factTokens.push(String(summary.resetCount));
+  }
+  if (summary.nxdomainCount !== undefined && summary.nxdomainCount > 0) {
+    factTokens.push(String(summary.nxdomainCount));
+  }
+
+  return factTokens.some((token) => lower.includes(token));
+}
+
 /**
  * Parses raw LLM text generation output into a validated {@link SessionInsight},
- * returning `null` if required fields are missing or malformed.
+ * returning `null` if required fields are missing, malformed, contradictory,
+ * ungrounded, or contain an invalid/hallucinated filter chip.
  */
 export function parseModelInsightResponse(
   rawOutput: unknown,
@@ -219,19 +478,26 @@ export function parseModelInsightResponse(
     return null;
   }
 
-  const category = parsed.category;
-  if (typeof category !== 'string' || !CATEGORY_SET.has(category)) {
+  const rawCategory = parsed.category;
+  if (typeof rawCategory !== 'string' || !CATEGORY_SET.has(rawCategory)) {
+    return null;
+  }
+  const category = rawCategory as SessionCategory;
+  if (!isCategoryConsistentWithSummary(category, summary)) {
     return null;
   }
 
   const explanation =
     typeof parsed.explanation === 'string' ? parsed.explanation.trim() : '';
-  if (!explanation) {
+  if (!explanation || !hasGroundedExplanation(explanation, summary)) {
     return null;
   }
 
-  const heuristic = classifySessionHeuristic(summary);
-  const filterChip = parseFilterChip(parsed.filterChip, heuristic.filterChip);
+  const filterChip = parseValidatedFilterChip(parsed.filterChip, summary);
+  if (!filterChip) {
+    return null;
+  }
+
   const source: InsightSource =
     backend === 'webgpu' ? 'local-llm-webgpu' : 'local-llm-wasm';
 
@@ -245,7 +511,7 @@ export function parseModelInsightResponse(
       : 0.85;
 
   return {
-    category: category as SessionCategory,
+    category,
     explanation: explanation.slice(0, MAX_EXPLANATION_LENGTH),
     source,
     filterChip,
@@ -310,11 +576,18 @@ export function createLocalAiWorkerHandler(
 
   let generator: TextGenerationRunner | null = null;
   let activeBackend: LocalAiBackend | null = null;
-  let initPromise: Promise<LocalAiBackend> | null = null;
+  let activeDiagnostic: LocalAiDiagnostic | null = null;
+  let initPromise: Promise<{
+    readonly backend: LocalAiBackend;
+    readonly diagnostic: LocalAiDiagnostic | null;
+  }> | null = null;
 
-  async function initializePipeline(): Promise<LocalAiBackend> {
+  async function initializePipeline(): Promise<{
+    readonly backend: LocalAiBackend;
+    readonly diagnostic: LocalAiDiagnostic | null;
+  }> {
     if (generator && activeBackend) {
-      return activeBackend;
+      return { backend: activeBackend, diagnostic: activeDiagnostic };
     }
     if (initPromise) {
       return initPromise;
@@ -330,7 +603,12 @@ export function createLocalAiWorkerHandler(
         throw err;
       }
 
-      postResponse({ type: 'state', state: 'downloading', backend: null });
+      postResponse({
+        type: 'state',
+        state: 'downloading',
+        backend: null,
+        diagnostic: null,
+      });
 
       const transformers = await loadTransformers();
       if (transformers.env) {
@@ -342,6 +620,8 @@ export function createLocalAiWorkerHandler(
       const progressCallback = (info: Record<string, unknown>) => {
         postResponse({ type: 'progress', progress: normalizeProgress(info) });
       };
+
+      let fallbackDiagnostic: LocalAiDiagnostic | null = null;
 
       if (hasWebGpu) {
         try {
@@ -355,13 +635,29 @@ export function createLocalAiWorkerHandler(
             },
           );
           activeBackend = 'webgpu';
-          return 'webgpu';
+          activeDiagnostic = null;
+          return { backend: 'webgpu' as const, diagnostic: null };
         } catch (webgpuErr) {
           if (!hasWasm) {
             throw webgpuErr;
           }
-          // Fall back automatically to WASM when WebGPU initialization fails.
+          const detail =
+            webgpuErr instanceof Error ? webgpuErr.message : String(webgpuErr);
+          fallbackDiagnostic = {
+            code: 'webgpu-init-failed-fallback-wasm',
+            severity: 'warning',
+            message:
+              'WebGPU initialization failed; falling back to WebAssembly (WASM) backend.',
+            detail,
+          };
         }
+      } else if (hasWasm) {
+        fallbackDiagnostic = {
+          code: 'webgpu-unavailable-fallback-wasm',
+          severity: 'warning',
+          message:
+            'WebGPU adapter unavailable; falling back to WebAssembly (WASM) backend.',
+        };
       }
 
       generator = await transformers.pipeline(
@@ -374,11 +670,13 @@ export function createLocalAiWorkerHandler(
         },
       );
       activeBackend = 'wasm';
-      return 'wasm';
+      activeDiagnostic = fallbackDiagnostic;
+      return { backend: 'wasm' as const, diagnostic: fallbackDiagnostic };
     })().catch((err) => {
       initPromise = null;
       generator = null;
       activeBackend = null;
+      activeDiagnostic = null;
       throw err;
     });
 
@@ -387,26 +685,41 @@ export function createLocalAiWorkerHandler(
 
   async function handleInit(requestId: string): Promise<void> {
     try {
-      const backend = await initializePipeline();
-      postResponse({ type: 'state', state: 'ready', backend, error: null });
-      postResponse({ type: 'init_result', requestId, ok: true, backend });
+      const { backend, diagnostic } = await initializePipeline();
+      postResponse({
+        type: 'state',
+        state: 'ready',
+        backend,
+        error: null,
+        diagnostic,
+      });
+      postResponse({
+        type: 'init_result',
+        requestId,
+        ok: true,
+        backend,
+        diagnostic,
+      });
     } catch (err) {
       const unsupported = Boolean(
         (err as { unsupported?: boolean } | null)?.unsupported,
       );
-      const message = err instanceof Error ? err.message : String(err);
+      const formatted = formatLocalAiError(err);
+      const diagnostic = unsupported ? null : formatted.diagnostic;
       postResponse({
         type: 'state',
         state: unsupported ? 'unsupported' : 'error',
         backend: null,
-        error: message,
+        error: formatted.message,
+        diagnostic,
       });
       postResponse({
         type: 'init_result',
         requestId,
         ok: false,
         unsupported,
-        error: message,
+        error: formatted.message,
+        diagnostic,
       });
     }
   }
@@ -479,6 +792,7 @@ export function createLocalAiWorkerHandler(
     const current = generator;
     generator = null;
     activeBackend = null;
+    activeDiagnostic = null;
     initPromise = null;
     if (current && typeof current.dispose === 'function') {
       try {

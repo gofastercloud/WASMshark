@@ -5,6 +5,7 @@ import {
 } from '../../filter/index.ts';
 import type {
   FilterChipSpec,
+  SessionCategory,
   SessionInsight,
   SessionSummary,
 } from './types.ts';
@@ -164,6 +165,129 @@ function describeVolume(summary: SessionSummary): string {
   return `${summary.packetCount} packets (${summary.byteCount} bytes)`;
 }
 
+function formatPorts(summary: SessionSummary): string | undefined {
+  if (summary.srcPort !== undefined && summary.dstPort !== undefined) {
+    return `ports ${summary.srcPort}->${summary.dstPort}`;
+  }
+  if (summary.dstPort !== undefined) {
+    return `port ${summary.dstPort}`;
+  }
+  if (summary.srcPort !== undefined) {
+    return `source port ${summary.srcPort}`;
+  }
+  return undefined;
+}
+
+function formatAsn(summary: SessionSummary): string | undefined {
+  if (summary.asn && summary.asnOrg) {
+    return `${summary.asn} (${summary.asnOrg})`;
+  }
+  return summary.asn ?? summary.asnOrg;
+}
+
+function formatTlsMeta(summary: SessionSummary): string {
+  const parts: string[] = [];
+  if (summary.tlsVersion) {
+    parts.push(summary.tlsVersion);
+  }
+  if (summary.alpn) {
+    parts.push(`ALPN ${summary.alpn}`);
+  }
+  if (summary.ja4) {
+    parts.push(`JA4 ${summary.ja4}`);
+  }
+  const ports = formatPorts(summary);
+  if (ports) {
+    parts.push(ports);
+  }
+  return parts.join(', ');
+}
+
+function hasRetransmitSignal(summary: SessionSummary): boolean {
+  return (
+    summary.hasRetransmit ||
+    (summary.retransmitCount !== undefined && summary.retransmitCount > 0) ||
+    hasAnyFlag(summary.anomalyFlags, new Set(['tcp_retransmit', 'retransmit']))
+  );
+}
+
+function hasResetSignal(summary: SessionSummary): boolean {
+  return (
+    summary.hasReset ||
+    (summary.resetCount !== undefined && summary.resetCount > 0) ||
+    hasAnyFlag(summary.anomalyFlags, new Set(['tcp_rst', 'reset', 'rst']))
+  );
+}
+
+function isDnsSession(summary: SessionSummary): boolean {
+  return (
+    summary.protocol === 'dns' ||
+    summary.dstPort === 53 ||
+    Boolean(summary.dnsQname) ||
+    (summary.nxdomainCount !== undefined && summary.nxdomainCount > 0)
+  );
+}
+
+function isQuicSession(summary: SessionSummary): boolean {
+  return (
+    summary.protocol === 'quic' ||
+    summary.alpn === 'h3' ||
+    summary.alpn === 'h3-29'
+  );
+}
+
+function isEncryptedWebSession(summary: SessionSummary): boolean {
+  return (
+    summary.protocol === 'tls' ||
+    summary.protocol === 'https' ||
+    summary.dstPort === 443 ||
+    summary.dstPort === 8443 ||
+    Boolean(
+      summary.sni ||
+        summary.ja4 ||
+        summary.alpn ||
+        summary.tlsVersion ||
+        summary.tlsPosture,
+    )
+  );
+}
+
+/**
+ * Checks whether a classification category is consistent with the observed
+ * facts in a {@link SessionSummary} (used to reject contradictory LLM outputs).
+ */
+export function isCategoryConsistentWithSummary(
+  category: SessionCategory,
+  summary: SessionSummary,
+): boolean {
+  switch (category) {
+    case 'PQC-Secured API':
+      return summary.tlsPosture === 'pqc' || summary.tlsPosture === 'hybrid';
+    case 'HNDL-Exposed Legacy TLS':
+      return (
+        summary.tlsPosture === 'classical' ||
+        summary.tlsPosture === 'legacy' ||
+        isLegacyTlsVersion(summary.tlsVersion)
+      );
+    case 'Suspicious DNS / High Entropy':
+      return isDnsSession(summary);
+    case 'Retransmit / Reset Anomaly':
+      return (
+        hasRetransmitSignal(summary) ||
+        hasResetSignal(summary) ||
+        hasAnyFlag(summary.anomalyFlags, RETRANSMIT_RESET_FLAGS)
+      );
+    case 'QUIC Media/Web':
+      return isQuicSession(summary);
+    case 'Local Control Plane':
+      return isLocalControlPlane(summary);
+    case 'Encrypted Web/API':
+      return isEncryptedWebSession(summary);
+    case 'Unclassified Flow':
+      return true;
+  }
+}
+
 /**
  * Deterministic, zero-download heuristic classifier that maps a sanitized
  * {@link SessionSummary} to a structured {@link SessionInsight}.
@@ -171,32 +295,39 @@ function describeVolume(summary: SessionSummary): string {
 export function classifySessionHeuristic(
   summary: SessionSummary,
 ): SessionInsight {
+  const ports = formatPorts(summary);
+  const asnInfo = formatAsn(summary);
+
   // 1. Transport anomaly: TCP retransmissions or resets
-  const hasRetransmitSignal =
-    summary.hasRetransmit ||
-    hasAnyFlag(summary.anomalyFlags, new Set(['tcp_retransmit', 'retransmit']));
-  const hasResetSignal =
-    summary.hasReset ||
-    hasAnyFlag(summary.anomalyFlags, new Set(['tcp_rst', 'reset', 'rst']));
+  const retransmit = hasRetransmitSignal(summary);
+  const reset = hasResetSignal(summary);
   if (
-    hasRetransmitSignal ||
-    hasResetSignal ||
+    retransmit ||
+    reset ||
     hasAnyFlag(summary.anomalyFlags, RETRANSMIT_RESET_FLAGS)
   ) {
+    const retxLabel =
+      summary.retransmitCount !== undefined && summary.retransmitCount > 0
+        ? `${summary.retransmitCount} TCP retransmissions`
+        : 'TCP retransmissions';
+    const rstLabel =
+      summary.resetCount !== undefined && summary.resetCount > 0
+        ? `${summary.resetCount} TCP resets`
+        : 'TCP RST flags';
     const issueLabel =
-      hasRetransmitSignal && hasResetSignal
-        ? 'TCP retransmissions and connection resets'
-        : hasRetransmitSignal
-          ? 'TCP packet retransmissions'
-          : 'abrupt TCP connection resets';
+      retransmit && reset
+        ? `${retxLabel} and ${rstLabel}`
+        : retransmit
+          ? retxLabel
+          : rstLabel;
     const filterChip: FilterChipSpec =
-      hasRetransmitSignal && hasResetSignal
+      retransmit && reset
         ? {
             label: 'Isolate Retransmit/RST',
             filterExpr: 'tcp.retransmit || tcp.flags.rst',
             description: 'Show sessions with retransmissions or TCP resets',
           }
-        : hasRetransmitSignal
+        : retransmit
           ? {
               label: 'Isolate Retransmits',
               filterExpr: 'tcp.retransmit',
@@ -208,11 +339,13 @@ export function classifySessionHeuristic(
               description: 'Show sessions with TCP RST flags',
             };
 
+    const target = summary.sni ? ` to ${summary.sni}` : '';
+    const location = [ports, asnInfo].filter(Boolean).join(' via ');
     return {
       category: 'Retransmit / Reset Anomaly',
       explanation: formatTwoSentences(
-        `This ${summary.protocol.toUpperCase()} session exhibited ${issueLabel} across ${describeVolume(summary)}`,
-        'Check for packet loss, firewall intervention, or unstable upstream peers along this path',
+        `This ${summary.protocol.toUpperCase()} session${target} recorded ${issueLabel} across ${describeVolume(summary)}`,
+        `Observed on ${location || `session ${summary.sessionId}`}${summary.tlsVersion ? ` (${summary.tlsVersion})` : ''}, indicating path packet loss or peer-initiated teardown`,
       ),
       source: 'heuristic',
       filterChip,
@@ -221,16 +354,21 @@ export function classifySessionHeuristic(
   }
 
   // 2. Suspicious DNS / High Entropy
-  const isDns = summary.protocol === 'dns' || summary.dstPort === 53 || Boolean(summary.dnsQname);
+  const isDns = isDnsSession(summary);
   const highEntropy = isHighEntropyDnsName(summary.dnsQname);
   const badRcode =
-    summary.dnsRcode !== undefined &&
-    SUSPICIOUS_DNS_RCODES.has(summary.dnsRcode.toUpperCase());
+    (summary.dnsRcode !== undefined &&
+      SUSPICIOUS_DNS_RCODES.has(summary.dnsRcode.toUpperCase())) ||
+    (summary.nxdomainCount !== undefined && summary.nxdomainCount > 0);
   const dnsAnomalyFlag = hasAnyFlag(summary.anomalyFlags, DNS_ANOMALY_FLAGS);
   if (isDns && (highEntropy || badRcode || dnsAnomalyFlag)) {
+    const nxDetail =
+      summary.nxdomainCount !== undefined && summary.nxdomainCount > 0
+        ? `${summary.nxdomainCount} NXDOMAIN responses`
+        : undefined;
     const reason = highEntropy
-      ? 'a high-entropy domain label consistent with tunneling or DGA activity'
-      : `anomalous DNS response code ${summary.dnsRcode ?? 'error'}`;
+      ? 'a high-entropy domain label'
+      : (nxDetail ?? `DNS response code ${summary.dnsRcode ?? 'error'}`);
     const filterChip: FilterChipSpec = summary.dnsQname
       ? {
           label: 'Isolate DNS Query',
@@ -249,11 +387,15 @@ export function classifySessionHeuristic(
             description: 'Filter all DNS sessions',
           };
 
+    const rcodeClause = summary.dnsRcode
+      ? `rcode ${summary.dnsRcode}`
+      : 'anomalous query entropy';
+    const countClause = nxDetail ? ` (${nxDetail})` : '';
     return {
       category: 'Suspicious DNS / High Entropy',
       explanation: formatTwoSentences(
-        `This DNS session${summary.dnsQname ? ` for ${summary.dnsQname}` : ''} shows ${reason}`,
-        'Inspect the queried domain and destination resolver for potential data exfiltration or misconfiguration',
+        `DNS session${summary.dnsQname ? ` for ${summary.dnsQname}` : ''} on ${ports ?? 'port 53'} showed ${reason} across ${describeVolume(summary)}`,
+        `Observed ${rcodeClause}${countClause}${asnInfo ? ` via ${asnInfo}` : ''}, consistent with DGA, DNS tunneling, or resolver errors`,
       ),
       source: 'heuristic',
       filterChip,
@@ -267,11 +409,12 @@ export function classifySessionHeuristic(
     const kex = summary.pqcKeyExchange
       ? ` using ${summary.pqcKeyExchange}`
       : ` with ${summary.tlsPosture} posture`;
+    const meta = formatTlsMeta(summary);
     return {
       category: 'PQC-Secured API',
       explanation: formatTwoSentences(
-        `This encrypted session${target} negotiated post-quantum key exchange${kex}`,
-        'Traffic is protected against harvest-now-decrypt-later collection with no transport anomalies observed',
+        `This ${summary.tlsVersion ?? summary.protocol.toUpperCase()} session${target} negotiated ${summary.tlsPosture} post-quantum key exchange${kex} across ${describeVolume(summary)}`,
+        `Observed ${meta || `tlsPosture=${summary.tlsPosture}`}${asnInfo ? ` via ${asnInfo}` : ''}, protecting traffic against harvest-now-decrypt-later collection`,
       ),
       source: 'heuristic',
       filterChip: {
@@ -284,17 +427,17 @@ export function classifySessionHeuristic(
   }
 
   // 4. QUIC Media/Web
-  if (
-    summary.protocol === 'quic' ||
-    summary.alpn === 'h3' ||
-    summary.alpn === 'h3-29'
-  ) {
+  if (isQuicSession(summary)) {
     const target = summary.sni ? ` to ${summary.sni}` : '';
+    const alpnDetail = summary.alpn ? ` using ALPN ${summary.alpn}` : '';
+    const meta = [ports, summary.tlsPosture ? `tlsPosture=${summary.tlsPosture}` : undefined, summary.ja4 ? `JA4 ${summary.ja4}` : undefined]
+      .filter(Boolean)
+      .join(', ');
     return {
       category: 'QUIC Media/Web',
       explanation: formatTwoSentences(
-        `This UDP-based QUIC flow${target} carries multiplexed HTTP/3 web or media traffic across ${describeVolume(summary)}`,
-        'Review SNI and ASN attribution to confirm whether the endpoint is an expected CDN or media service',
+        `This QUIC session${target}${alpnDetail} transferred ${describeVolume(summary)}`,
+        `Observed ${meta || `protocol ${summary.protocol}`}${asnInfo ? ` via ${asnInfo}` : ''}, matching multiplexed HTTP/3 media or web delivery`,
       ),
       source: 'heuristic',
       filterChip: {
@@ -314,11 +457,13 @@ export function classifySessionHeuristic(
   ) {
     const target = summary.sni ? ` to ${summary.sni}` : '';
     const version = summary.tlsVersion ? ` (${summary.tlsVersion})` : '';
+    const posture = summary.tlsPosture ?? 'classical';
+    const meta = formatTlsMeta(summary);
     return {
       category: 'HNDL-Exposed Legacy TLS',
       explanation: formatTwoSentences(
-        `This TLS session${target}${version} relies on classical key exchange without post-quantum protection`,
-        'Recorded ciphertext remains vulnerable to future quantum decryption and should be prioritized for PQC migration',
+        `This TLS session${target}${version} negotiated ${posture} key exchange without PQC across ${describeVolume(summary)}`,
+        `Observed ${meta || `tlsPosture=${posture}`}${asnInfo ? ` via ${asnInfo}` : ''}, leaving recorded ciphertext exposed to harvest-now-decrypt-later attacks`,
       ),
       source: 'heuristic',
       filterChip: {
@@ -342,11 +487,25 @@ export function classifySessionHeuristic(
         }
       : buildProtocolOrPortChip(summary);
 
+    const reasons: string[] = [];
+    if (summary.protocol === 'arp' || summary.protocol === 'icmp') {
+      reasons.push(`protocol ${summary.protocol.toUpperCase()}`);
+    }
+    if (summary.asn && LOCAL_ASN_TAGS.has(summary.asn.toUpperCase())) {
+      reasons.push(`ASN tag ${summary.asn}`);
+    }
+    if (
+      (summary.dstPort !== undefined && CONTROL_PLANE_PORTS.has(summary.dstPort)) ||
+      (summary.srcPort !== undefined && CONTROL_PLANE_PORTS.has(summary.srcPort))
+    ) {
+      reasons.push(ports ?? 'control-plane port');
+    }
+
     return {
       category: 'Local Control Plane',
       explanation: formatTwoSentences(
-        `This ${summary.protocol.toUpperCase()} flow operates on local or control-plane infrastructure across ${describeVolume(summary)}`,
-        'Such traffic typically reflects internal service discovery, address resolution, or host management',
+        `This ${summary.protocol.toUpperCase()} flow on ${ports ?? `session ${summary.sessionId}`} transferred ${describeVolume(summary)}`,
+        `Matched ${reasons.join(' and ')}${asnInfo && !reasons.some((r) => r.includes(summary.asn ?? '')) ? ` (${asnInfo})` : ''}, indicating local discovery or host control-plane traffic`,
       ),
       source: 'heuristic',
       filterChip,
@@ -355,13 +514,7 @@ export function classifySessionHeuristic(
   }
 
   // 7. Encrypted Web/API
-  if (
-    summary.protocol === 'tls' ||
-    summary.protocol === 'https' ||
-    summary.dstPort === 443 ||
-    summary.dstPort === 8443 ||
-    Boolean(summary.sni || summary.ja4 || summary.alpn || summary.tlsVersion)
-  ) {
+  if (isEncryptedWebSession(summary)) {
     const target = summary.sni ? ` to ${summary.sni}` : '';
     const filterChip: FilterChipSpec = summary.sni
       ? {
@@ -381,11 +534,12 @@ export function classifySessionHeuristic(
             description: 'Filter all TLS sessions',
           };
 
+    const meta = formatTlsMeta(summary);
     return {
       category: 'Encrypted Web/API',
       explanation: formatTwoSentences(
-        `This encrypted web or API session${target} transferred ${describeVolume(summary)}`,
-        'TLS posture metadata is incomplete, so verify the negotiated cipher and certificate details if deeper inspection is needed',
+        `This encrypted ${summary.protocol.toUpperCase()} session${target} transferred ${describeVolume(summary)}`,
+        `Observed ${meta || `protocol ${summary.protocol}`}${summary.tlsPosture ? ` with tlsPosture=${summary.tlsPosture}` : ' with incomplete PQC posture'}${asnInfo ? ` via ${asnInfo}` : ''}`,
       ),
       source: 'heuristic',
       filterChip,
@@ -397,8 +551,8 @@ export function classifySessionHeuristic(
   return {
     category: 'Unclassified Flow',
     explanation: formatTwoSentences(
-      `This ${summary.protocol.toUpperCase()} session transferred ${describeVolume(summary)} without matching a specialized security profile`,
-      'Filter by protocol or port to inspect peer endpoints alongside adjacent capture flows',
+      `This ${summary.protocol.toUpperCase()} flow on ${ports ?? `session ${summary.sessionId}`} transferred ${describeVolume(summary)}`,
+      `No TLS, DNS, QUIC, or transport-anomaly signature matched protocol ${summary.protocol}${asnInfo ? ` (${asnInfo})` : ''}`,
     ),
     source: 'heuristic',
     filterChip: buildProtocolOrPortChip(summary),

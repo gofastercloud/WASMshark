@@ -12,6 +12,7 @@ import {
   LOCAL_AI_MODEL_MANIFEST,
   LOCAL_AI_STATES,
   LocalAiClient,
+  parseModelInsightResponse,
   type CacheStorageLike,
   type LocalAiState,
   type LocalAiWorkerLike,
@@ -140,6 +141,11 @@ describe('protocol & manifest', () => {
     expect(LOCAL_AI_MODEL_MANIFEST.wasmDtype).toBe('q4');
     expect(LOCAL_AI_MODEL_MANIFEST.approxMinSizeMb).toBe(200);
     expect(LOCAL_AI_MODEL_MANIFEST.approxMaxSizeMb).toBe(350);
+    expect(LOCAL_AI_MODEL_MANIFEST.allowedHosts).toEqual([
+      'huggingface.co',
+      '*.hf.co',
+      'cas-bridge.xethub.hf.co',
+    ]);
     expect(LOCAL_AI_STATES).toEqual([
       'idle',
       'downloading',
@@ -315,11 +321,15 @@ describe('Worker WebGPU -> WASM fallback & inference resilience', () => {
 
     await handler({ data: { type: 'init', requestId: 'i1' } });
     expect(pipelineCalls).toEqual([{ device: 'wasm', dtype: 'q4' }]);
-    expect(responses.find((r) => r.type === 'init_result')).toEqual({
+    expect(responses.find((r) => r.type === 'init_result')).toMatchObject({
       type: 'init_result',
       requestId: 'i1',
       ok: true,
       backend: 'wasm',
+      diagnostic: {
+        code: 'webgpu-unavailable-fallback-wasm',
+        severity: 'warning',
+      },
     });
 
     await handler({
@@ -356,11 +366,228 @@ describe('Worker WebGPU -> WASM fallback & inference resilience', () => {
       { device: 'webgpu', dtype: 'q4f16' },
       { device: 'wasm', dtype: 'q4' },
     ]);
-    expect(responses.find((r) => r.type === 'init_result')).toEqual({
+    expect(responses.find((r) => r.type === 'init_result')).toMatchObject({
       type: 'init_result',
       requestId: 'i2',
       ok: true,
       backend: 'wasm',
+      diagnostic: {
+        code: 'webgpu-init-failed-fallback-wasm',
+        severity: 'warning',
+        detail: 'WebGPU shader compilation failed',
+      },
+    });
+  });
+
+  it('surfaces WebGPU-to-WASM fallback diagnostic and translates Failed to fetch errors on LocalAiClient', async () => {
+    const fallbackHandler = createLocalAiWorkerHandler(
+      (msg) =>
+        fallbackWorker.onmessage?.({
+          data: msg,
+        } as MessageEvent<LocalAiWorkerResponse>),
+      {
+        loadTransformers: async () =>
+          ({
+            pipeline: async () => async () => [],
+          }) as unknown as TransformersModuleLike,
+        getNavigator: () => ({ gpu: { requestAdapter: async () => null } }),
+        isWasmSupported: () => true,
+      },
+    );
+    const fallbackWorker = new InMemoryMockWorker(fallbackHandler);
+    const fallbackClient = new LocalAiClient({
+      workerFactory: () => fallbackWorker,
+    });
+
+    const fallbackStatus = await fallbackClient.enableLocalAI();
+    expect(fallbackStatus.state).toBe('ready');
+    expect(fallbackStatus.backend).toBe('wasm');
+    expect(fallbackStatus.diagnostic).toMatchObject({
+      code: 'webgpu-unavailable-fallback-wasm',
+      severity: 'warning',
+    });
+
+    const fetchFailHandler = createLocalAiWorkerHandler(
+      (msg) =>
+        fetchFailWorker.onmessage?.({
+          data: msg,
+        } as MessageEvent<LocalAiWorkerResponse>),
+      {
+        loadTransformers: async () =>
+          ({
+            pipeline: async () => {
+              throw new TypeError('Failed to fetch');
+            },
+          }) as unknown as TransformersModuleLike,
+        getNavigator: () => undefined,
+        isWasmSupported: () => true,
+      },
+    );
+    const fetchFailWorker = new InMemoryMockWorker(fetchFailHandler);
+    const fetchFailClient = new LocalAiClient({
+      workerFactory: () => fetchFailWorker,
+    });
+
+    const failStatus = await fetchFailClient.enableLocalAI();
+    expect(failStatus.state).toBe('error');
+    expect(failStatus.error).toContain('Content-Security-Policy');
+    expect(failStatus.error).toContain('huggingface.co');
+    expect(failStatus.diagnostic).toMatchObject({
+      code: 'network-fetch-failed',
+      severity: 'error',
+    });
+    expect(failStatus.diagnostic?.message).toContain('cas-bridge.xethub.hf.co');
+  });
+
+  it('rejects hallucinated, contradictory, ungrounded, or invalid-chip LLM output without substituting heuristic chips', async () => {
+    const tlsSummary = makeSampleSummary();
+    const legacySummary = buildSessionSummary({
+      sessionId: 'sess-legacy',
+      protocol: 'tls',
+      dstPort: 443,
+      tlsPosture: 'classical',
+      tlsVersion: 'TLS 1.2',
+      sni: 'legacy.example.com',
+      packetCount: 10,
+      byteCount: 1500,
+    });
+
+    // 1. Hallucinated SNI in filterExpr
+    expect(
+      parseModelInsightResponse(
+        JSON.stringify({
+          category: 'PQC-Secured API',
+          explanation: 'TLS 1.3 session to api.example.com uses hybrid X25519MLKEM768.',
+          filterChip: {
+            label: 'Isolate Evil',
+            filterExpr: 'tls.sni == "hallucinated.evil.example"',
+          },
+          confidence: 0.9,
+        }),
+        tlsSummary,
+        'webgpu',
+      ),
+    ).toBeNull();
+
+    // 2. Syntactically invalid filterExpr
+    expect(
+      parseModelInsightResponse(
+        JSON.stringify({
+          category: 'PQC-Secured API',
+          explanation: 'TLS 1.3 session to api.example.com uses hybrid X25519MLKEM768.',
+          filterChip: {
+            label: 'Broken Chip',
+            filterExpr: 'tls.sni == ',
+          },
+        }),
+        tlsSummary,
+        'webgpu',
+      ),
+    ).toBeNull();
+
+    // 3. Stripped IP field in filterExpr
+    expect(
+      parseModelInsightResponse(
+        JSON.stringify({
+          category: 'PQC-Secured API',
+          explanation: 'TLS 1.3 session to api.example.com uses hybrid X25519MLKEM768.',
+          filterChip: {
+            label: 'IP Chip',
+            filterExpr: 'ip == 10.0.0.1',
+          },
+        }),
+        tlsSummary,
+        'webgpu',
+      ),
+    ).toBeNull();
+
+    // 4. Contradictory categories
+    expect(
+      parseModelInsightResponse(
+        JSON.stringify({
+          category: 'PQC-Secured API',
+          explanation: 'TLS 1.2 session to legacy.example.com uses classical posture.',
+          filterChip: { label: 'TLS', filterExpr: 'proto == tls' },
+        }),
+        legacySummary,
+        'wasm',
+      ),
+    ).toBeNull();
+
+    expect(
+      parseModelInsightResponse(
+        JSON.stringify({
+          category: 'Suspicious DNS / High Entropy',
+          explanation: 'TLS session to api.example.com.',
+          filterChip: { label: 'TLS', filterExpr: 'proto == tls' },
+        }),
+        tlsSummary,
+        'wasm',
+      ),
+    ).toBeNull();
+
+    expect(
+      parseModelInsightResponse(
+        JSON.stringify({
+          category: 'Retransmit / Reset Anomaly',
+          explanation: 'TLS session to api.example.com.',
+          filterChip: { label: 'TLS', filterExpr: 'proto == tls' },
+        }),
+        tlsSummary,
+        'wasm',
+      ),
+    ).toBeNull();
+
+    // 5. Ungrounded explanation lacking concrete session facts
+    expect(
+      parseModelInsightResponse(
+        JSON.stringify({
+          category: 'PQC-Secured API',
+          explanation: 'This network flow appears healthy and encrypted.',
+          filterChip: { label: 'PQC', filterExpr: 'tls.pqc == true' },
+        }),
+        tlsSummary,
+        'webgpu',
+      ),
+    ).toBeNull();
+
+    // 6. Verify handleInfer falls back to heuristic (source: 'heuristic', fallbackUsed: true)
+    const responses: LocalAiWorkerResponse[] = [];
+    const handler = createLocalAiWorkerHandler((msg) => responses.push(msg), {
+      loadTransformers: async () =>
+        ({
+          pipeline: async () => async () => [
+            {
+              generated_text: JSON.stringify({
+                category: 'PQC-Secured API',
+                explanation: 'TLS 1.3 session to api.example.com.',
+                filterChip: {
+                  label: 'Hallucinated',
+                  filterExpr: 'tls.sni == "wrong.example.com"',
+                },
+              }),
+            },
+          ],
+        }) as unknown as TransformersModuleLike,
+      getNavigator: () => undefined,
+      isWasmSupported: () => true,
+    });
+
+    await handler({ data: { type: 'init', requestId: 'i-hallucinated' } });
+    await handler({
+      data: { type: 'infer', requestId: 'inf-hallucinated', summary: tlsSummary },
+    });
+    const inferRes = responses.find(
+      (r) => r.type === 'infer_result' && r.requestId === 'inf-hallucinated',
+    );
+    expect(inferRes).toMatchObject({
+      type: 'infer_result',
+      requestId: 'inf-hallucinated',
+      fallbackUsed: true,
+      insight: {
+        ...classifySessionHeuristic(tlsSummary),
+        source: 'heuristic',
+      },
     });
   });
 

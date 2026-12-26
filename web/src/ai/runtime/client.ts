@@ -13,6 +13,7 @@ import {
 import {
   createInitialLocalAiStatus,
   DEFAULT_INFER_TIMEOUT_MS,
+  formatLocalAiError,
   type LocalAiStatus,
   type LocalAiWorkerRequest,
   type LocalAiWorkerResponse,
@@ -106,6 +107,7 @@ export class LocalAiClient {
         backend: null,
         progress: null,
         error: 'Web Workers are not supported in this environment.',
+        diagnostic: null,
       });
       return this.status;
     }
@@ -118,6 +120,7 @@ export class LocalAiClient {
         backend: null,
         progress: null,
         error: null,
+        diagnostic: null,
       });
 
       const requestId = this.allocateRequestId('init');
@@ -204,13 +207,16 @@ export class LocalAiClient {
     const worker = this.workerFactory();
     worker.onmessage = (event) => this.handleWorkerMessage(event.data);
     worker.onerror = (event) => {
-      const message = event?.message || 'Local AI Web Worker crashed.';
+      const formatted = formatLocalAiError(
+        event?.message || 'Local AI Web Worker crashed.',
+      );
       this.teardownWorker(false);
       this.updateStatus({
         state: 'error',
         backend: null,
         progress: null,
-        error: message,
+        error: formatted.message,
+        diagnostic: formatted.diagnostic,
       });
       this.pendingInitResolve?.(this.status);
       this.pendingInitResolve = null;
@@ -226,6 +232,9 @@ export class LocalAiClient {
           state: msg.state,
           ...(msg.backend !== undefined ? { backend: msg.backend } : {}),
           ...(msg.error !== undefined ? { error: msg.error } : {}),
+          ...(msg.diagnostic !== undefined
+            ? { diagnostic: msg.diagnostic }
+            : {}),
         });
         break;
       }
@@ -240,6 +249,7 @@ export class LocalAiClient {
             backend: msg.backend,
             progress: null,
             error: null,
+            diagnostic: msg.diagnostic ?? null,
           });
         } else {
           this.teardownWorker(false);
@@ -248,6 +258,7 @@ export class LocalAiClient {
             backend: null,
             progress: null,
             error: msg.error,
+            diagnostic: msg.diagnostic ?? null,
           });
         }
         this.pendingInitResolve?.(this.status);
