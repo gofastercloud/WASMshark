@@ -1,4 +1,12 @@
+import type { SessionSummaryInput } from './ai/classifier/index.ts';
+import { LocalAiClient } from './ai/runtime/index.ts';
 import { AsnResolver } from './asn/index.ts';
+import {
+  createAiOptInControls,
+  createSessionInsightPanel,
+  type AiOptInControlsHandle,
+  type SessionInsightPanelHandle,
+} from './components/ai/index.ts';
 import {
   createDissectionTree,
   createFilterBar,
@@ -31,6 +39,7 @@ import {
   type Viz3dViewportHandle,
 } from './viz3d/ui/Viz3dViewport.ts';
 import type { WasmWorkerClient } from './worker/client.ts';
+import { buildDatasetFromDissectedCapture } from './worker/datasetAdapter.ts';
 import type { CaptureIndex } from './worker/types.ts';
 
 /** Combined packet presentation, filterable attributes, dissection, and raw bytes. */
@@ -50,7 +59,9 @@ export interface WorkspaceDataset {
 
 /** Configuration options for {@link createApp}. */
 export interface AppOptions {
-  readonly client?: Pick<WasmWorkerClient, 'parseCapture'>;
+  readonly client?: Pick<WasmWorkerClient, 'parseCapture'> &
+    Partial<Pick<WasmWorkerClient, 'dissectCapture'>>;
+  readonly aiClient?: LocalAiClient;
   readonly initialDataset?: WorkspaceDataset;
   readonly asnResolver?: AsnResolver;
   readonly doc?: Document;
@@ -64,6 +75,8 @@ export interface AppHandle {
   readonly asnControl: AsnImportControlHandle;
   readonly streamFollower: SessionStreamFollowerHandle;
   readonly viz3dViewport: Viz3dViewportHandle;
+  readonly aiControls: AiOptInControlsHandle;
+  readonly insightPanel: SessionInsightPanelHandle;
   setDataset(dataset: WorkspaceDataset): void;
   applyFilter(expr: string): void;
   selectPacket(index: number | null): void;
@@ -176,6 +189,149 @@ function extractPostureSessions(
   return sessions;
 }
 
+function getPacketSessionId(
+  record: WorkspacePacketRecord,
+): string | undefined {
+  return (
+    record.sessionId ??
+    (record.filterRecord.session !== undefined
+      ? String(record.filterRecord.session)
+      : undefined)
+  );
+}
+
+function buildPacketsBySessionMap(
+  packets: readonly WorkspacePacketRecord[],
+): Map<string, WorkspacePacketRecord[]> {
+  const map = new Map<string, WorkspacePacketRecord[]>();
+  for (const pkt of packets) {
+    const sid = getPacketSessionId(pkt);
+    if (!sid) {
+      continue;
+    }
+    let list = map.get(sid);
+    if (!list) {
+      list = [];
+      map.set(sid, list);
+    }
+    list.push(pkt);
+  }
+  return map;
+}
+
+function firstDefined<T>(
+  packets: readonly WorkspacePacketRecord[],
+  select: (pkt: WorkspacePacketRecord) => T | undefined,
+): T | undefined {
+  for (const pkt of packets) {
+    const value = select(pkt);
+    if (value !== undefined) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function buildPacketSessionSummaryInput(
+  matched: WorkspacePacketRecord,
+  sessionPackets: readonly WorkspacePacketRecord[],
+  stream: SessionStreamData | null,
+  asnResolver: AsnResolver,
+): SessionSummaryInput {
+  const sessionId = getPacketSessionId(matched) ?? `frame-${matched.row.frameNumber}`;
+  let byteCount = 0;
+  let hasRetransmit = false;
+  let hasReset = false;
+  for (const pkt of sessionPackets) {
+    byteCount += pkt.row.length;
+    if (pkt.filterRecord.tcpRetransmit === true) {
+      hasRetransmit = true;
+    }
+    if (pkt.filterRecord.tcpFlagsRst === true) {
+      hasReset = true;
+    }
+  }
+
+  const tlsVersion =
+    stream?.tls?.version ??
+    firstDefined(sessionPackets, (p) => p.filterRecord.tlsVersion);
+  const tlsPosture =
+    stream?.tls?.posture ??
+    firstDefined(
+      sessionPackets,
+      (p) => p.filterRecord.tlsPosture ?? p.row.tlsPosture,
+    );
+  const sni =
+    stream?.tls?.sni ??
+    firstDefined(sessionPackets, (p) => p.filterRecord.tlsSni);
+  const ja4 =
+    stream?.tls?.ja4 ??
+    firstDefined(sessionPackets, (p) => p.filterRecord.tlsJa4);
+  const dnsQname =
+    matched.filterRecord.dnsQname ??
+    firstDefined(sessionPackets, (p) => p.filterRecord.dnsQname);
+  const dnsRcode =
+    matched.filterRecord.dnsRcode ??
+    firstDefined(sessionPackets, (p) => p.filterRecord.dnsRcode);
+
+  const dstHit = matched.row.dstIp
+    ? asnResolver.lookup(matched.row.dstIp)
+    : undefined;
+  const srcHit = matched.row.srcIp
+    ? asnResolver.lookup(matched.row.srcIp)
+    : undefined;
+  const asn =
+    dstHit?.asn ??
+    dstHit?.networkClass ??
+    srcHit?.asn ??
+    srcHit?.networkClass ??
+    matched.filterRecord.asnDst ??
+    matched.filterRecord.asnSrc;
+  const asnOrg =
+    dstHit?.org ??
+    srcHit?.org ??
+    matched.filterRecord.asnOrgDst ??
+    matched.filterRecord.asnOrgSrc;
+
+  const anomalyFlags: string[] = [];
+  if (hasRetransmit) {
+    anomalyFlags.push('tcp_retransmit');
+  }
+  if (hasReset) {
+    anomalyFlags.push('tcp_rst');
+  }
+  if (
+    dnsRcode !== undefined &&
+    (String(dnsRcode).toUpperCase() === 'NXDOMAIN' || String(dnsRcode) === '3')
+  ) {
+    anomalyFlags.push('nxdomain');
+  }
+
+  return {
+    sessionId,
+    protocol: stream?.protocol ?? matched.row.protocol,
+    srcPort: matched.row.srcPort ?? matched.filterRecord.srcPort,
+    dstPort: matched.row.dstPort ?? matched.filterRecord.dstPort,
+    clientEndpoint: stream?.clientEndpoint,
+    serverEndpoint: stream?.serverEndpoint,
+    sni,
+    alpn: stream?.tls?.alpn,
+    tlsVersion,
+    tlsPosture,
+    pqcKeyExchange: stream?.tls?.pqcKeyExchange,
+    ja4,
+    asn,
+    asnOrg,
+    dnsQname,
+    dnsRcode,
+    packetCount: sessionPackets.length,
+    byteCount,
+    hasRetransmit,
+    hasReset,
+    anomalyFlags,
+  };
+}
+
 function toVizPacketInputs(
   records: readonly WorkspacePacketRecord[],
   asnResolver: AsnResolver,
@@ -216,6 +372,7 @@ export function createApp(
 ): AppHandle {
   const doc = options.doc ?? document;
   const asnResolver = options.asnResolver ?? new AsnResolver();
+  const aiClient = options.aiClient ?? new LocalAiClient();
   let disposed = false;
 
   let dataset: WorkspaceDataset = options.initialDataset ?? {
@@ -225,6 +382,7 @@ export function createApp(
   let streamById = new Map<string, SessionStreamData>(
     dataset.streams.map((s) => [s.sessionId, s]),
   );
+  let packetsBySessionId = buildPacketsBySessionMap(dataset.packets);
   let activeFilterExpr = '';
   let filteredPackets: WorkspacePacketRecord[] = [...dataset.packets];
   let selectedPacketIndex: number | null = null;
@@ -260,6 +418,9 @@ export function createApp(
   const postureHost = doc.createElement('div');
   postureHost.className = 'workspace-posture-host';
 
+  const aiControlsHost = doc.createElement('div');
+  aiControlsHost.className = 'workspace-ai-host';
+
   const viz3dHost = doc.createElement('div');
   viz3dHost.className = 'workspace-viz3d-host';
 
@@ -281,11 +442,15 @@ export function createApp(
   const streamHost = doc.createElement('div');
   streamHost.className = 'workspace-stream-host';
 
-  detailGrid.append(treeHost, hexHost, streamHost);
+  const insightHost = doc.createElement('div');
+  insightHost.className = 'workspace-insight-host';
+
+  detailGrid.append(treeHost, hexHost, streamHost, insightHost);
   root.append(
     header,
     intakeHost,
     postureHost,
+    aiControlsHost,
     viz3dHost,
     filterHost,
     tableHost,
@@ -312,6 +477,7 @@ export function createApp(
       hexViewer.setDissectionNodes([]);
       hexViewer.setHighlightRange(null);
       streamFollower.setSession(null);
+      void insightPanel.setSession(null);
       return;
     }
 
@@ -321,13 +487,19 @@ export function createApp(
     hexViewer.setDissectionNodes(matched.dissection);
     hexViewer.setHighlightRange(null);
 
-    const sessionId =
-      matched.sessionId ??
-      (matched.filterRecord.session !== undefined
-        ? String(matched.filterRecord.session)
-        : undefined);
-    streamFollower.setSession(
-      sessionId ? (streamById.get(sessionId) ?? null) : null,
+    const sessionId = getPacketSessionId(matched);
+    const stream = sessionId ? (streamById.get(sessionId) ?? null) : null;
+    streamFollower.setSession(stream);
+    const sessionPackets = sessionId
+      ? (packetsBySessionId.get(sessionId) ?? [matched])
+      : [matched];
+    void insightPanel.setSession(
+      buildPacketSessionSummaryInput(
+        matched,
+        sessionPackets,
+        stream,
+        asnResolver,
+      ),
     );
   };
 
@@ -455,14 +627,36 @@ export function createApp(
     },
   });
 
+  const aiControls = createAiOptInControls(aiControlsHost, {
+    client: aiClient,
+    doc,
+  });
+
+  const insightPanel = createSessionInsightPanel(insightHost, {
+    client: aiClient,
+    doc,
+    onApplyFilter: (expr) => {
+      applyFilter(expr);
+    },
+  });
+
   let intakeView: IntakeViewHandle | null = null;
   if (options.client) {
+    const hasDissect = typeof options.client.dissectCapture === 'function';
     intakeView = createIntakeView(intakeHost, {
       client: options.client,
       doc,
-      onParsed: (result) => {
-        setDataset(buildDatasetFromCaptureIndex(result));
-      },
+      ...(hasDissect
+        ? {
+            onDissected: (result) => {
+              setDataset(buildDatasetFromDissectedCapture(result));
+            },
+          }
+        : {
+            onParsed: (result) => {
+              setDataset(buildDatasetFromCaptureIndex(result));
+            },
+          }),
     });
   } else {
     intakeHost.hidden = true;
@@ -474,6 +668,7 @@ export function createApp(
     }
     dataset = nextDataset;
     streamById = new Map(dataset.streams.map((s) => [s.sessionId, s]));
+    packetsBySessionId = buildPacketsBySessionMap(dataset.packets);
     selectPacket(null);
     viz3dViewport.setPackets(toVizPacketInputs(dataset.packets, asnResolver));
     recomputeView();
@@ -488,6 +683,8 @@ export function createApp(
     asnControl,
     streamFollower,
     viz3dViewport,
+    aiControls,
+    insightPanel,
     setDataset,
     applyFilter,
     selectPacket,
@@ -498,6 +695,8 @@ export function createApp(
       }
       disposed = true;
       intakeView?.dispose();
+      aiControls.dispose();
+      insightPanel.dispose();
       viz3dViewport.dispose();
       postureBar.dispose();
       asnControl.dispose();

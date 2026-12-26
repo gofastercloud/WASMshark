@@ -1,6 +1,6 @@
 import { SAMPLE_CAPTURES, type SampleCapture } from '../samples/index.ts';
 import type { WasmWorkerClient } from '../worker/client.ts';
-import type { CaptureIndex } from '../worker/types.ts';
+import type { CaptureIndex, DissectedCapture } from '../worker/types.ts';
 import {
   DEFAULT_MAX_CAPTURE_BYTES,
   validateCapture,
@@ -18,12 +18,17 @@ export interface IntakeState {
 }
 
 export interface IntakeViewOptions {
-  readonly client: Pick<WasmWorkerClient, 'parseCapture'>;
+  readonly client: Pick<WasmWorkerClient, 'parseCapture'> &
+    Partial<Pick<WasmWorkerClient, 'dissectCapture'>>;
   readonly samples?: readonly SampleCapture[];
   readonly maxBytes?: number;
   readonly doc?: Document;
   readonly onParsed?: (
     result: CaptureIndex,
+    meta: { readonly filename: string; readonly byteLength: number },
+  ) => void;
+  readonly onDissected?: (
+    result: DissectedCapture,
     meta: { readonly filename: string; readonly byteLength: number },
   ) => void;
 }
@@ -266,7 +271,24 @@ export function createIntakeView(
 
     const byteLength = bytes.byteLength;
     const buffer = toOwnedArrayBuffer(bytes);
+    const meta = { filename, byteLength };
     try {
+      if (options.client.dissectCapture && options.onDissected) {
+        const dissected = await options.client.dissectCapture(buffer);
+        if (disposed || requestId !== activeRequestId) {
+          return;
+        }
+        renderState({
+          status: 'ready',
+          filename,
+          byteLength,
+          result: dissected.index,
+        });
+        options.onDissected(dissected, meta);
+        options.onParsed?.(dissected.index, meta);
+        return;
+      }
+
       const result = await options.client.parseCapture(buffer);
       if (disposed || requestId !== activeRequestId) {
         return;
@@ -277,7 +299,7 @@ export function createIntakeView(
         byteLength,
         result,
       });
-      options.onParsed?.(result, { filename, byteLength });
+      options.onParsed?.(result, meta);
     } catch (err) {
       if (disposed || requestId !== activeRequestId) {
         return;
