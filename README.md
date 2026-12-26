@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/wasmshark-logo.png" alt="WASMshark logo" width="160" height="160" /></p>
+
 # WASMshark
 
 **Client-side, zero-upload `.pcap` / `.pcapng` packet capture analyser and 3D visualiser powered by [Blood](https://blood-lang.org/) → WASM32.**

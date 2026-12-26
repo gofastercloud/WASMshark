@@ -717,4 +717,26 @@ describe('App live dissection & AI insight integration', () => {
 
     app.dispose();
   });
+
+  it('renders the WASMshark logo inside the shared .app-header', () => {
+    const doc = createMockDoc();
+    const container = new MockElement('div');
+    const app = createApp(container as unknown as HTMLElement, { doc });
+
+    const root = app.root as unknown as MockElement;
+    const header = root.findAll((el) => el.classList.contains('app-header'))[0];
+    expect(header).toBeDefined();
+
+    const logos = header!.findAll(
+      (el) => el.tagName === 'IMG' && el.classList.contains('app-logo'),
+    );
+    expect(logos).toHaveLength(1);
+    const logo = logos[0]!;
+    expect(logo.getAttribute('src')).toBe('/wasmshark-logo.png');
+    expect(logo.getAttribute('alt')).toBe('');
+    expect(logo.getAttribute('width')).toBe('36');
+    expect(logo.getAttribute('height')).toBe('36');
+
+    app.dispose();
+  });
 });
