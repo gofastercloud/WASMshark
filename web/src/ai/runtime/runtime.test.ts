@@ -136,7 +136,9 @@ afterEach(() => {
 
 describe('protocol & manifest', () => {
   it('defines SmolLM2-360M-Instruct manifest and full state machine', () => {
+    expect(LOCAL_AI_MODEL_ID).toBe('onnx-community/SmolLM2-360M-Instruct-ONNX');
     expect(LOCAL_AI_MODEL_MANIFEST.modelId).toBe(LOCAL_AI_MODEL_ID);
+    expect(LOCAL_AI_MODEL_MANIFEST.displayName).toBe('SmolLM2-360M-Instruct');
     expect(LOCAL_AI_MODEL_MANIFEST.webgpuDtype).toBe('q4f16');
     expect(LOCAL_AI_MODEL_MANIFEST.wasmDtype).toBe('q4');
     expect(LOCAL_AI_MODEL_MANIFEST.approxMinSizeMb).toBe(200);
@@ -234,6 +236,14 @@ describe('LocalAiClient strict opt-in & lifecycle', () => {
     expect(readyStatus.state).toBe('ready');
     expect(readyStatus.backend).toBe('webgpu');
     expect(workerFactory).toHaveBeenCalledTimes(1);
+    expect(pipelineMock).toHaveBeenCalledWith(
+      'text-generation',
+      'onnx-community/SmolLM2-360M-Instruct-ONNX',
+      expect.objectContaining({
+        device: 'webgpu',
+        dtype: 'q4f16',
+      }),
+    );
     expect(seenProgress).toContain(50);
 
     // Calling enableLocalAI again while ready is a no-op.

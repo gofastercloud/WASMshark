@@ -1,7 +1,7 @@
 import type { SessionInsight, SessionSummary } from '../classifier/index.ts';
 
 /** Hugging Face model identifier for the local opt-in micro-LLM. */
-export const LOCAL_AI_MODEL_ID = 'onnx-community/SmolLM2-360M-Instruct';
+export const LOCAL_AI_MODEL_ID = 'onnx-community/SmolLM2-360M-Instruct-ONNX';
 
 /** Default inference timeout in milliseconds before falling back to heuristics. */
 export const DEFAULT_INFER_TIMEOUT_MS = 15_000;
