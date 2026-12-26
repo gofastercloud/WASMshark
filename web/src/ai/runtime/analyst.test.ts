@@ -108,10 +108,11 @@ describe('Plain-text SmolLM2-135M analyst prompt & protocol defaults', () => {
     expect(insight?.explanation).toContain('api.example.com');
 
     // Unclosed <think> block is stripped, and >500 char prose is capped.
+    const filler = Array.from({ length: 90 }, (_, i) => `word${i}`).join(' ');
     const longProse =
       '<think>reasoning' +
       '</think>' +
-      `TLS 1.3 session to api.example.com observed. ${'detail '.repeat(100)}`;
+      `TLS 1.3 session to api.example.com observed. ${filler}`;
     const capped = parseModelInsightResponse(longProse, summary, 'wasm');
     expect(capped).not.toBeNull();
     expect(capped?.source).toBe('local-llm-wasm');

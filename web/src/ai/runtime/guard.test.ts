@@ -105,6 +105,13 @@ describe('SmolLM2-135M anti-loop decoding & repetition guard', () => {
         '- PQC-safe: TLS 1.3, hybrid X25519MLKEM768 - PQC-safe: TLS 1.3, hybrid X25519MLKEM768',
       ),
     ).toBe(true);
+
+    // Single-token repetition loops (9+ repeated tokens and shorter >= 4 consecutive runs)
+    expect(hasRepetitionLoop('tls '.repeat(9).trim())).toBe(true);
+    expect(hasRepetitionLoop('pqc pqc pqc pqc')).toBe(true);
+    expect(
+      hasRepetitionLoop('Session to pqc.example.com is safe safe safe safe.'),
+    ).toBe(true);
   });
 
   it('rejects repetition loops in both plain-text and structured JSON branches of parseModelInsightResponse', () => {
@@ -145,6 +152,32 @@ describe('Anti-hallucination grounding & clean-session prompt framing', () => {
         'wasm',
       ),
     ).toBeNull();
+
+    // Valid negative answers on clean sessions must be allowed when grounded.
+    expect(
+      hasGroundedExplanation(
+        'This TLS 1.3 session to pqc.example.com is not compromised.',
+        cleanSummary,
+      ),
+    ).toBe(true);
+    expect(
+      hasGroundedExplanation(
+        'No evidence on pqc.example.com of malware, backdoor, or malicious activity.',
+        cleanSummary,
+      ),
+    ).toBe(true);
+    expect(
+      hasGroundedExplanation(
+        'The session to pqc.example.com is not clean; it is compromised.',
+        cleanSummary,
+      ),
+    ).toBe(false);
+    expect(
+      hasGroundedExplanation(
+        'The session to pqc.example.com is not clean, but it appears compromised.',
+        cleanSummary,
+      ),
+    ).toBe(false);
 
     // Legacy or anomalous sessions are allowed to mention threat/compromise terms if grounded.
     const legacySummary = makeCleanPqcSummary({

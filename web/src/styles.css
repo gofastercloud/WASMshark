@@ -490,48 +490,10 @@ dialog.shortcuts-dialog::backdrop {
 }
 
 .sample-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.35rem;
   font-size: 0.75rem;
   font-weight: 700;
   color: var(--accent-cyan);
   font-variant-numeric: tabular-nums;
-}
-
-.sample-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 0.14rem 0.5rem;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  background: var(--bg-well);
-  color: var(--text-muted);
-  font-size: 0.72rem;
-  font-weight: 600;
-  line-height: 1.25;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.sample-pill--format {
-  border-color: var(--accent-border);
-  background: var(--accent-bg);
-  color: var(--accent-cyan);
-  letter-spacing: 0.03em;
-}
-
-.sample-pill--count {
-  border-color: var(--border);
-  background: color-mix(in oklab, var(--surface-elevated) 85%, transparent);
-  color: var(--text-primary);
-}
-
-.sample-pill--highlight {
-  border-color: var(--emerald-border);
-  background: var(--emerald-bg);
-  color: var(--accent-emerald);
 }
 
 .sample-desc {
@@ -659,7 +621,6 @@ dialog.shortcuts-dialog::backdrop {
 
 .posture-badge,
 .posture-ja4-chip,
-.sample-pill,
 .stream-mode-btn,
 .stream-follow-btn,
 .asn-reset-button,
@@ -2360,7 +2321,6 @@ dialog.shortcuts-dialog {
 .dismiss-button,
 .posture-badge,
 .posture-ja4-chip,
-.sample-pill,
 .stream-mode-btn,
 .stream-follow-btn,
 .asn-reset-button,

@@ -661,7 +661,30 @@ function parseValidatedFilterChip(
 }
 
 const UNGROUNDED_THREAT_CLAIM_RE =
-  /\b(compromised|malicious|breached|malware|backdoor)\b/i;
+  /\b(compromised|malicious|breached|malware|backdoor)\b/gi;
+const CLAUSE_NEGATION_RE =
+  /\b(?:no|not|never|neither|nor|none|nothing|without|cannot)\b|\b[a-z]+n't\b/i;
+const CLAUSE_BOUNDARY_RE =
+  /\.(?=\s|$)|[!?;:\n]|\b(?:but|however|yet|though)\b/gi;
+
+function hasUngroundedThreatClaim(explanation: string): boolean {
+  UNGROUNDED_THREAT_CLAIM_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = UNGROUNDED_THREAT_CLAIM_RE.exec(explanation)) !== null) {
+    const before = explanation.slice(0, match.index);
+    CLAUSE_BOUNDARY_RE.lastIndex = 0;
+    let boundaryEnd = 0;
+    let boundaryMatch: RegExpExecArray | null;
+    while ((boundaryMatch = CLAUSE_BOUNDARY_RE.exec(before)) !== null) {
+      boundaryEnd = boundaryMatch.index + boundaryMatch[0].length;
+    }
+    const clausePrefix = before.slice(boundaryEnd);
+    if (!CLAUSE_NEGATION_RE.test(clausePrefix)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Checks whether plain-text or JSON prose references at least one concrete
@@ -676,7 +699,7 @@ export function hasGroundedExplanation(
   if (
     summary.anomalyFlags.length === 0 &&
     summary.tlsPosture !== 'legacy' &&
-    UNGROUNDED_THREAT_CLAIM_RE.test(explanation)
+    hasUngroundedThreatClaim(explanation)
   ) {
     return false;
   }
@@ -776,9 +799,10 @@ export function hasGroundedExplanation(
 }
 
 /**
- * Detects SmolLM2-135M decoding repetition loops: returns `true` if any
- * normalized 3-word n-gram occurs `>= 3` times, or if any normalized
- * sentence/clause (with at least 3 words) occurs `>= 2` times.
+ * Detects SmolLM2-135M decoding repetition loops: returns `true` if `>= 4`
+ * consecutive identical words appear, if any normalized 3-word n-gram occurs
+ * `>= 3` times, or if any normalized sentence/clause (with at least 3 words)
+ * occurs `>= 2` times.
  */
 export function hasRepetitionLoop(text: string): boolean {
   const words = text
@@ -788,16 +812,22 @@ export function hasRepetitionLoop(text: string): boolean {
     .split(/\s+/)
     .filter(Boolean);
 
+  let consecutive = 1;
+  for (let i = 1; i < words.length; i++) {
+    if (words[i] === words[i - 1]) {
+      consecutive += 1;
+      if (consecutive >= 4) {
+        return true;
+      }
+    } else {
+      consecutive = 1;
+    }
+  }
+
   if (words.length >= 9) {
     const ngramCounts = new Map<string, number>();
     for (let i = 0; i <= words.length - 3; i++) {
-      const w0 = words[i]!;
-      const w1 = words[i + 1]!;
-      const w2 = words[i + 2]!;
-      if (w0 === w1 && w1 === w2) {
-        continue;
-      }
-      const gram = `${w0} ${w1} ${w2}`;
+      const gram = `${words[i]!} ${words[i + 1]!} ${words[i + 2]!}`;
       const next = (ngramCounts.get(gram) ?? 0) + 1;
       if (next >= 3) {
         return true;
