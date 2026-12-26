@@ -244,7 +244,7 @@ priv fn update_tcp_dir(
     mut dir: TcpDirState,
     obs: TcpObservation,
     mut anomalies: TcpAnomalies,
-) {
+) -> bool {
     if obs.flags.syn { dir.seen_syn = true }
     if obs.flags.ack { dir.seen_ack = true }
     if obs.flags.fin { dir.seen_fin = true }
@@ -253,6 +253,7 @@ priv fn update_tcp_dir(
     let syn_len: u32 = if obs.flags.syn { 1 } else { 0 }
     let fin_len: u32 = if obs.flags.fin { 1 } else { 0 }
     let seg_len = wrapping_add_u32(obs.payload_len, syn_len + fin_len)
+    let is_retransmission = false
 
     if seg_len > 0 {
         let next_seq = wrapping_add_u32(obs.seq, seg_len)
@@ -264,6 +265,7 @@ priv fn update_tcp_dir(
             dir.max_next_seq = next_seq
         } else if seq_lt(obs.seq, dir.max_next_seq) {
             anomalies.retransmission = true
+            is_retransmission = true
             if seq_gt(next_seq, dir.max_next_seq) {
                 dir.max_next_seq = next_seq
             }
@@ -271,20 +273,23 @@ priv fn update_tcp_dir(
             dir.max_next_seq = next_seq
         }
     }
+    is_retransmission
 }
 
-priv fn apply_tcp_observation(mut session: Session, dir: FlowDirection, obs: TcpObservation) {
+priv fn apply_tcp_observation(mut session: Session, dir: FlowDirection, obs: TcpObservation) -> bool {
     let anomalies = session.anomalies
-    match dir {
+    let is_retransmission = match dir {
         .InitiatorToResponder => {
             let d = session.fwd_tcp
-            update_tcp_dir(mut d, obs, mut anomalies)
+            let retx = update_tcp_dir(mut d, obs, mut anomalies)
             session.fwd_tcp = d
+            retx
         }
         .ResponderToInitiator => {
             let d = session.rev_tcp
-            update_tcp_dir(mut d, obs, mut anomalies)
+            let retx = update_tcp_dir(mut d, obs, mut anomalies)
             session.rev_tcp = d
+            retx
         }
     }
 
@@ -298,6 +303,7 @@ priv fn apply_tcp_observation(mut session: Session, dir: FlowDirection, obs: Tcp
         !session.rev_tcp.seen_syn
 
     session.anomalies = anomalies
+    is_retransmission
 }
 
 /// HashDoS-safe 5-tuple session tracker backed by `std.SecureMap`.
@@ -327,11 +333,28 @@ pub fn SessionTracker.get(t: SessionTracker, key: FlowKey) -> Option<Session> {
     t.sessions.get_cloned(key)
 }
 
+/// Per-packet flow observation outcome returned by `SessionTracker.observe_flow`.
+@derive(Copy, Eq, Show)
+pub struct FlowObservation {
+    pub key: FlowKey,
+    pub direction: FlowDirection,
+    pub tcp_retransmission: bool,
+}
+
 /// Observes a packet, updating or creating its session and returning `(FlowKey, FlowDirection)`.
 pub fn SessionTracker.observe(
     mut t: SessionTracker,
     pkt: PacketObservation,
 ) -> (FlowKey, FlowDirection) {
+    let obs = t.observe_flow(pkt)
+    (obs.key, obs.direction)
+}
+
+/// Observes a packet, updating or creating its session and returning per-packet flow metadata.
+pub fn SessionTracker.observe_flow(
+    mut t: SessionTracker,
+    pkt: PacketObservation,
+) -> FlowObservation {
     let key = canonical_flow_key(pkt.src_ip, pkt.dst_ip, pkt.proto, pkt.src_port, pkt.dst_port)
     let .Some(session) = t.sessions.get_cloned(key) else {
         let session = Session {
@@ -352,11 +375,17 @@ pub fn SessionTracker.observe(
             rev_tcp: TcpDirState.empty(),
             anomalies: TcpAnomalies.empty(),
         }
-        if pkt.tcp is .Some(obs) {
+        let retx = if pkt.tcp is .Some(obs) {
             apply_tcp_observation(mut session, .InitiatorToResponder, obs)
+        } else {
+            false
         }
         t.sessions.insert(key, move session)
-        return (key, .InitiatorToResponder)
+        return FlowObservation {
+            key,
+            direction: .InitiatorToResponder,
+            tcp_retransmission: retx,
+        }
     }
 
     let dir: FlowDirection = if pkt.src_ip == session.initiator_ip && pkt.src_port == session.initiator_port {
@@ -385,10 +414,16 @@ pub fn SessionTracker.observe(
         session.end_ts_ns = pkt.timestamp_ns
     }
 
-    if pkt.tcp is .Some(obs) {
+    let retx = if pkt.tcp is .Some(obs) {
         apply_tcp_observation(mut session, dir, obs)
+    } else {
+        false
     }
 
     t.sessions.insert(key, move session)
-    (key, dir)
+    FlowObservation {
+        key,
+        direction: dir,
+        tcp_retransmission: retx,
+    }
 }

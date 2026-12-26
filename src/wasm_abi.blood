@@ -1032,16 +1032,11 @@ priv fn dissect_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
                 .InitiatorToResponder => "initiator_to_responder",
                 .ResponderToInitiator => "responder_to_initiator",
             }
-            let retransmit = if tracker.get(f.key) is .Some(sess) {
-                sess.anomalies.retransmission
-            } else {
-                false
-            }
             let fid = wasmshark.dissect.session.session_id_for_key(f.key, sip_key)
             .Some(PacketFlowJson {
                 flow_id: fid,
                 direction: dir_str,
-                tcp_retransmission: retransmit,
+                tcp_retransmission: f.tcp_retransmission,
                 tcp_rst: pkt_rst,
             })
         } else {
