@@ -147,7 +147,6 @@ function suggestLogical(replaceStart: number, replaceEnd: number): FilterSuggest
  * Returns context-aware, chip-ready autocomplete suggestions for a display-filter
  * input string at the given cursor offset.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export function getFilterSuggestions(
   input: string,
   cursor: number = input.length,

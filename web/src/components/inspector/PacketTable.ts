@@ -1,7 +1,6 @@
 import type { TlsPostureValue } from '../../filter/index.ts';
 
 /** Presentation row model for a single packet in {@link PacketTable}. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface PacketRow {
   readonly index: number;
   readonly frameNumber?: number;
@@ -18,7 +17,6 @@ export interface PacketRow {
 }
 
 /** Computed virtualised window slice for a fixed-row-height table. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface VirtualWindow {
   readonly start: number;
   readonly end: number;
@@ -27,7 +25,6 @@ export interface VirtualWindow {
 }
 
 /** Configuration options for {@link createPacketTable}. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface PacketTableOptions {
   readonly rows: readonly PacketRow[];
   readonly selectedIndex?: number | null;
@@ -39,7 +36,6 @@ export interface PacketTableOptions {
 }
 
 /** Imperative handle returned by {@link createPacketTable}. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface PacketTableHandle {
   readonly root: HTMLElement;
   setRows(rows: readonly PacketRow[]): void;
@@ -70,7 +66,6 @@ const POSTURE_LABELS: Record<TlsPostureValue, string> = {
  * Computes the half-open `[start, end)` row slice and vertical translation
  * offset for a fixed-row-height virtualised viewport.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export function computeVisibleWindow(
   totalRows: number,
   scrollTop: number,
@@ -112,7 +107,6 @@ function formatTimestamp(tsSec: number): string {
  * Creates a lightweight, viewport-virtualised fixed-row-height packet table
  * capable of smooth 60fps scrolling over 100,000+ packet rows.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export function createPacketTable(
   container: HTMLElement,
   options: PacketTableOptions,
