@@ -3,6 +3,7 @@ import type { WasmWorkerClient } from '../worker/client.ts';
 import type { CaptureIndex, DissectedCapture } from '../worker/types.ts';
 import {
   DEFAULT_MAX_CAPTURE_BYTES,
+  SOFT_WARN_CAPTURE_BYTES,
   validateCapture,
   validateCaptureMeta,
 } from './validate.ts';
@@ -15,6 +16,7 @@ export interface IntakeState {
   readonly byteLength?: number;
   readonly result?: CaptureIndex;
   readonly errorMessage?: string;
+  readonly warningMessage?: string;
 }
 
 export interface IntakeViewOptions {
@@ -22,6 +24,7 @@ export interface IntakeViewOptions {
     Partial<Pick<WasmWorkerClient, 'dissectCapture'>>;
   readonly samples?: readonly SampleCapture[];
   readonly maxBytes?: number;
+  readonly softWarnBytes?: number;
   readonly doc?: Document;
   readonly onParsed?: (
     result: CaptureIndex,
@@ -138,6 +141,7 @@ export function createIntakeView(
   const doc = options.doc ?? document;
   const samples = options.samples ?? SAMPLE_CAPTURES;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_CAPTURE_BYTES;
+  const softWarnBytes = options.softWarnBytes ?? SOFT_WARN_CAPTURE_BYTES;
 
   let state: IntakeState = { status: 'idle' };
   let activeRequestId = 0;
@@ -253,6 +257,12 @@ export function createIntakeView(
   loadingBanner.setAttribute('aria-live', 'polite');
   loadingBanner.hidden = true;
 
+  const warningBanner = doc.createElement('div');
+  warningBanner.className = 'status-banner status-banner--warning';
+  warningBanner.setAttribute('role', 'status');
+  warningBanner.setAttribute('aria-live', 'polite');
+  warningBanner.hidden = true;
+
   const errorBanner = doc.createElement('div');
   errorBanner.className = 'status-banner status-banner--error';
   errorBanner.setAttribute('role', 'alert');
@@ -294,6 +304,7 @@ export function createIntakeView(
     dropZone,
     samplesSection,
     loadingBanner,
+    warningBanner,
     errorBanner,
     summarySection,
   );
@@ -302,6 +313,8 @@ export function createIntakeView(
   function renderState(next: IntakeState): void {
     state = next;
     loadingBanner.hidden = next.status !== 'loading';
+    warningBanner.hidden = !next.warningMessage;
+    warningBanner.textContent = next.warningMessage ?? '';
     errorBanner.hidden = next.status !== 'error';
     summarySection.hidden = next.status !== 'ready';
 
@@ -325,7 +338,10 @@ export function createIntakeView(
     filename: string,
     bytes: Uint8Array,
   ): Promise<void> {
-    const validation = validateCapture(filename, bytes, { maxBytes });
+    const validation = validateCapture(filename, bytes, {
+      maxBytes,
+      softWarnBytes,
+    });
     if (!validation.ok) {
       if (!disposed && requestId === activeRequestId) {
         renderState({
@@ -338,6 +354,7 @@ export function createIntakeView(
     }
 
     const byteLength = bytes.byteLength;
+    const warningMessage = validation.warning;
     const buffer = toOwnedArrayBuffer(bytes);
     const meta = { filename, byteLength };
     try {
@@ -351,6 +368,7 @@ export function createIntakeView(
           filename,
           byteLength,
           result: dissected.index,
+          ...(warningMessage !== undefined ? { warningMessage } : {}),
         });
         options.onDissected(dissected, meta);
         options.onParsed?.(dissected.index, meta);
@@ -366,6 +384,7 @@ export function createIntakeView(
         filename,
         byteLength,
         result,
+        ...(warningMessage !== undefined ? { warningMessage } : {}),
       });
       options.onParsed?.(result, meta);
     } catch (err) {
@@ -388,7 +407,10 @@ export function createIntakeView(
     activeRequestId += 1;
     const requestId = activeRequestId;
 
-    const meta = validateCaptureMeta(file.name, file.size, { maxBytes });
+    const meta = validateCaptureMeta(file.name, file.size, {
+      maxBytes,
+      softWarnBytes,
+    });
     if (!meta.ok) {
       renderState({
         status: 'error',
@@ -402,6 +424,7 @@ export function createIntakeView(
       status: 'loading',
       filename: file.name,
       byteLength: file.size,
+      ...(meta.warning !== undefined ? { warningMessage: meta.warning } : {}),
     });
 
     try {

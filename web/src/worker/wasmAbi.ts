@@ -561,7 +561,8 @@ function normalizeCaptureFormat(format: unknown): CaptureFormat {
   return 'unknown';
 }
 
-function sliceFrameBytes(
+/** Returns a bounds-clamped zero-copy frame slice, or an empty view for non-finite bounds. */
+export function sliceFrameBytes(
   input: Uint8Array,
   dataOffset: number,
   capLen: number,
@@ -572,7 +573,7 @@ function sliceFrameBytes(
   const start = Math.max(0, Math.min(input.byteLength, Math.trunc(dataOffset)));
   const safeCapLen = Math.max(0, Math.trunc(capLen));
   const end = Math.max(start, Math.min(input.byteLength, start + safeCapLen));
-  return input.slice(start, end);
+  return input.subarray(start, end);
 }
 
 function decodeDissectResult(

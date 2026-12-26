@@ -627,11 +627,17 @@ export function buildDatasetFromDissectedCapture(
         : {}),
     };
 
+    let cachedDissection: readonly DissectionNode[] | undefined;
     return {
       row,
       filterRecord,
       sessionId,
-      dissection: buildDissectionNodes(pkt),
+      get dissection(): readonly DissectionNode[] {
+        if (cachedDissection === undefined) {
+          cachedDissection = buildDissectionNodes(pkt);
+        }
+        return cachedDissection;
+      },
       bytes: pktBytes,
     };
   });
@@ -645,7 +651,7 @@ export function buildDatasetFromDissectedCapture(
       if (appLen <= 0) {
         continue;
       }
-      const payload = pktBytes.slice(appOffset, appOffset + appLen);
+      const payload = pktBytes.subarray(appOffset, appOffset + appLen);
       turns.push({
         direction:
           pkt.flow?.direction === 'responder_to_initiator' ? 's2c' : 'c2s',

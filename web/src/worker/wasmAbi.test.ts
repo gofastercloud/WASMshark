@@ -4,6 +4,7 @@ import {
   ABI_HEADER_LEN,
   ABI_RECORD_LEN,
   parseCaptureWithAbi,
+  sliceFrameBytes,
   validateWasmExports,
   WasmAbiError,
   type WasmAbiExports,
@@ -236,5 +237,17 @@ describe('parseCaptureWithAbi', () => {
       expect((err as WasmAbiError).code).toBe('ALLOC_FAILED');
     }
     expect(mock.deallocs).toHaveLength(0);
+  });
+
+  it('sliceFrameBytes clamps bounds and guards non-finite inputs', () => {
+    const input = new Uint8Array([10, 20, 30, 40, 50]);
+    const valid = sliceFrameBytes(input, 1, 3);
+    expect(Array.from(valid)).toEqual([20, 30, 40]);
+    expect(valid.buffer).toBe(input.buffer);
+
+    expect(Array.from(sliceFrameBytes(input, -2, 3))).toEqual([10, 20, 30]);
+    expect(Array.from(sliceFrameBytes(input, 3, 99))).toEqual([40, 50]);
+    expect(sliceFrameBytes(input, Number.NaN, 2)).toHaveLength(0);
+    expect(sliceFrameBytes(input, 1, Number.POSITIVE_INFINITY)).toHaveLength(0);
   });
 });

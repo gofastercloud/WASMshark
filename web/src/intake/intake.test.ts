@@ -7,7 +7,13 @@ import {
   formatByteSize,
   type IntakeViewOptions,
 } from './intakeView.ts';
-import { sniffCaptureMagic, validateCapture } from './validate.ts';
+import {
+  DEFAULT_MAX_CAPTURE_BYTES,
+  SOFT_WARN_CAPTURE_BYTES,
+  sniffCaptureMagic,
+  validateCapture,
+  validateCaptureMeta,
+} from './validate.ts';
 
 type Listener = (event: unknown) => void;
 
@@ -194,6 +200,34 @@ describe('validateCapture & sniffCaptureMagic', () => {
       const res = validateCapture(filename, data);
       expect(res).toMatchObject({ ok: true, format: expectedFormat });
     }
+  });
+
+  it('enforces 512 MiB hard cap and attaches non-blocking soft warning above 250 MiB', () => {
+    expect(DEFAULT_MAX_CAPTURE_BYTES).toBe(512 * 1024 * 1024);
+    expect(SOFT_WARN_CAPTURE_BYTES).toBe(250 * 1024 * 1024);
+
+    const underWarn = validateCaptureMeta('normal.pcap', 250 * 1024 * 1024);
+    expect(underWarn).toEqual({
+      ok: true,
+      extension: '.pcap',
+      byteLength: 250 * 1024 * 1024,
+    });
+
+    const softWarn = validateCaptureMeta('large.pcapng', 300 * 1024 * 1024);
+    expect(softWarn.ok).toBe(true);
+    if (softWarn.ok) {
+      expect(softWarn.warning).toContain('300.0 MiB');
+      expect(softWarn.warning).toContain('250 MiB');
+    }
+
+    const atCap = validateCaptureMeta('max.pcap', 512 * 1024 * 1024);
+    expect(atCap.ok).toBe(true);
+
+    const overCap = validateCaptureMeta('too-big.pcap', 512 * 1024 * 1024 + 1);
+    expect(overCap).toMatchObject({
+      ok: false,
+      code: 'FILE_TOO_LARGE',
+    });
   });
 
   it('rejects invalid extensions, empty/short buffers, bad magics, and oversized captures', () => {
@@ -469,6 +503,43 @@ describe('createIntakeView', () => {
       expect.objectContaining({ format: 'pcap', packetCount: 8 }),
       { filename: sample.filename, byteLength: expectedBytes },
     );
+
+    view.dispose();
+  });
+
+  it('renders non-blocking soft size warning via textContent while proceeding with parsing', async () => {
+    const doc = createMockDocument();
+    const host = new MockElement('div') as unknown as HTMLElement;
+    const parseCapture = vi.fn<WasmWorkerClient['parseCapture']>(
+      async () => ({
+        format: 'pcap',
+        packetCount: 2,
+        truncated: false,
+        packets: [],
+      }),
+    );
+
+    const view = createIntakeView(host, {
+      doc,
+      client: { parseCapture },
+      softWarnBytes: 10,
+      maxBytes: 1024,
+    });
+
+    const root = view.root as unknown as MockElement;
+    const warningBanner = root.findByClass('status-banner--warning')!;
+    expect(warningBanner.hidden).toBe(true);
+
+    const payload = new Uint8Array(64);
+    payload.set([0xd4, 0xc3, 0xb2, 0xa1, 0x02, 0x00, 0x04, 0x00], 0);
+    const xssName = '<script>alert(1)</script>.pcap';
+    await view.loadFile(makeMockFile(xssName, payload));
+
+    expect(parseCapture).toHaveBeenCalledTimes(1);
+    expect(view.getState().status).toBe('ready');
+    expect(view.getState().warningMessage).toContain(xssName);
+    expect(warningBanner.hidden).toBe(false);
+    expect(warningBanner.textContent).toContain(xssName);
 
     view.dispose();
   });
