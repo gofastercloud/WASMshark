@@ -1,0 +1,24 @@
+# OS & editor artefacts
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Environment & local secrets
+.env
+.env.*
+.env.bsq
+
+# Build & local outputs
+/dist/
+/build/
+/target/
+*.wasm.map
+
+# Sample packet captures (keep large/private captures out of Git)
+*.pcap
+*.pcapng
+*.cap
+.bsq/*
+!.bsq/attestation-keys.pub
+!.bsq/project.yaml
