@@ -3,6 +3,7 @@ import {
   type ByteRange,
   type DissectionNode,
 } from './DissectionTree.ts';
+import { computeVisibleWindow, type VirtualWindow } from './PacketTable.ts';
 
 /** Clamped half-open byte range `[start, end)` guaranteed within `[0, bufferLength]`. */
 //bsq:future-use gofastercloud/wasmshark#4
@@ -19,6 +20,7 @@ export interface HexViewerOptions {
   readonly bytesPerRow?: number;
   readonly rowHeight?: number;
   readonly viewportHeight?: number;
+  readonly overscan?: number;
   readonly dissectionNodes?: readonly DissectionNode[];
   readonly doc?: Document;
   readonly onByteClick?: (
@@ -42,6 +44,7 @@ export interface HexViewerHandle {
 const DEFAULT_BYTES_PER_ROW = 16;
 const DEFAULT_ROW_HEIGHT = 22;
 const DEFAULT_VIEWPORT_HEIGHT = 260;
+const DEFAULT_OVERSCAN = 4;
 
 /**
  * Safely clamps a `[offset, offset + length)` byte range to `[0, bufferLength]`.
@@ -104,6 +107,7 @@ export function createHexViewer(
     rowHeight,
     options.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT,
   );
+  const overscan = Math.max(0, options.overscan ?? DEFAULT_OVERSCAN);
 
   let bytes: Uint8Array = options.bytes;
   let dissectionNodes: readonly DissectionNode[] =
@@ -112,7 +116,20 @@ export function createHexViewer(
     options.highlightRange,
     bytes.length,
   );
+  let scrollTop = 0;
+  let renderedWindow: VirtualWindow = {
+    start: 0,
+    end: 0,
+    offsetY: 0,
+    totalHeight: 0,
+  };
+  let rafId: number | null = null;
   let disposed = false;
+
+  const renderedCells = new Map<
+    number,
+    { hex: HTMLElement; ascii: HTMLElement }
+  >();
 
   const root = doc.createElement('section');
   root.className = 'inspector-hex-viewer';
@@ -122,11 +139,22 @@ export function createHexViewer(
   viewport.className = 'hex-viewer-viewport';
   viewport.style.height = `${viewportHeight}px`;
   viewport.style.overflowY = 'auto';
+  viewport.style.position = 'relative';
+
+  const spacer = doc.createElement('div');
+  spacer.className = 'hex-viewer-spacer';
+  spacer.style.position = 'relative';
+  spacer.style.width = '100%';
 
   const rowsContainer = doc.createElement('div');
   rowsContainer.className = 'hex-viewer-rows';
+  rowsContainer.style.position = 'absolute';
+  rowsContainer.style.top = '0';
+  rowsContainer.style.left = '0';
+  rowsContainer.style.right = '0';
 
-  viewport.append(rowsContainer);
+  spacer.append(rowsContainer);
+  viewport.append(spacer);
   root.append(viewport);
   container.append(root);
 
@@ -138,11 +166,89 @@ export function createHexViewer(
     options.onByteClick?.(byteOffset, matched);
   };
 
-  const render = (): void => {
-    const rowElements: HTMLElement[] = [];
-    const totalRows = Math.ceil(bytes.length / bytesPerRow);
+  const onRowsClick = (event: Event): void => {
+    if (disposed) {
+      return;
+    }
+    let node = event.target as HTMLElement | null;
+    while (node !== null && node !== rowsContainer) {
+      const offsetAttr = node.dataset?.offset;
+      if (offsetAttr !== undefined) {
+        const byteOffset = Number(offsetAttr);
+        if (Number.isInteger(byteOffset)) {
+          handleByteSelection(byteOffset);
+        }
+        return;
+      }
+      node = node.parentNode as HTMLElement | null;
+    }
+  };
 
-    for (let rowIdx = 0; rowIdx < totalRows; rowIdx += 1) {
+  const setByteHighlighted = (byteOffset: number, active: boolean): void => {
+    const cells = renderedCells.get(byteOffset);
+    if (!cells) {
+      return;
+    }
+    if (active) {
+      cells.hex.classList.add('is-highlighted');
+      cells.hex.dataset.highlighted = 'true';
+      cells.ascii.classList.add('is-highlighted');
+      cells.ascii.dataset.highlighted = 'true';
+    } else {
+      cells.hex.classList.remove('is-highlighted');
+      delete cells.hex.dataset.highlighted;
+      cells.ascii.classList.remove('is-highlighted');
+      delete cells.ascii.dataset.highlighted;
+    }
+  };
+
+  const updateHighlightClasses = (
+    prev: ClampedByteRange | null,
+    next: ClampedByteRange | null,
+  ): void => {
+    const visibleByteStart = renderedWindow.start * bytesPerRow;
+    const visibleByteEnd = Math.min(
+      bytes.length,
+      renderedWindow.end * bytesPerRow,
+    );
+
+    if (prev !== null) {
+      const start = Math.max(prev.start, visibleByteStart);
+      const end = Math.min(prev.end, visibleByteEnd);
+      for (let i = start; i < end; i += 1) {
+        if (next === null || i < next.start || i >= next.end) {
+          setByteHighlighted(i, false);
+        }
+      }
+    }
+
+    if (next !== null) {
+      const start = Math.max(next.start, visibleByteStart);
+      const end = Math.min(next.end, visibleByteEnd);
+      for (let i = start; i < end; i += 1) {
+        if (prev === null || i < prev.start || i >= prev.end) {
+          setByteHighlighted(i, true);
+        }
+      }
+    }
+  };
+
+  const renderVisibleWindow = (): void => {
+    const totalRows = Math.ceil(bytes.length / bytesPerRow);
+    renderedWindow = computeVisibleWindow(
+      totalRows,
+      scrollTop,
+      viewportHeight,
+      rowHeight,
+      overscan,
+    );
+
+    spacer.style.height = `${renderedWindow.totalHeight}px`;
+    rowsContainer.style.transform = `translateY(${renderedWindow.offsetY}px)`;
+    renderedCells.clear();
+
+    const rowElements: HTMLElement[] = [];
+    for (let rowIdx = renderedWindow.start; rowIdx < renderedWindow.end; rowIdx += 1) {
       const rowOffset = rowIdx * bytesPerRow;
       const rowEl = doc.createElement('div');
       rowEl.className = 'hex-row';
@@ -176,7 +282,6 @@ export function createHexViewer(
         }
         hexCell.dataset.offset = String(i);
         hexCell.textContent = toHexByte(byteVal);
-        hexCell.addEventListener('click', () => handleByteSelection(i));
         hexCol.append(hexCell);
 
         const asciiCell = doc.createElement('span');
@@ -187,8 +292,9 @@ export function createHexViewer(
         }
         asciiCell.dataset.offset = String(i);
         asciiCell.textContent = toAsciiChar(byteVal);
-        asciiCell.addEventListener('click', () => handleByteSelection(i));
         asciiCol.append(asciiCell);
+
+        renderedCells.set(i, { hex: hexCell, ascii: asciiCell });
       }
 
       rowEl.append(offsetCol, hexCol, asciiCol);
@@ -198,20 +304,50 @@ export function createHexViewer(
     rowsContainer.replaceChildren(...rowElements);
   };
 
-  const scrollToHighlight = (): void => {
-    if (highlight === null) {
+  const scheduleRender = (): void => {
+    if (typeof requestAnimationFrame === 'function') {
+      if (rafId !== null) {
+        return;
+      }
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (!disposed) {
+          renderVisibleWindow();
+        }
+      });
+    } else {
+      renderVisibleWindow();
+    }
+  };
+
+  const onScroll = (): void => {
+    if (disposed) {
       return;
+    }
+    scrollTop = viewport.scrollTop;
+    scheduleRender();
+  };
+
+  const scrollToHighlight = (): boolean => {
+    if (highlight === null) {
+      return false;
     }
     const startRow = Math.floor(highlight.start / bytesPerRow);
     const targetTop = startRow * rowHeight;
     const currentTop = viewport.scrollTop;
     if (targetTop < currentTop || targetTop + rowHeight > currentTop + viewportHeight) {
+      scrollTop = targetTop;
       viewport.scrollTop = targetTop;
+      return true;
     }
+    return false;
   };
 
-  render();
+  viewport.addEventListener('scroll', onScroll);
+  rowsContainer.addEventListener('click', onRowsClick);
+
   scrollToHighlight();
+  renderVisibleWindow();
 
   return {
     root,
@@ -221,16 +357,34 @@ export function createHexViewer(
       }
       bytes = nextBytes;
       highlight = null;
+      scrollTop = 0;
       viewport.scrollTop = 0;
-      render();
+      renderVisibleWindow();
     },
     setHighlightRange: (range: ByteRange | null) => {
       if (disposed) {
         return;
       }
+      const prevHighlight = highlight;
       highlight = clampByteRange(range, bytes.length);
-      render();
-      scrollToHighlight();
+      const didScroll = scrollToHighlight();
+      if (didScroll) {
+        const nextWindow = computeVisibleWindow(
+          Math.ceil(bytes.length / bytesPerRow),
+          scrollTop,
+          viewportHeight,
+          rowHeight,
+          overscan,
+        );
+        if (
+          nextWindow.start !== renderedWindow.start ||
+          nextWindow.end !== renderedWindow.end
+        ) {
+          renderVisibleWindow();
+          return;
+        }
+      }
+      updateHighlightClasses(prevHighlight, highlight);
     },
     setDissectionNodes: (nodes: readonly DissectionNode[]) => {
       if (disposed) {
@@ -245,6 +399,13 @@ export function createHexViewer(
         return;
       }
       disposed = true;
+      viewport.removeEventListener('scroll', onScroll);
+      rowsContainer.removeEventListener('click', onRowsClick);
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      renderedCells.clear();
       root.remove();
     },
   };

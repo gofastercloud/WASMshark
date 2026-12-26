@@ -148,24 +148,33 @@ class MockElement {
 
   dispatchEvent(event: Record<string, unknown>): void {
     const type = String(event.type);
+    let propagationStopped = false;
     const fullEvent = {
+      bubbles: false,
       preventDefault: () => {},
-      stopPropagation: () => {},
+      stopPropagation: () => {
+        propagationStopped = true;
+      },
       ...event,
       target: event.target ?? this,
       currentTarget: this,
     };
     const set = this.listeners.get(type);
-    if (!set) {
-      return;
+    if (set) {
+      for (const listener of set) {
+        listener(fullEvent);
+      }
     }
-    for (const listener of set) {
-      listener(fullEvent);
+    if (fullEvent.bubbles && !propagationStopped && this.parentNode !== null) {
+      this.parentNode.dispatchEvent({
+        ...fullEvent,
+        currentTarget: this.parentNode,
+      });
     }
   }
 
   click(): void {
-    this.dispatchEvent({ type: 'click' });
+    this.dispatchEvent({ type: 'click', bubbles: true });
   }
 
   querySelectorAll(selector: string): MockElement[] {
@@ -513,6 +522,91 @@ describe('DissectionTree & HexViewer synchronization', () => {
     expect(clampByteRange({ offset: 10, length: 0 }, 64)).toBeNull();
 
     tree.dispose();
+    hex.dispose();
+  });
+
+  it('virtualizes large buffers, delegates byte clicks, and toggles highlights incrementally without DOM rebuilds', () => {
+    const { doc, container: hexHost } = createMockEnv();
+    const totalBytes = 65_536; // 4,096 rows at 16 bytes/row
+    const largeBytes = new Uint8Array(totalBytes);
+    for (let i = 0; i < totalBytes; i += 1) {
+      largeBytes[i] = i & 0xff;
+    }
+
+    const onByteClick = vi.fn();
+    const hex = createHexViewer(hexHost as unknown as HTMLElement, {
+      doc,
+      bytes: largeBytes,
+      bytesPerRow: 16,
+      rowHeight: 22,
+      viewportHeight: 110, // 5 visible rows
+      overscan: 2,
+      onByteClick,
+    });
+
+    const hexRoot = hex.root as unknown as MockElement;
+    const spacer = hexRoot.querySelector('.hex-viewer-spacer')!;
+    const rowsContainer = hexRoot.querySelector('.hex-viewer-rows')!;
+
+    // Only visible + overscan rows are rendered (5 + 2 = 7), never 4,096
+    expect(spacer.style.height).toBe(`${4096 * 22}px`);
+    expect(rowsContainer.children.length).toBe(7);
+
+    // Event delegation: single click listener on rowsContainer, zero on individual cells
+    expect(rowsContainer.listeners.get('click')?.size).toBe(1);
+    const firstRow = rowsContainer.children[0]!;
+    const firstHexByte = firstRow.querySelector('.hex-byte')!;
+    const firstAsciiChar = firstRow.querySelector('.ascii-char')!;
+    expect(firstHexByte.listeners.size).toBe(0);
+    expect(firstAsciiChar.listeners.size).toBe(0);
+
+    // Clicking either hex or ascii cell delegates to rowsContainer
+    firstAsciiChar.click();
+    expect(onByteClick).toHaveBeenCalledWith(0, null);
+
+    // Selecting a highlight within the already-rendered window toggles classes in-place
+    hex.setHighlightRange({ offset: 2, length: 4 });
+    expect(rowsContainer.children[0]).toBe(firstRow);
+    expect(firstRow.querySelector('.hex-byte')).toBe(firstHexByte);
+
+    let highlightedHex = hexRoot
+      .querySelectorAll('.hex-byte')
+      .filter((el) => el.classList.contains('is-highlighted'));
+    expect(highlightedHex.map((el) => el.dataset.offset)).toEqual([
+      '2',
+      '3',
+      '4',
+      '5',
+    ]);
+
+    // Updating highlight within the same window clears old and applies new without rebuilding DOM
+    hex.setHighlightRange({ offset: 4, length: 3 });
+    expect(rowsContainer.children[0]).toBe(firstRow);
+    highlightedHex = hexRoot
+      .querySelectorAll('.hex-byte')
+      .filter((el) => el.classList.contains('is-highlighted'));
+    expect(highlightedHex.map((el) => el.dataset.offset)).toEqual([
+      '4',
+      '5',
+      '6',
+    ]);
+    expect(firstHexByte.classList.contains('is-highlighted')).toBe(false);
+
+    // Jumping to a far-away offset scrolls and shifts the virtualized window
+    hex.setHighlightRange({ offset: 32_000, length: 8 });
+    expect(hex.getScrollTop()).toBe(2000 * 22);
+    expect(rowsContainer.children.length).toBe(9); // 2 overscan + 5 visible + 2 overscan
+    expect(rowsContainer.style.transform).toBe(
+      `translateY(${(2000 - 2) * 22}px)`,
+    );
+
+    const jumpedByte = hexRoot
+      .querySelectorAll('.hex-byte')
+      .find((el) => el.dataset.offset === '32003')!;
+    expect(jumpedByte.classList.contains('is-highlighted')).toBe(true);
+    jumpedByte.click();
+    expect(onByteClick).toHaveBeenCalledWith(32_003, null);
+
     hex.dispose();
   });
 });
