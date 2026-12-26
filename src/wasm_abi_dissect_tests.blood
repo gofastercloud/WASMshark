@@ -1,0 +1,496 @@
+namespace wasmshark.wasm_abi
+
+priv extern service DissectTestMemRt {
+    fn rt_write_span(dst_ptr: u32, @ptr src: [u8], len: u32) -> u32 = "wasmshark_rt_write_span"
+    fn rt_copy_in(src_ptr: u32, @ptr mut dst: [u8], len: u32) -> u32 = "wasmshark_rt_copy_in"
+}
+
+priv fn write_dissect_bytes(ptr: u32, data: [u8]) needs { DissectTestMemRt } {
+    assert ptr != 0
+    let ok: u32 = DissectTestMemRt.rt_write_span(ptr, data, data.len().to_u32())
+    assert ok == 1
+}
+
+priv fn read_dissect_result_str(rptr: u32, rlen: u32) -> str needs { DissectTestMemRt } {
+    assert rptr != 0
+    assert rlen > 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(rlen.to_u64())
+    let dst: [u8] = out.slice_mut(0, rlen.to_u64())
+    let ok: u32 = DissectTestMemRt.rt_copy_in(rptr, mut dst, rlen)
+    assert ok == 1
+    out.to_str() catch { std.Malformed => "" }
+}
+
+priv fn build_pcap_from_frames(frames: [Vec<u8>]) -> std.bytes.Bytes {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u32_le(0xa1b2c3d4)
+    buf.push_u16_le(2)
+    buf.push_u16_le(4)
+    buf.push_u32_le(0)
+    buf.push_u32_le(0)
+    buf.push_u32_le(65535)
+    buf.push_u32_le(1)
+    let ts: u32 = 1_750_000_000
+    for f in frames {
+        buf.push_u32_le(ts)
+        buf.push_u32_le(1000)
+        buf.push_u32_le(f.len().to_u32())
+        buf.push_u32_le(f.len().to_u32())
+        buf.push_bytes(f.view_of())
+        ts += 1
+    }
+    buf
+}
+
+priv fn wrap_eth_ipv4_frame(
+    src_ip: [u8],
+    dst_ip: [u8],
+    proto: u8,
+    l4_payload: [u8],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x00\x11\x22\x33\x44\x55")
+    b.push_bytes(b"\x66\x77\x88\x99\xAA\xBB")
+    b.push_u16_be(0x0800)
+    b.push_byte(0x45)
+    b.push_byte(0x00)
+    b.push_u16_be((20 + l4_payload.len()).to_u16())
+    b.push_u16_be(0x0001)
+    b.push_u16_be(0x4000)
+    b.push_byte(64)
+    b.push_byte(proto)
+    b.push_u16_be(0x0000)
+    b.push_bytes(src_ip)
+    b.push_bytes(dst_ip)
+    b.push_bytes(l4_payload)
+    b.into_vec()
+}
+
+priv fn build_tcp_frame(
+    src_ip: [u8],
+    dst_ip: [u8],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: [u8],
+) -> Vec<u8> {
+    let tcp = std.bytes.Bytes.new()
+    tcp.push_u16_be(src_port)
+    tcp.push_u16_be(dst_port)
+    tcp.push_u32_be(seq)
+    tcp.push_u32_be(ack)
+    tcp.push_byte(0x50)
+    tcp.push_byte(flags)
+    tcp.push_u16_be(65535)
+    tcp.push_u16_be(0)
+    tcp.push_u16_be(0)
+    tcp.push_bytes(payload)
+    wrap_eth_ipv4_frame(src_ip, dst_ip, 6, tcp.view_of())
+}
+
+priv fn build_udp_frame(
+    src_ip: [u8],
+    dst_ip: [u8],
+    src_port: u16,
+    dst_port: u16,
+    payload: [u8],
+) -> Vec<u8> {
+    let udp = std.bytes.Bytes.new()
+    udp.push_u16_be(src_port)
+    udp.push_u16_be(dst_port)
+    udp.push_u16_be((8 + payload.len()).to_u16())
+    udp.push_u16_be(0)
+    udp.push_bytes(payload)
+    wrap_eth_ipv4_frame(src_ip, dst_ip, 17, udp.view_of())
+}
+
+priv fn d_ext_tlv(ext_type: u16, val: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(ext_type)
+    b.push_u16_be(val.len().to_u16())
+    b.push_bytes(val)
+    b
+}
+
+priv fn d_ext_sni(host: str) -> std.bytes.Bytes {
+    let hb = std.bytes.of_str(host)
+    let entry = std.bytes.Bytes.new()
+    entry.push_byte(0)
+    entry.push_u16_be(hb.len().to_u16())
+    entry.push_bytes(hb)
+    let list = std.bytes.Bytes.new()
+    list.push_u16_be(entry.len().to_u16())
+    list.push_bytes(entry.view_of())
+    d_ext_tlv(wasmshark.tls.EXT_SERVER_NAME, list.view_of())
+}
+
+priv fn d_ext_alpn(proto: str) -> std.bytes.Bytes {
+    let pb = std.bytes.of_str(proto)
+    let list_body = std.bytes.Bytes.new()
+    list_body.push_byte(pb.len().to_u8())
+    list_body.push_bytes(pb)
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(list_body.len().to_u16())
+    out.push_bytes(list_body.view_of())
+    d_ext_tlv(wasmshark.tls.EXT_ALPN, out.view_of())
+}
+
+priv fn d_ext_u16_list(ext_type: u16, vals: [u16]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be((vals.len() * 2).to_u16())
+    for v in vals {
+        body.push_u16_be(v)
+    }
+    d_ext_tlv(ext_type, body.view_of())
+}
+
+priv fn d_ext_client_versions(vers: [u16]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_byte((vers.len() * 2).to_u8())
+    for v in vers {
+        body.push_u16_be(v)
+    }
+    d_ext_tlv(wasmshark.tls.EXT_SUPPORTED_VERSIONS, body.view_of())
+}
+
+priv fn d_ext_server_version(ver: u16) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(ver)
+    d_ext_tlv(wasmshark.tls.EXT_SUPPORTED_VERSIONS, body.view_of())
+}
+
+priv fn d_ext_client_key_share(group: u16) -> std.bytes.Bytes {
+    let entry = std.bytes.Bytes.new()
+    entry.push_u16_be(group)
+    entry.push_u16_be(4)
+    entry.push_bytes(b"\x11\x22\x33\x44")
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(entry.len().to_u16())
+    body.push_bytes(entry.view_of())
+    d_ext_tlv(wasmshark.tls.EXT_KEY_SHARE, body.view_of())
+}
+
+priv fn d_ext_server_key_share(group: u16) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(group)
+    body.push_u16_be(4)
+    body.push_bytes(b"\xAA\xBB\xCC\xDD")
+    d_ext_tlv(wasmshark.tls.EXT_KEY_SHARE, body.view_of())
+}
+
+priv fn d_wrap_hs(msg_type: u8, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(msg_type)
+    b.push_u24_be(body.len().to_u32())
+    b.push_bytes(body)
+    b
+}
+
+priv fn d_wrap_record(ct: u8, ver: u16, payload: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(ct)
+    b.push_u16_be(ver)
+    b.push_u16_be(payload.len().to_u16())
+    b.push_bytes(payload)
+    b
+}
+
+priv fn d_build_ch(legacy_ver: u16, ciphers: [u16], exts: [u8]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(legacy_ver)
+    for i in 0..32 {
+        body.push_byte((i + 1).to_u8())
+    }
+    body.push_byte(0)
+    body.push_u16_be((ciphers.len() * 2).to_u16())
+    for c in ciphers {
+        body.push_u16_be(c)
+    }
+    body.push_byte(1)
+    body.push_byte(0)
+    body.push_u16_be(exts.len().to_u16())
+    body.push_bytes(exts)
+    d_wrap_hs(wasmshark.tls.HANDSHAKE_CLIENT_HELLO, body.view_of())
+}
+
+priv fn d_build_sh(legacy_ver: u16, cipher: u16, exts: [u8]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(legacy_ver)
+    for i in 0..32 {
+        body.push_byte((0x80 + i).to_u8())
+    }
+    body.push_byte(0)
+    body.push_u16_be(cipher)
+    body.push_byte(0)
+    if !exts.is_empty() {
+        body.push_u16_be(exts.len().to_u16())
+        body.push_bytes(exts)
+    }
+    d_wrap_hs(wasmshark.tls.HANDSHAKE_SERVER_HELLO, body.view_of())
+}
+
+priv fn d_build_quic_initial(crypto_data: [u8]) -> Vec<u8> {
+    let frame = std.bytes.Bytes.new()
+    frame.push_byte(0x06)
+    frame.push_byte(0x00)
+    frame.push_u16_be((crypto_data.len() | 0x4000).to_u16())
+    frame.push_bytes(crypto_data)
+
+    let rem_len = 1 + frame.len()
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_byte(0xC0)
+    pkt.push_u32_be(wasmshark.dissect.quic.QUIC_VERSION_1)
+    pkt.push_byte(4)
+    pkt.push_bytes(b"\x01\x02\x03\x04")
+    pkt.push_byte(4)
+    pkt.push_bytes(b"\x05\x06\x07\x08")
+    pkt.push_byte(0)
+    pkt.push_u16_be((rem_len | 0x4000).to_u16())
+    pkt.push_byte(0x01)
+    pkt.push_bytes(frame.view_of())
+    pkt.into_vec()
+}
+
+test "dissect_capture decodes Ethernet/IPv4/TCP/HTTP, retransmit, and RST flags" {
+    provide { DissectTestMemRt } {
+        let cli = b"\x0A\x00\x00\x01"
+        let srv = b"\x0A\x00\x00\x02"
+        let req = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+        let f0 = build_tcp_frame(cli, srv, 50000, 80, 100, 1, 0x18, req)
+        // Retransmission of same seq=100
+        let f1 = build_tcp_frame(cli, srv, 50000, 80, 100, 1, 0x18, req)
+        // Server response with RST+ACK (0x14)
+        let f2 = build_tcp_frame(srv, cli, 80, 50000, 1, 100 + req.len().to_u32(), 0x14, resp)
+
+        let cap = build_pcap_from_frames([f0, f1, f2])
+        let in_len: u32 = cap.len().to_u32()
+        let in_ptr: u32 = alloc(in_len)
+        write_dissect_bytes(in_ptr, cap.view_of())
+        let status: u32 = dissect_capture(in_ptr, in_len)
+        dealloc(in_ptr, in_len)
+        assert status == STATUS_OK
+        let json_str = read_dissect_result_str(result_ptr(), result_len())
+
+        let decoded: DissectCaptureResultJson = std.json.decode<DissectCaptureResultJson>(json_str) catch { _ => {
+            assert false
+            return
+        } }
+        assert decoded.status == STATUS_OK
+        assert decoded.format == "pcap"
+        assert !decoded.truncated
+        assert decoded.packet_count == 3
+        assert decoded.packets.len() == 3
+        assert decoded.sessions.len() == 1
+
+        let p0 = decoded.packets[0]
+        assert p0.index == 0
+        assert p0.data_offset == 40
+        assert p0.link_type == 1
+        assert p0.link is .Some(l0) && l0.header_len == 14
+        assert p0.network is .Some(.Ipv4(v4)) && v4.header_len == 20 && v4.src_ip == "10.0.0.1"
+        assert p0.transport is .Some(.Tcp(t0)) && t0.header_len == 20 && t0.dst_port == 80
+        assert p0.app is .Some(.Http1(h0)) && h0.kind == "request" && h0.method == .Some("GET")
+        assert p0.flow is .Some(fl0) && fl0.direction == "initiator_to_responder" && !fl0.tcp_retransmission
+
+        let p1 = decoded.packets[1]
+        assert p1.flow is .Some(fl1) && fl1.tcp_retransmission
+
+        let p2 = decoded.packets[2]
+        assert p2.flow is .Some(fl2) && fl2.direction == "responder_to_initiator" && fl2.tcp_rst
+        assert p2.app is .Some(.Http1(h2)) && h2.kind == "response" && h2.status_code == .Some(200)
+
+        let sess = decoded.sessions[0]
+        assert sess.packet_count == 3
+        assert sess.fwd_packets == 2
+        assert sess.rev_packets == 1
+        assert sess.anomalies.retransmission
+        assert sess.anomalies.rst_abort
+    }
+}
+
+test "dissect_capture decodes UDP/DNS and UDP/QUIC Initial packets" {
+    provide { DissectTestMemRt } {
+        let cli = b"\x0A\x00\x00\x0A"
+        let srv = b"\x08\x08\x08\x08"
+
+        let dns = std.bytes.Bytes.new()
+        dns.push_u16_be(0x1234)
+        dns.push_u16_be(0x0100)
+        dns.push_u16_be(1)
+        dns.push_u16_be(0)
+        dns.push_u16_be(0)
+        dns.push_u16_be(0)
+        dns.push_byte(7)
+        dns.push_bytes(b"example")
+        dns.push_byte(3)
+        dns.push_bytes(b"com")
+        dns.push_byte(0)
+        dns.push_u16_be(1)
+        dns.push_u16_be(1)
+        let f_dns = build_udp_frame(cli, srv, 53000, 53, dns.view_of())
+
+        let q_exts = std.bytes.Bytes.new()
+        q_exts.push_bytes(d_ext_sni("quic.example.com").view_of())
+        q_exts.push_bytes(d_ext_alpn("h3").view_of())
+        q_exts.push_bytes(d_ext_client_versions([wasmshark.tls.TLS_VERSION_1_3]).view_of())
+        q_exts.push_bytes(d_ext_u16_list(wasmshark.tls.EXT_SUPPORTED_GROUPS, [wasmshark.tls.KEM_X25519_MLKEM768]).view_of())
+        q_exts.push_bytes(d_ext_client_key_share(wasmshark.tls.KEM_X25519_MLKEM768).view_of())
+        let q_ch = d_build_ch(wasmshark.tls.TLS_VERSION_1_2, [0x1301], q_exts.view_of())
+        let quic_pkt = d_build_quic_initial(q_ch.view_of())
+        let f_quic = build_udp_frame(cli, srv, 54000, 443, quic_pkt.view_of())
+
+        let cap = build_pcap_from_frames([f_dns, f_quic])
+        let in_len: u32 = cap.len().to_u32()
+        let in_ptr: u32 = alloc(in_len)
+        write_dissect_bytes(in_ptr, cap.view_of())
+        let status: u32 = dissect_capture(in_ptr, in_len)
+        dealloc(in_ptr, in_len)
+        assert status == STATUS_OK
+        let json_str = read_dissect_result_str(result_ptr(), result_len())
+
+        let decoded: DissectCaptureResultJson = std.json.decode<DissectCaptureResultJson>(json_str) catch { _ => {
+            assert false
+            return
+        } }
+        assert decoded.packet_count == 2
+        assert decoded.sessions.len() == 2
+
+        let p0 = decoded.packets[0]
+        assert p0.transport is .Some(.Udp(u0)) && u0.header_len == 8 && u0.dst_port == 53
+        assert p0.app is .Some(.Dns(d0)) && d0.id == 0x1234 && d0.questions[0].qname == "example.com"
+
+        let p1 = decoded.packets[1]
+        assert p1.app is .Some(.Quic(q1)) && q1.version == wasmshark.dissect.quic.QUIC_VERSION_1
+        let .Some(t1) = p1.tls else { assert false
+            return }
+        assert t1.transport == .Quic && t1.sni == .Some("quic.example.com")
+        assert t1.alpn == .Some("h3")
+        assert t1.tls_version == .Some(.Tls13)
+        let .Some(st1) = decoded.sessions[1].tls else { assert false
+            return }
+        assert st1.ja4 is .Some(_)
+    }
+}
+
+test "dissect_capture aggregates multi-packet TLS 1.3 PQC and classical handshakes per flow" {
+    provide { DissectTestMemRt } {
+        let cli = b"\xC0\xA8\x01\x0A"
+        let srv = b"\x5D\xB8\xD8\x22"
+
+        // Flow 1: PQC X25519MLKEM768 multi-packet handshake
+        let pqc_ch_exts = std.bytes.Bytes.new()
+        pqc_ch_exts.push_bytes(d_ext_sni("pq.example.com").view_of())
+        pqc_ch_exts.push_bytes(d_ext_alpn("h2").view_of())
+        pqc_ch_exts.push_bytes(d_ext_client_versions([wasmshark.tls.TLS_VERSION_1_3, wasmshark.tls.TLS_VERSION_1_2]).view_of())
+        pqc_ch_exts.push_bytes(d_ext_u16_list(wasmshark.tls.EXT_SUPPORTED_GROUPS, [wasmshark.tls.KEM_X25519_MLKEM768, 0x001D]).view_of())
+        pqc_ch_exts.push_bytes(d_ext_client_key_share(wasmshark.tls.KEM_X25519_MLKEM768).view_of())
+        let pqc_ch_rec = d_wrap_record(
+            wasmshark.tls.CONTENT_TYPE_HANDSHAKE,
+            wasmshark.tls.TLS_VERSION_1_0,
+            d_build_ch(wasmshark.tls.TLS_VERSION_1_2, [0x1301, 0x1302], pqc_ch_exts.view_of()).view_of(),
+        )
+
+        let pqc_sh_exts = std.bytes.Bytes.new()
+        pqc_sh_exts.push_bytes(d_ext_server_version(wasmshark.tls.TLS_VERSION_1_3).view_of())
+        pqc_sh_exts.push_bytes(d_ext_server_key_share(wasmshark.tls.KEM_X25519_MLKEM768).view_of())
+        let pqc_sh_rec = d_wrap_record(
+            wasmshark.tls.CONTENT_TYPE_HANDSHAKE,
+            wasmshark.tls.TLS_VERSION_1_2,
+            d_build_sh(wasmshark.tls.TLS_VERSION_1_2, 0x1301, pqc_sh_exts.view_of()).view_of(),
+        )
+
+        let f0 = build_tcp_frame(cli, srv, 51001, 443, 1, 1, 0x18, pqc_ch_rec.view_of())
+        let f1 = build_tcp_frame(srv, cli, 443, 51001, 1, 1 + pqc_ch_rec.len().to_u32(), 0x18, pqc_sh_rec.view_of())
+
+        // Flow 2: Classical TLS 1.3 handshake (PQC offered, classical X25519 selected)
+        let cls_sh_exts = std.bytes.Bytes.new()
+        cls_sh_exts.push_bytes(d_ext_server_version(wasmshark.tls.TLS_VERSION_1_3).view_of())
+        cls_sh_exts.push_bytes(d_ext_server_key_share(0x001D).view_of())
+        let cls_sh_rec = d_wrap_record(
+            wasmshark.tls.CONTENT_TYPE_HANDSHAKE,
+            wasmshark.tls.TLS_VERSION_1_2,
+            d_build_sh(wasmshark.tls.TLS_VERSION_1_2, 0x1301, cls_sh_exts.view_of()).view_of(),
+        )
+        let f2 = build_tcp_frame(cli, srv, 51002, 443, 1, 1, 0x18, pqc_ch_rec.view_of())
+        let f3 = build_tcp_frame(srv, cli, 443, 51002, 1, 1 + pqc_ch_rec.len().to_u32(), 0x18, cls_sh_rec.view_of())
+
+        let cap = build_pcap_from_frames([f0, f1, f2, f3])
+        let in_len: u32 = cap.len().to_u32()
+        let in_ptr: u32 = alloc(in_len)
+        write_dissect_bytes(in_ptr, cap.view_of())
+        let status: u32 = dissect_capture(in_ptr, in_len)
+        dealloc(in_ptr, in_len)
+        assert status == STATUS_OK
+        let json_str = read_dissect_result_str(result_ptr(), result_len())
+
+        let decoded: DissectCaptureResultJson = std.json.decode<DissectCaptureResultJson>(json_str) catch { _ => {
+            assert false
+            return
+        } }
+        assert decoded.packet_count == 4
+        assert decoded.sessions.len() == 2
+
+        let s0 = decoded.sessions[0]
+        let .Some(t0) = s0.tls else { assert false
+            return }
+        assert t0.posture.posture == .PQC_PROTECTED
+        assert t0.pqc_key_exchange == .Some(.X25519MLKEM768)
+        assert t0.tls_version == .Some(.Tls13)
+        assert t0.sni == .Some("pq.example.com")
+        assert t0.alpn == .Some("h2")
+        assert t0.ja4 is .Some(_) && t0.ja4s is .Some(_)
+
+        let s1 = decoded.sessions[1]
+        let .Some(t1) = s1.tls else { assert false
+            return }
+        assert t1.posture.posture == .PQC_OFFERED_CLASSICAL_SELECTED
+        assert t1.pqc_key_exchange.is_none()
+        assert t1.tls_version == .Some(.Tls13)
+        assert t1.ja4 is .Some(_) && t1.ja4s is .Some(_)
+    }
+}
+
+test "dissect_capture handles invalid inputs deterministically and preserves partial lower layers" {
+    provide { DissectTestMemRt } {
+        assert dissect_capture(0, 64) == STATUS_NULL_OR_EMPTY
+        let err_json = read_dissect_result_str(result_ptr(), result_len())
+        let err_obj: DissectErrorJson = std.json.decode<DissectErrorJson>(err_json) catch { _ => {
+            assert false
+            return
+        } }
+        assert err_obj.status == STATUS_NULL_OR_EMPTY
+
+        assert dissect_capture(0xffff_fff0, 64) == STATUS_OUT_OF_BOUNDS
+
+        let bad_ptr: u32 = alloc(12)
+        write_dissect_bytes(bad_ptr, b"NOT_A_PCAP_!")
+        assert dissect_capture(bad_ptr, 12) == STATUS_INVALID_MAGIC
+        dealloc(bad_ptr, 12)
+
+        // Truncated TCP header inside valid Ethernet/IPv4 frame preserves L2/L3 metadata
+        let bad_tcp = wrap_eth_ipv4_frame(b"\x0A\x00\x00\x01", b"\x0A\x00\x00\x02", 6, b"\x00\x50\x01\xBB")
+        let cap = build_pcap_from_frames([bad_tcp])
+        let in_len: u32 = cap.len().to_u32()
+        let in_ptr: u32 = alloc(in_len)
+        write_dissect_bytes(in_ptr, cap.view_of())
+        let status: u32 = dissect_capture(in_ptr, in_len)
+        dealloc(in_ptr, in_len)
+        assert status == STATUS_OK
+        let json_str = read_dissect_result_str(result_ptr(), result_len())
+
+        let decoded: DissectCaptureResultJson = std.json.decode<DissectCaptureResultJson>(json_str) catch { _ => {
+            assert false
+            return
+        } }
+        assert decoded.packet_count == 1
+        let p0 = decoded.packets[0]
+        assert p0.link is .Some(_)
+        assert p0.network is .Some(.Ipv4(_))
+        assert p0.transport.is_none()
+        assert !p0.diagnostics.is_empty()
+    }
+}

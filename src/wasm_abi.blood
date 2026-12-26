@@ -71,6 +71,24 @@ priv fn parse_error_to_status(err: wasmshark.types.ParseError) -> u32 {
     }
 }
 
+priv fn status_to_error_name(status: u32) -> str {
+    if status == STATUS_NULL_OR_EMPTY { return "null_or_empty" }
+    if status == STATUS_TOO_SHORT { return "too_short" }
+    if status == STATUS_INVALID_MAGIC { return "invalid_magic" }
+    if status == STATUS_UNSUPPORTED_VERSION { return "unsupported_version" }
+    if status == STATUS_INVALID_TIMESTAMP { return "invalid_timestamp" }
+    if status == STATUS_CORRUPT_HEADER { return "corrupt_header" }
+    if status == STATUS_ALLOC_FAILED { return "alloc_failed" }
+    if status == STATUS_OUT_OF_BOUNDS { return "out_of_bounds" }
+    "unknown_error"
+}
+
+priv fn format_code_to_str(fmt_code: u32) -> str {
+    if fmt_code == FORMAT_PCAP { return "pcap" }
+    if fmt_code == FORMAT_PCAPNG { return "pcapng" }
+    "unknown"
+}
+
 priv fn detect_magic_format(magic_le: u32) -> Option<wasmshark.types.CaptureFormat> {
     if magic_le == wasmshark.pcapng.BLOCK_TYPE_SHB {
         .Some(.PcapNg)
@@ -136,22 +154,61 @@ priv fn publish_error(status: u32, format: u32) -> u32 needs { AbiRt } {
     publish_bytes(hdr, status)
 }
 
-priv fn parse_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
+priv fn publish_json_str(json: str, status: u32) -> u32 needs { AbiRt } {
+    let bytes: Vec<u8> = std.bytes.of_str(json)
+    let view_bytes: [u8] = bytes.view_of()
+    let ok: u32 = AbiRt.rt_publish_result(view_bytes, view_bytes.len().to_u32())
+    if ok == 0 {
+        STATUS_ALLOC_FAILED
+    } else {
+        status
+    }
+}
+
+@derive(std.Json)
+priv struct DissectErrorJson {
+    pub status: u32,
+    pub error: str,
+    pub format: str,
+}
+
+priv fn publish_json_error(status: u32, fmt_code: u32) -> u32 needs { AbiRt } {
+    let payload = DissectErrorJson {
+        status,
+        error: status_to_error_name(status),
+        format: format_code_to_str(fmt_code),
+    }
+    publish_json_str(std.json.encode(payload), status)
+}
+
+priv struct ParsedCaptureInput {
+    pub fmt_code: u32,
+    pub raw: std.bytes.Bytes,
+    pub index: wasmshark.types.CaptureIndex,
+}
+
+@derive(Copy)
+priv struct CaptureReadError {
+    pub status: u32,
+    pub fmt_code: u32,
+}
+
+priv fn read_and_parse_capture(ptr: u32, len: u32) -> Result<ParsedCaptureInput, CaptureReadError> needs { AbiRt } {
     if ptr == 0 || len == 0 {
-        return publish_error(STATUS_NULL_OR_EMPTY, FORMAT_UNKNOWN)
+        return .Err(CaptureReadError { status: STATUS_NULL_OR_EMPTY, fmt_code: FORMAT_UNKNOWN })
     }
     let packed_magic: u64 = AbiRt.rt_read_magic_le(ptr, len)
     let tag: u64 = packed_magic >> 32
     if tag == 0 {
-        return publish_error(STATUS_OUT_OF_BOUNDS, FORMAT_UNKNOWN)
+        return .Err(CaptureReadError { status: STATUS_OUT_OF_BOUNDS, fmt_code: FORMAT_UNKNOWN })
     }
     if tag == 2 {
-        return publish_error(STATUS_TOO_SHORT, FORMAT_UNKNOWN)
+        return .Err(CaptureReadError { status: STATUS_TOO_SHORT, fmt_code: FORMAT_UNKNOWN })
     }
 
     let magic_le: u32 = (packed_magic & 0xffff_ffff).to_u32()
     let .Some(detected_fmt) = detect_magic_format(magic_le) else {
-        return publish_error(STATUS_INVALID_MAGIC, FORMAT_UNKNOWN)
+        return .Err(CaptureReadError { status: STATUS_INVALID_MAGIC, fmt_code: FORMAT_UNKNOWN })
     }
 
     let fmt_code: u32 = format_to_code(detected_fmt)
@@ -159,7 +216,7 @@ priv fn parse_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
     let dst: [u8] = raw.slice_mut(0, len.to_u64())
     let copy_ok: u32 = AbiRt.rt_copy_in(ptr, mut dst, len)
     if copy_ok == 0 {
-        return publish_error(STATUS_OUT_OF_BOUNDS, fmt_code)
+        return .Err(CaptureReadError { status: STATUS_OUT_OF_BOUNDS, fmt_code })
     }
 
     let parsed: Result<wasmshark.types.CaptureIndex, wasmshark.types.ParseError> = match detected_fmt {
@@ -168,14 +225,915 @@ priv fn parse_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
     }
 
     match parsed {
-        .Ok(idx) => {
-            match encode_capture_index(idx) {
+        .Ok(index) => .Ok(ParsedCaptureInput { fmt_code, raw, index }),
+        .Err(parse_err) => .Err(CaptureReadError { status: parse_error_to_status(parse_err), fmt_code }),
+    }
+}
+
+priv fn parse_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
+    match read_and_parse_capture(ptr, len) {
+        .Ok(parsed) => {
+            match encode_capture_index(parsed.index) {
                 .Ok(encoded) => publish_bytes(encoded, STATUS_OK),
-                .Err(err_code) => publish_error(err_code, fmt_code),
+                .Err(err_code) => publish_error(err_code, parsed.fmt_code),
             }
         }
-        .Err(parse_err) => publish_error(parse_error_to_status(parse_err), fmt_code),
+        .Err(err) => publish_error(err.status, err.fmt_code),
     }
+}
+
+@derive(std.Json)
+priv struct VlanJson {
+    pub tpid: u16,
+    pub pcp: u8,
+    pub dei: bool,
+    pub vid: u16,
+}
+
+@derive(std.Json)
+priv struct LinkJson {
+    pub kind: str,
+    pub src_mac: Option<str>,
+    pub dst_mac: Option<str>,
+    pub vlan_count: u8,
+    pub outer_vlan: Option<VlanJson>,
+    pub inner_vlan: Option<VlanJson>,
+    pub ethertype: u16,
+    pub header_len: u64,
+}
+
+@derive(std.Json)
+priv struct ArpJson {
+    pub htype: u16,
+    pub ptype: u16,
+    pub hlen: u8,
+    pub plen: u8,
+    pub opcode: u16,
+    pub sender_mac: str,
+    pub sender_ip: str,
+    pub target_mac: str,
+    pub target_ip: str,
+}
+
+@derive(std.Json)
+priv struct Ipv4Json {
+    pub header_len: u64,
+    pub dscp: u8,
+    pub ecn: u8,
+    pub total_len: u16,
+    pub identification: u16,
+    pub dont_fragment: bool,
+    pub more_fragments: bool,
+    pub fragment_offset: u16,
+    pub ttl: u8,
+    pub protocol: u8,
+    pub src_ip: str,
+    pub dst_ip: str,
+    pub truncated: bool,
+    pub payload_len: u64,
+}
+
+@derive(std.Json)
+priv struct Ipv6Json {
+    pub traffic_class: u8,
+    pub flow_label: u32,
+    pub payload_len: u16,
+    pub hop_limit: u8,
+    pub src_ip: str,
+    pub dst_ip: str,
+    pub ext_header_count: u8,
+    pub upper_protocol: u8,
+    pub truncated: bool,
+    pub l4_payload_len: u64,
+}
+
+@derive(std.Json)
+priv enum NetworkJson {
+    Arp(ArpJson)
+    Ipv4(Ipv4Json)
+    Ipv6(Ipv6Json)
+}
+
+@derive(std.Json)
+priv struct TcpFlagsJson {
+    pub cwr: bool,
+    pub ece: bool,
+    pub urg: bool,
+    pub ack: bool,
+    pub psh: bool,
+    pub rst: bool,
+    pub syn: bool,
+    pub fin: bool,
+    pub raw: u8,
+}
+
+@derive(std.Json)
+priv struct TcpOptionsJson {
+    pub mss: Option<u16>,
+    pub wscale: Option<u8>,
+    pub sack_permitted: bool,
+    pub ts_val: Option<u32>,
+    pub ts_ecr: Option<u32>,
+    pub unknown_count: u8,
+}
+
+@derive(std.Json)
+priv struct TcpJson {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub data_offset: u8,
+    pub header_len: u64,
+    pub flags: TcpFlagsJson,
+    pub window: u16,
+    pub options: TcpOptionsJson,
+    pub payload_len: u64,
+}
+
+@derive(std.Json)
+priv struct UdpJson {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub length: u16,
+    pub checksum: u16,
+    pub header_len: u64,
+    pub payload_len: u64,
+}
+
+@derive(std.Json)
+priv struct IcmpJson {
+    pub version: str,
+    pub icmp_type: u8,
+    pub code: u8,
+    pub checksum: u16,
+    pub payload_len: u64,
+}
+
+@derive(std.Json)
+priv enum TransportJson {
+    Tcp(TcpJson)
+    Udp(UdpJson)
+    Icmp(IcmpJson)
+}
+
+@derive(std.Json)
+priv struct DnsQuestionJson {
+    pub qname: str,
+    pub qtype: u16,
+    pub qclass: u16,
+}
+
+@derive(std.Json)
+priv struct DnsAnswerJson {
+    pub name: str,
+    pub rtype: u16,
+    pub rclass: u16,
+    pub ttl: u32,
+    pub value: str,
+}
+
+@derive(std.Json)
+priv struct DnsAnomaliesJson {
+    pub nxdomain: bool,
+    pub tunnelling_suspected: bool,
+    pub max_label_len: u8,
+    pub max_label_entropy_x100: u32,
+}
+
+@derive(std.Json)
+priv struct DnsJson {
+    pub id: u16,
+    pub qr: bool,
+    pub opcode: u8,
+    pub aa: bool,
+    pub tc: bool,
+    pub rd: bool,
+    pub ra: bool,
+    pub rcode: u8,
+    pub qdcount: u16,
+    pub ancount: u16,
+    pub questions: Vec<DnsQuestionJson>,
+    pub answers: Vec<DnsAnswerJson>,
+    pub anomalies: DnsAnomaliesJson,
+}
+
+@derive(std.Json)
+priv struct HttpHeaderJson {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(std.Json)
+priv struct Http1Json {
+    pub kind: str,
+    pub method: Option<str>,
+    pub target: Option<str>,
+    pub version: str,
+    pub status_code: Option<u16>,
+    pub reason: Option<str>,
+    pub headers: Vec<HttpHeaderJson>,
+    pub body_len: u64,
+}
+
+@derive(std.Json)
+priv struct QuicJson {
+    pub fixed_bit: bool,
+    pub packet_type: str,
+    pub version: u32,
+    pub dcid: str,
+    pub scid: str,
+    pub token_len: u64,
+    pub payload_len: u64,
+    pub pn_offset: u64,
+    pub packet_len: u64,
+}
+
+@derive(std.Json)
+priv enum AppJson {
+    Dns(DnsJson)
+    Http1(Http1Json)
+    Http2Preface
+    Quic(QuicJson)
+}
+
+@derive(std.Json)
+priv struct PacketFlowJson {
+    pub flow_id: u64,
+    pub direction: str,
+    pub tcp_retransmission: bool,
+    pub tcp_rst: bool,
+}
+
+@derive(std.Json)
+priv struct DiagnosticJson {
+    pub layer: str,
+    pub kind: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct TlsSummaryJson {
+    pub transport: wasmshark.tls.Ja4Transport,
+    pub ja4: Option<wasmshark.tls.Ja4Fingerprint>,
+    pub ja4s: Option<wasmshark.tls.Ja4sFingerprint>,
+    pub posture: wasmshark.tls.PostureReport,
+    pub sni: Option<str>,
+    pub alpn: Option<str>,
+    pub tls_version: Option<wasmshark.tls.TlsVersion>,
+    pub pqc_key_exchange: Option<wasmshark.tls.PqcKemGroup>,
+    pub certificate_count: u64,
+}
+
+@derive(std.Json)
+priv struct DissectedPacketJson {
+    pub index: u32,
+    pub ts_sec: u64,
+    pub ts_nsec: u32,
+    pub cap_len: u32,
+    pub orig_len: u32,
+    pub data_offset: u32,
+    pub link_type: u32,
+    pub interface_id: u32,
+    pub link: Option<LinkJson>,
+    pub network: Option<NetworkJson>,
+    pub transport: Option<TransportJson>,
+    pub app: Option<AppJson>,
+    pub flow: Option<PacketFlowJson>,
+    pub tls: Option<TlsSummaryJson>,
+    pub diagnostics: Vec<DiagnosticJson>,
+}
+
+@derive(std.Json)
+priv struct TcpAnomaliesJson {
+    pub retransmission: bool,
+    pub out_of_order: bool,
+    pub rst_abort: bool,
+    pub syn_only_scan: bool,
+}
+
+@derive(std.Json)
+priv struct DissectedSessionJson {
+    pub flow_id: u64,
+    pub proto: u8,
+    pub initiator_ip: str,
+    pub initiator_port: u16,
+    pub responder_ip: str,
+    pub responder_port: u16,
+    pub packet_count: u64,
+    pub byte_count: u64,
+    pub fwd_packets: u64,
+    pub fwd_bytes: u64,
+    pub rev_packets: u64,
+    pub rev_bytes: u64,
+    pub start_ts_ns: u64,
+    pub end_ts_ns: u64,
+    pub duration_ns: u64,
+    pub anomalies: TcpAnomaliesJson,
+    pub tls: Option<TlsSummaryJson>,
+}
+
+@derive(std.Json)
+priv struct DissectCaptureResultJson {
+    pub status: u32,
+    pub format: str,
+    pub truncated: bool,
+    pub packet_count: u64,
+    pub packets: Vec<DissectedPacketJson>,
+    pub sessions: Vec<DissectedSessionJson>,
+}
+
+priv struct FlowTlsState {
+    pub client_hello: Option<wasmshark.tls.ClientHello>,
+    pub server_hello: Option<wasmshark.tls.ServerHello>,
+    pub encrypted_extensions: Option<wasmshark.tls.EncryptedExtensions>,
+    pub certificates: Vec<wasmshark.tls.X509Certificate>,
+    pub transport: wasmshark.tls.Ja4Transport,
+    pub now_unix_seconds: i64,
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+priv fn push_hex_byte(mut b: std.bytes.Bytes, v: u8) {
+    b.push_byte(hex_nibble((v >> 4) & 0x0f))
+    b.push_byte(hex_nibble(v & 0x0f))
+}
+
+priv fn format_hex(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for byte in bytes {
+        push_hex_byte(mut b, byte)
+    }
+    b.to_str() catch { std.Malformed => "" }
+}
+
+priv fn format_mac(m: wasmshark.dissect.l2l3.MacAddr) -> str {
+    let b = std.bytes.Bytes.with_capacity(17)
+    push_hex_byte(mut b, m.b0)
+    b.push_byte(58)
+    push_hex_byte(mut b, m.b1)
+    b.push_byte(58)
+    push_hex_byte(mut b, m.b2)
+    b.push_byte(58)
+    push_hex_byte(mut b, m.b3)
+    b.push_byte(58)
+    push_hex_byte(mut b, m.b4)
+    b.push_byte(58)
+    push_hex_byte(mut b, m.b5)
+    b.to_str() catch { std.Malformed => "" }
+}
+
+priv fn format_ipv4(ip: wasmshark.dissect.l2l3.Ipv4Addr) -> str {
+    "${ip.b0}.${ip.b1}.${ip.b2}.${ip.b3}"
+}
+
+priv fn push_u16_hex(mut b: std.bytes.Bytes, v: u16) {
+    push_hex_byte(mut b, ((v >> 8) & 0xff).to_u8())
+    push_hex_byte(mut b, (v & 0xff).to_u8())
+}
+
+priv fn format_ipv6(ip: wasmshark.dissect.l2l3.Ipv6Addr) -> str {
+    let b = std.bytes.Bytes.with_capacity(39)
+    let groups: [u16; 8] = [
+        ((ip.hi >> 48) & 0xffff).to_u16(),
+        ((ip.hi >> 32) & 0xffff).to_u16(),
+        ((ip.hi >> 16) & 0xffff).to_u16(),
+        (ip.hi & 0xffff).to_u16(),
+        ((ip.lo >> 48) & 0xffff).to_u16(),
+        ((ip.lo >> 32) & 0xffff).to_u16(),
+        ((ip.lo >> 16) & 0xffff).to_u16(),
+        (ip.lo & 0xffff).to_u16(),
+    ]
+    for i in 0..8 {
+        if i > 0 {
+            b.push_byte(58)
+        }
+        push_u16_hex(mut b, groups[i])
+    }
+    b.to_str() catch { std.Malformed => "" }
+}
+
+priv fn format_ip(ip: wasmshark.dissect.session.IpAddr) -> str {
+    match ip {
+        .V4(v4) => format_ipv4(v4),
+        .V6(v6) => format_ipv6(v6),
+    }
+}
+
+priv fn convert_vlan(v: wasmshark.dissect.l2l3.VlanTag) -> VlanJson {
+    VlanJson { tpid: v.tpid, pcp: v.pcp, dei: v.dei, vid: v.vid }
+}
+
+priv fn convert_link(link: wasmshark.dissect.pipeline.LinkSummary) -> LinkJson {
+    let kind = match link.kind {
+        .Ethernet => "ethernet",
+        .LinuxSll => "linux_sll",
+        .Loopback => "loopback",
+    }
+    let src_mac: Option<str> = if link.src_mac is .Some(m) { .Some(format_mac(m)) } else { .None }
+    let dst_mac: Option<str> = if link.dst_mac is .Some(m) { .Some(format_mac(m)) } else { .None }
+    let outer_vlan: Option<VlanJson> = if link.outer_vlan is .Some(v) { .Some(convert_vlan(v)) } else { .None }
+    let inner_vlan: Option<VlanJson> = if link.inner_vlan is .Some(v) { .Some(convert_vlan(v)) } else { .None }
+    LinkJson {
+        kind,
+        src_mac,
+        dst_mac,
+        vlan_count: link.vlan_count,
+        outer_vlan,
+        inner_vlan,
+        ethertype: link.ethertype,
+        header_len: link.header_len,
+    }
+}
+
+priv fn convert_network(net: wasmshark.dissect.pipeline.NetworkSummary) -> Option<NetworkJson> {
+    match net {
+        .None => .None,
+        .Arp(a) => .Some(.Arp(ArpJson {
+            htype: a.htype,
+            ptype: a.ptype,
+            hlen: a.hlen,
+            plen: a.plen,
+            opcode: a.opcode,
+            sender_mac: format_mac(a.sender_mac),
+            sender_ip: format_ipv4(a.sender_ip),
+            target_mac: format_mac(a.target_mac),
+            target_ip: format_ipv4(a.target_ip),
+        })),
+        .Ipv4(v4) => .Some(.Ipv4(Ipv4Json {
+            header_len: v4.header_len,
+            dscp: v4.dscp,
+            ecn: v4.ecn,
+            total_len: v4.total_len,
+            identification: v4.identification,
+            dont_fragment: v4.dont_fragment,
+            more_fragments: v4.more_fragments,
+            fragment_offset: v4.fragment_offset,
+            ttl: v4.ttl,
+            protocol: v4.protocol,
+            src_ip: format_ipv4(v4.src_ip),
+            dst_ip: format_ipv4(v4.dst_ip),
+            truncated: v4.truncated,
+            payload_len: v4.payload_len,
+        })),
+        .Ipv6(v6) => .Some(.Ipv6(Ipv6Json {
+            traffic_class: v6.traffic_class,
+            flow_label: v6.flow_label,
+            payload_len: v6.payload_len,
+            hop_limit: v6.hop_limit,
+            src_ip: format_ipv6(v6.src_ip),
+            dst_ip: format_ipv6(v6.dst_ip),
+            ext_header_count: v6.ext_header_count,
+            upper_protocol: v6.upper_protocol,
+            truncated: v6.truncated,
+            l4_payload_len: v6.l4_payload_len,
+        })),
+    }
+}
+
+priv fn convert_transport(tr: wasmshark.dissect.pipeline.TransportSummary) -> Option<TransportJson> {
+    match tr {
+        .None => .None,
+        .Tcp(t) => .Some(.Tcp(TcpJson {
+            src_port: t.src_port,
+            dst_port: t.dst_port,
+            seq: t.seq,
+            ack: t.ack,
+            data_offset: t.data_offset,
+            header_len: t.header_len,
+            flags: TcpFlagsJson {
+                cwr: t.flags.cwr,
+                ece: t.flags.ece,
+                urg: t.flags.urg,
+                ack: t.flags.ack,
+                psh: t.flags.psh,
+                rst: t.flags.rst,
+                syn: t.flags.syn,
+                fin: t.flags.fin,
+                raw: t.flags.raw,
+            },
+            window: t.window,
+            options: TcpOptionsJson {
+                mss: t.options.mss,
+                wscale: t.options.wscale,
+                sack_permitted: t.options.sack_permitted,
+                ts_val: t.options.ts_val,
+                ts_ecr: t.options.ts_ecr,
+                unknown_count: t.options.unknown_count,
+            },
+            payload_len: t.payload_len,
+        })),
+        .Udp(u) => .Some(.Udp(UdpJson {
+            src_port: u.src_port,
+            dst_port: u.dst_port,
+            length: u.length,
+            checksum: u.checksum,
+            header_len: 8,
+            payload_len: u.payload_len,
+        })),
+        .Icmp(i) => {
+            let ver = match i.version {
+                .V4 => "v4",
+                .V6 => "v6",
+            }
+            .Some(.Icmp(IcmpJson {
+                version: ver,
+                icmp_type: i.icmp_type,
+                code: i.code,
+                checksum: i.checksum,
+                payload_len: i.payload_len,
+            }))
+        }
+    }
+}
+
+priv fn convert_dns_rdata(rdata: wasmshark.dissect.dns.DnsRdata) -> str {
+    match rdata {
+        .A(ip) => format_ipv4(ip),
+        .AAAA(ip) => format_ipv6(ip),
+        .CNAME(s) => s.clone(),
+        .TXT(s) => s.clone(),
+        .HTTPS { priority: _, target, svc_params_len: _, svc_params: _ } => target.clone(),
+        .SVCB { priority: _, target, svc_params_len: _, svc_params: _ } => target.clone(),
+        .Unknown { rtype: _, data } => format_hex(data.view_of()),
+    }
+}
+
+priv fn convert_app(move app: wasmshark.dissect.pipeline.AppSummary) -> Option<AppJson> {
+    match app {
+        .None => .None,
+        .Http2Preface => .Some(.Http2Preface),
+        .Dns(d) => {
+            let questions: Vec<DnsQuestionJson> = []
+            for q in d.questions {
+                questions.push(DnsQuestionJson {
+                    qname: q.qname,
+                    qtype: q.qtype,
+                    qclass: q.qclass,
+                })
+            }
+            let answers: Vec<DnsAnswerJson> = []
+            for a in d.answers {
+                answers.push(DnsAnswerJson {
+                    name: a.name,
+                    rtype: a.rtype,
+                    rclass: a.rclass,
+                    ttl: a.ttl,
+                    value: convert_dns_rdata(a.rdata),
+                })
+            }
+            .Some(.Dns(DnsJson {
+                id: d.header.id,
+                qr: d.header.flags.qr,
+                opcode: d.header.flags.opcode,
+                aa: d.header.flags.aa,
+                tc: d.header.flags.tc,
+                rd: d.header.flags.rd,
+                ra: d.header.flags.ra,
+                rcode: d.header.flags.rcode,
+                qdcount: d.header.qdcount,
+                ancount: d.header.ancount,
+                questions,
+                answers,
+                anomalies: DnsAnomaliesJson {
+                    nxdomain: d.anomalies.nxdomain,
+                    tunnelling_suspected: d.anomalies.tunnelling_suspected,
+                    max_label_len: d.anomalies.max_label_len,
+                    max_label_entropy_x100: d.anomalies.max_label_entropy_x100,
+                },
+            }))
+        }
+        .Http1(h) => {
+            let kind = match h.kind {
+                .Request => "request",
+                .Response => "response",
+            }
+            let headers: Vec<HttpHeaderJson> = []
+            for hdr in h.headers {
+                headers.push(HttpHeaderJson { name: hdr.name, value: hdr.value })
+            }
+            .Some(.Http1(Http1Json {
+                kind,
+                method: h.method,
+                target: h.target,
+                version: h.version,
+                status_code: h.status_code,
+                reason: h.reason,
+                headers,
+                body_len: h.body_len,
+            }))
+        }
+        .Quic(q) => {
+            let pkt_type = match q.packet_type {
+                .Initial => "initial",
+                .ZeroRtt => "0rtt",
+                .Handshake => "handshake",
+                .Retry => "retry",
+                .VersionNegotiation => "version_negotiation",
+            }
+            .Some(.Quic(QuicJson {
+                fixed_bit: q.fixed_bit,
+                packet_type: pkt_type,
+                version: q.version,
+                dcid: format_hex(q.dcid.view_of()),
+                scid: format_hex(q.scid.view_of()),
+                token_len: q.token_len,
+                payload_len: q.payload_len,
+                pn_offset: q.pn_offset,
+                packet_len: q.packet_len,
+            }))
+        }
+    }
+}
+
+priv fn convert_diagnostics(diags: [wasmshark.dissect.pipeline.DissectDiagnostic]) -> Vec<DiagnosticJson> {
+    let out: Vec<DiagnosticJson> = []
+    for d in diags {
+        let layer = match d.layer {
+            .Link => "link",
+            .Network => "network",
+            .Transport => "transport",
+            .Application => "application",
+        }
+        let kind = match d.kind {
+            .Truncated => "truncated",
+            .Malformed => "malformed",
+            .Unsupported => "unsupported",
+        }
+        out.push(DiagnosticJson { layer, kind, message: d.message.clone() })
+    }
+    out
+}
+
+priv fn first_non_empty(items: [str]) -> Option<str> {
+    for s in items {
+        if !s.is_empty() {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_sni(ch: Option<wasmshark.tls.ClientHello>) -> Option<str> {
+    if ch is .Some(c) {
+        return first_non_empty(c.extensions.sni.view_of())
+    }
+    .None
+}
+
+priv fn resolve_alpn(
+    ch: Option<wasmshark.tls.ClientHello>,
+    sh: Option<wasmshark.tls.ServerHello>,
+    ee: Option<wasmshark.tls.EncryptedExtensions>,
+) -> Option<str> {
+    if sh is .Some(s) {
+        if first_non_empty(s.extensions.alpn.view_of()) is .Some(a) {
+            return .Some(a)
+        }
+    }
+    if ee is .Some(e) {
+        if first_non_empty(e.extensions.alpn.view_of()) is .Some(a) {
+            return .Some(a)
+        }
+    }
+    if ch is .Some(c) {
+        if first_non_empty(c.extensions.alpn.view_of()) is .Some(a) {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+priv fn build_tls_summary(
+    move analysis: wasmshark.tls.TlsSessionAnalysis,
+    ch: Option<wasmshark.tls.ClientHello>,
+    sh: Option<wasmshark.tls.ServerHello>,
+    ee: Option<wasmshark.tls.EncryptedExtensions>,
+    cert_count: u64,
+) -> TlsSummaryJson {
+    let sni = resolve_sni(ch.clone())
+    let alpn = resolve_alpn(ch, sh, ee)
+    let tls_version = analysis.posture.negotiated_version
+    let pqc_key_exchange = analysis.posture.server_selected_kem
+    TlsSummaryJson {
+        transport: analysis.transport,
+        ja4: analysis.ja4,
+        ja4s: analysis.ja4s,
+        posture: analysis.posture,
+        sni,
+        alpn,
+        tls_version,
+        pqc_key_exchange,
+        certificate_count: cert_count,
+    }
+}
+
+priv fn packet_tls_summary(move t: wasmshark.tls.TlsDissectionResult) -> TlsSummaryJson {
+    let analysis = wasmshark.tls.TlsSessionAnalysis {
+        transport: t.transport,
+        ja4: t.ja4,
+        ja4s: t.ja4s,
+        posture: t.posture,
+    }
+    build_tls_summary(
+        move analysis,
+        t.client_hello,
+        t.server_hello,
+        t.encrypted_extensions,
+        t.certificates.len(),
+    )
+}
+
+priv fn safe_ts_i64(ts_sec: u64) -> i64 {
+    let max_u64: u64 = std.i64.MAX.to_u64()
+    if ts_sec > max_u64 { std.i64.MAX } else { ts_sec.to_i64() }
+}
+
+priv fn merge_flow_tls(
+    mut tls_map: std.SecureMap<wasmshark.dissect.session.FlowKey, FlowTlsState>,
+    key: wasmshark.dissect.session.FlowKey,
+    t: wasmshark.tls.TlsDissectionResult,
+    ts_sec: i64,
+) {
+    let state: FlowTlsState = if tls_map.get_cloned(key) is .Some(existing) {
+        existing
+    } else {
+        FlowTlsState {
+            client_hello: .None,
+            server_hello: .None,
+            encrypted_extensions: .None,
+            certificates: [],
+            transport: t.transport,
+            now_unix_seconds: ts_sec,
+        }
+    }
+    if state.client_hello.is_none() && t.client_hello is .Some(ch) {
+        state.client_hello = .Some(ch.clone())
+    }
+    if state.server_hello.is_none() && t.server_hello is .Some(sh) {
+        state.server_hello = .Some(sh.clone())
+    }
+    if state.encrypted_extensions.is_none() && t.encrypted_extensions is .Some(ee) {
+        state.encrypted_extensions = .Some(ee.clone())
+    }
+    for c in t.certificates {
+        state.certificates.push(c.clone())
+    }
+    if t.transport == .Quic {
+        state.transport = .Quic
+    }
+    if ts_sec > state.now_unix_seconds {
+        state.now_unix_seconds = ts_sec
+    }
+    tls_map.insert(key, move state)
+}
+
+priv fn dissect_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
+    let parsed = match read_and_parse_capture(ptr, len) {
+        .Ok(p) => p,
+        .Err(err) => return publish_json_error(err.status, err.fmt_code),
+    }
+
+    let sip_key = std.crypto.SipKey.from_bytes([
+        0x57, 0x41, 0x53, 0x4d, 0x53, 0x48, 0x41, 0x52,
+        0x4b, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31,
+    ])
+    let tracker = wasmshark.dissect.session.SessionTracker.with_key(sip_key)
+    let flow_keys: Vec<wasmshark.dissect.session.FlowKey> = []
+    let seen_flows = std.SecureMap.with_key<wasmshark.dissect.session.FlowKey, bool>(sip_key)
+    let tls_map = std.SecureMap.with_key<wasmshark.dissect.session.FlowKey, FlowTlsState>(sip_key)
+
+    let raw_view: [u8] = parsed.raw.view_of()
+    let packets_json: Vec<DissectedPacketJson> = Vec.with_capacity<DissectedPacketJson>(parsed.index.packets.len())
+
+    for meta in parsed.index.packets {
+        let ts_sec = safe_ts_i64(meta.ts_sec)
+        let res = wasmshark.tls.dissect_packet_meta_with_tls(meta, raw_view, mut tracker, ts_sec)
+
+        let link_json: Option<LinkJson> = if res.packet.link is .Some(l) { .Some(convert_link(l)) } else { .None }
+        let net_json = convert_network(res.packet.network)
+        let tr_json = convert_transport(res.packet.transport)
+        let diags_json = convert_diagnostics(res.packet.diagnostics.view_of())
+        let app_json = convert_app(move res.packet.app)
+
+        let pkt_rst = match res.packet.transport {
+            .Tcp(t) => t.flags.rst,
+            _ => false,
+        }
+
+        let flow_json: Option<PacketFlowJson> = if res.packet.flow is .Some(f) {
+            if !seen_flows.contains(f.key) {
+                seen_flows.insert(f.key, true)
+                flow_keys.push(f.key)
+            }
+            let dir_str = match f.direction {
+                .InitiatorToResponder => "initiator_to_responder",
+                .ResponderToInitiator => "responder_to_initiator",
+            }
+            let retransmit = if tracker.get(f.key) is .Some(sess) {
+                sess.anomalies.retransmission
+            } else {
+                false
+            }
+            let fid = wasmshark.dissect.session.session_id_for_key(f.key, sip_key)
+            .Some(PacketFlowJson {
+                flow_id: fid,
+                direction: dir_str,
+                tcp_retransmission: retransmit,
+                tcp_rst: pkt_rst,
+            })
+        } else {
+            .None
+        }
+
+        let pkt_tls_json: Option<TlsSummaryJson> = if res.tls is .Some(t) {
+            if res.packet.flow is .Some(f) {
+                merge_flow_tls(mut tls_map, f.key, t.clone(), ts_sec)
+            }
+            .Some(packet_tls_summary(move t))
+        } else {
+            .None
+        }
+
+        packets_json.push(DissectedPacketJson {
+            index: meta.index,
+            ts_sec: meta.ts_sec,
+            ts_nsec: meta.ts_nsec,
+            cap_len: meta.cap_len,
+            orig_len: meta.orig_len,
+            data_offset: meta.data_offset,
+            link_type: meta.link_type,
+            interface_id: meta.interface_id,
+            link: link_json,
+            network: net_json,
+            transport: tr_json,
+            app: app_json,
+            flow: flow_json,
+            tls: pkt_tls_json,
+            diagnostics: diags_json,
+        })
+    }
+
+    let sessions_json: Vec<DissectedSessionJson> = Vec.with_capacity<DissectedSessionJson>(flow_keys.len())
+    for key in flow_keys {
+        if tracker.get(key) is .Some(sess) {
+            let fid = wasmshark.dissect.session.session_id_for_key(key, sip_key)
+            let sess_tls: Option<TlsSummaryJson> = if tls_map.get_cloned(key) is .Some(st) {
+                let analysis = wasmshark.tls.analyze_session(
+                    st.client_hello.clone(),
+                    st.server_hello.clone(),
+                    st.certificates.clone(),
+                    st.transport,
+                    st.now_unix_seconds,
+                )
+                .Some(build_tls_summary(
+                    move analysis,
+                    st.client_hello,
+                    st.server_hello,
+                    st.encrypted_extensions,
+                    st.certificates.len(),
+                ))
+            } else {
+                .None
+            }
+            sessions_json.push(DissectedSessionJson {
+                flow_id: fid,
+                proto: key.proto,
+                initiator_ip: format_ip(sess.initiator_ip),
+                initiator_port: sess.initiator_port,
+                responder_ip: format_ip(sess.responder_ip),
+                responder_port: sess.responder_port,
+                packet_count: sess.packet_count,
+                byte_count: sess.byte_count,
+                fwd_packets: sess.fwd_packets,
+                fwd_bytes: sess.fwd_bytes,
+                rev_packets: sess.rev_packets,
+                rev_bytes: sess.rev_bytes,
+                start_ts_ns: sess.start_ts_ns,
+                end_ts_ns: sess.end_ts_ns,
+                duration_ns: sess.duration_ns(),
+                anomalies: TcpAnomaliesJson {
+                    retransmission: sess.anomalies.retransmission,
+                    out_of_order: sess.anomalies.out_of_order,
+                    rst_abort: sess.anomalies.rst_abort,
+                    syn_only_scan: sess.anomalies.syn_only_scan,
+                },
+                tls: sess_tls,
+            })
+        }
+    }
+
+    let result = DissectCaptureResultJson {
+        status: STATUS_OK,
+        format: format_code_to_str(parsed.fmt_code),
+        truncated: parsed.index.truncated,
+        packet_count: parsed.index.packets.len(),
+        packets: packets_json,
+        sessions: sessions_json,
+    }
+    publish_json_str(std.json.encode(result), STATUS_OK)
 }
 
 /// Allocates `len` bytes in WASM linear memory, returning 0 on zero-length or OOM.
@@ -208,6 +1166,17 @@ pub fn dealloc(ptr: u32, len: u32) {
 pub fn parse_capture(ptr: u32, len: u32) -> u32 {
     provide { AbiRt } {
         parse_capture_impl(ptr, len)
+    }
+}
+
+/// Auto-detects `.pcap` or `.pcapng` capture bytes at `[ptr, ptr + len)`, runs
+/// the L2-L7/TLS/PQC/JA4 dissection pipeline across all packets and flows,
+/// serialises the UTF-8 JSON result retrievable via `result_ptr()` / `result_len()`,
+/// and returns `0` on success or a deterministic non-zero `STATUS_*` code.
+@export("dissect_capture")
+pub fn dissect_capture(ptr: u32, len: u32) -> u32 {
+    provide { AbiRt } {
+        dissect_capture_impl(ptr, len)
     }
 }
 
