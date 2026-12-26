@@ -1,0 +1,357 @@
+namespace wasmshark.tls
+
+/// QUIC protocol version constants (RFC 9000 / RFC 9369).
+pub const QUIC_VERSION_NEGOTIATION: u32 = 0x00000000
+pub const QUIC_VERSION_1: u32 = 0x00000001
+pub const QUIC_VERSION_2: u32 = 0x6B3343CF
+
+/// QUIC frame type constants (RFC 9000 Section 12.4).
+pub const QUIC_FRAME_PADDING: u64 = 0x00
+pub const QUIC_FRAME_PING: u64 = 0x01
+pub const QUIC_FRAME_CRYPTO: u64 = 0x06
+
+/// Maximum QUIC connection ID length for QUIC v1/v2 (RFC 9000 Section 17.2).
+pub const MAX_QUIC_CID_LEN: u64 = 20
+
+/// Maximum bounded CRYPTO reassembly buffer size (64 KiB).
+pub const MAX_CRYPTO_BUFFER_SIZE: u64 = 65536
+
+/// Maximum number of CRYPTO frames decoded from a single packet payload.
+pub const MAX_CRYPTO_FRAMES: u64 = 1024
+
+/// Structured errors returned by the QUIC header, varint, and CRYPTO dissectors.
+@derive(Copy, Eq, Show, std.Json)
+pub enum QuicError {
+    Truncated { needed: u64, available: u64 }
+    NotLongHeader { first_byte: u8 }
+    NotInitialPacket { packet_type: u8 }
+    InvalidCidLength { length: u64, max: u64 }
+    UnsupportedVersion { version: u32 }
+    UnsupportedFrame { frame_type: u64 }
+    TooManyCryptoFrames { max: u64 }
+    CryptoBufferExceeded { offset: u64, length: u64, max: u64 }
+    OverlappingCryptoOffset { offset: u64, length: u64 }
+    MissingCryptoRange { expected_offset: u64 }
+    EmptyCryptoStream
+    TrailingBytes { remaining: u64 }
+}
+
+/// QUIC Long Header packet types (RFC 9000 Section 17.2).
+@derive(Copy, Eq, Show, std.Json)
+pub enum QuicLongPacketType {
+    Initial
+    ZeroRtt
+    Handshake
+    Retry
+    VersionNegotiation
+}
+
+/// Parsed QUIC Long Header (RFC 9000 Section 17.2).
+@derive(Eq, Show, std.Json)
+pub struct QuicLongHeader {
+    pub first_byte: u8,
+    pub packet_type: QuicLongPacketType,
+    pub version: u32,
+    pub dcid: Vec<u8>,
+    pub scid: Vec<u8>,
+}
+
+/// Parsed QUIC Initial packet header and unprotected payload.
+@derive(Eq, Show, std.Json)
+pub struct QuicInitialPacket {
+    pub header: QuicLongHeader,
+    pub token: Vec<u8>,
+    pub length: u64,
+    pub packet_number_len: u8,
+    pub packet_number: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Parsed QUIC `CRYPTO` (`0x06`) frame.
+@derive(Eq, Show, std.Json)
+pub struct QuicCryptoFrame {
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+priv fn copy_slice_quic(slice: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(slice)
+    b.into_vec()
+}
+
+priv fn read_u8_quic(mut r: std.bytes.Reader) -> u8 fails { QuicError } {
+    let avail = r.remaining()
+    let .Some(b) = r.u8() else {
+        fail .Truncated { needed: 1, available: avail }
+    }
+    b
+}
+
+priv fn read_u32_quic(mut r: std.bytes.Reader) -> u32 fails { QuicError } {
+    let avail = r.remaining()
+    let .Some(v) = r.u32_be() else {
+        fail .Truncated { needed: 4, available: avail }
+    }
+    v
+}
+
+priv fn read_slice_quic(mut r: std.bytes.Reader, len: u64) -> [u8] fails { QuicError } {
+    let avail = r.remaining()
+    if avail < len {
+        fail .Truncated { needed: len, available: avail }
+    }
+    let .Some(s) = r.take(len) else {
+        fail .Truncated { needed: len, available: avail }
+    }
+    s
+}
+
+/// Decodes an RFC 9000 Section 16 variable-length integer from `r` and advances the cursor.
+pub fn decode_varint(mut r: std.bytes.Reader) -> u64 fails { QuicError } {
+    let first = read_u8_quic(mut r)?
+    let prefix = first >> 6
+    let byte_len: u64 = 1 << prefix.to_u64()
+    let avail = r.remaining()
+    if avail + 1 < byte_len {
+        fail .Truncated { needed: byte_len, available: avail + 1 }
+    }
+    let val = (first & 0x3F).to_u64()
+    for _i in 1..byte_len {
+        let b = read_u8_quic(mut r)?
+        val = (val << 8) | b.to_u64()
+    }
+    val
+}
+
+/// Decodes a single RFC 9000 variable-length integer from `data`, rejecting trailing bytes.
+pub fn parse_varint(data: [u8]) -> u64 fails { QuicError } {
+    let r = std.bytes.Reader.new(data)
+    let v = decode_varint(mut r)?
+    if !r.is_empty() {
+        fail .TrailingBytes { remaining: r.remaining() }
+    }
+    v
+}
+
+priv fn classify_long_packet_type(first_byte: u8, version: u32) -> QuicLongPacketType {
+    if version == QUIC_VERSION_NEGOTIATION {
+        return .VersionNegotiation
+    }
+    let raw_type = (first_byte >> 4) & 0x03
+    if version == QUIC_VERSION_2 {
+        // RFC 9369 Section 3.2 rotates Long Packet types in QUIC v2
+        if raw_type == 0x01 { return .Initial }
+        if raw_type == 0x02 { return .ZeroRtt }
+        if raw_type == 0x03 { return .Handshake }
+        return .Retry
+    }
+    if raw_type == 0x00 { return .Initial }
+    if raw_type == 0x01 { return .ZeroRtt }
+    if raw_type == 0x02 { return .Handshake }
+    .Retry
+}
+
+/// Reads a QUIC Long Header from `r` and advances the cursor past `scid`.
+pub fn read_long_header(mut r: std.bytes.Reader) -> QuicLongHeader fails { QuicError } {
+    let first_byte = read_u8_quic(mut r)?
+    if (first_byte & 0x80) == 0 {
+        fail .NotLongHeader { first_byte }
+    }
+    let version = read_u32_quic(mut r)?
+    let dcid_len = read_u8_quic(mut r)?.to_u64()
+    if version != QUIC_VERSION_NEGOTIATION && dcid_len > MAX_QUIC_CID_LEN {
+        fail .InvalidCidLength { length: dcid_len, max: MAX_QUIC_CID_LEN }
+    }
+    let dcid = copy_slice_quic(read_slice_quic(mut r, dcid_len)?)
+    let scid_len = read_u8_quic(mut r)?.to_u64()
+    if version != QUIC_VERSION_NEGOTIATION && scid_len > MAX_QUIC_CID_LEN {
+        fail .InvalidCidLength { length: scid_len, max: MAX_QUIC_CID_LEN }
+    }
+    let scid = copy_slice_quic(read_slice_quic(mut r, scid_len)?)
+    let packet_type = classify_long_packet_type(first_byte, version)
+    QuicLongHeader {
+        first_byte,
+        packet_type,
+        version,
+        dcid,
+        scid,
+    }
+}
+
+/// Parses a QUIC Long Header from `data` (ignoring trailing payload bytes).
+pub fn parse_long_header(data: [u8]) -> QuicLongHeader fails { QuicError } {
+    let r = std.bytes.Reader.new(data)
+    read_long_header(mut r)?
+}
+
+/// Parses an unprotected QUIC Initial packet (RFC 9000 Section 17.2.2).
+pub fn parse_initial_packet(data: [u8]) -> QuicInitialPacket fails { QuicError } {
+    let r = std.bytes.Reader.new(data)
+    let header = read_long_header(mut r)?
+    if header.version != QUIC_VERSION_1 && header.version != QUIC_VERSION_2 {
+        fail .UnsupportedVersion { version: header.version }
+    }
+    let is_initial = match header.packet_type {
+        .Initial => true,
+        _ => false,
+    }
+    if !is_initial {
+        fail .NotInitialPacket { packet_type: (header.first_byte >> 4) & 0x03 }
+    }
+
+    let token_len = decode_varint(mut r)?
+    let token = copy_slice_quic(read_slice_quic(mut r, token_len)?)
+    let length = decode_varint(mut r)?
+    let remainder = read_slice_quic(mut r, length)?
+
+    let pn_len = ((header.first_byte & 0x03) + 1).to_u64()
+    let rr = std.bytes.Reader.new(remainder)
+    if rr.remaining() < pn_len {
+        fail .Truncated { needed: pn_len, available: rr.remaining() }
+    }
+    let packet_number: u64 = 0
+    for _i in 0..pn_len {
+        let b = read_u8_quic(mut rr)?
+        packet_number = (packet_number << 8) | b.to_u64()
+    }
+    let payload_slice = read_slice_quic(mut rr, rr.remaining())?
+
+    QuicInitialPacket {
+        header,
+        token,
+        length,
+        packet_number_len: pn_len.to_u8(),
+        packet_number,
+        payload: copy_slice_quic(payload_slice),
+    }
+}
+
+/// Extracts QUIC `CRYPTO` (`0x06`) frames from an unprotected Initial packet payload.
+pub fn parse_crypto_frames(payload: [u8]) -> Vec<QuicCryptoFrame> fails { QuicError } {
+    let r = std.bytes.Reader.new(payload)
+    let frames: Vec<QuicCryptoFrame> = []
+    while !r.is_empty() {
+        let frame_type = decode_varint(mut r)?
+        if frame_type == QUIC_FRAME_PADDING || frame_type == QUIC_FRAME_PING {
+            continue
+        }
+        if frame_type == QUIC_FRAME_CRYPTO {
+            if frames.len() >= MAX_CRYPTO_FRAMES {
+                fail .TooManyCryptoFrames { max: MAX_CRYPTO_FRAMES }
+            }
+            let offset = decode_varint(mut r)?
+            let len = decode_varint(mut r)?
+            let data_slice = read_slice_quic(mut r, len)?
+            frames.push(QuicCryptoFrame {
+                offset,
+                data: copy_slice_quic(data_slice),
+            })
+        } else {
+            fail .UnsupportedFrame { frame_type }
+        }
+    }
+    frames
+}
+
+/// Bounded offset-reassembler for QUIC `CRYPTO` frames into a contiguous TLS handshake stream.
+pub struct CryptoReassembler {
+    buf: Vec<u8>,
+    written: Vec<bool>,
+    max_size: u64,
+    max_end: u64,
+    filled_bytes: u64,
+}
+
+/// Creates a new `CryptoReassembler` capped at `min(max_size, MAX_CRYPTO_BUFFER_SIZE)`.
+pub fn CryptoReassembler.new(max_size: u64) -> CryptoReassembler {
+    let cap = if max_size > MAX_CRYPTO_BUFFER_SIZE {
+        MAX_CRYPTO_BUFFER_SIZE
+    } else {
+        max_size
+    }
+    CryptoReassembler {
+        buf: [],
+        written: [],
+        max_size: cap,
+        max_end: 0,
+        filled_bytes: 0,
+    }
+}
+
+/// Inserts a `CRYPTO` frame at its byte offset, rejecting out-of-bounds and overlapping ranges.
+pub fn CryptoReassembler.push_frame(mut r: CryptoReassembler, frame: QuicCryptoFrame) fails { QuicError } {
+    let len = frame.data.len()
+    if frame.offset > r.max_size || len > r.max_size - frame.offset {
+        fail .CryptoBufferExceeded {
+            offset: frame.offset,
+            length: len,
+            max: r.max_size,
+        }
+    }
+    let end = frame.offset + len
+    if end > r.buf.len() {
+        let old_len = r.buf.len()
+        r.buf.resize_u8(end, 0)
+        for _i in old_len..end {
+            r.written.push(false)
+        }
+    }
+
+    // Validate no overlap before mutating buffer state
+    for i in 0..len {
+        if r.written[frame.offset + i] {
+            fail .OverlappingCryptoOffset {
+                offset: frame.offset,
+                length: len,
+            }
+        }
+    }
+
+    for i in 0..len {
+        r.buf[frame.offset + i] = frame.data[i]
+        r.written[frame.offset + i] = true
+    }
+    r.filled_bytes += len
+    if end > r.max_end {
+        r.max_end = end
+    }
+}
+
+/// Returns `true` when at least one byte has been written and `0..max_end` has no gaps.
+pub fn CryptoReassembler.is_complete(r: CryptoReassembler) -> bool {
+    r.max_end > 0 && r.filled_bytes == r.max_end
+}
+
+/// Returns the contiguous TLS handshake byte stream or fails if empty or missing a range.
+pub fn CryptoReassembler.assemble(r: CryptoReassembler) -> Vec<u8> fails { QuicError } {
+    if r.max_end == 0 {
+        fail .EmptyCryptoStream
+    }
+    if r.filled_bytes != r.max_end {
+        for i in 0..r.max_end {
+            if !r.written[i] {
+                fail .MissingCryptoRange { expected_offset: i }
+            }
+        }
+    }
+    r.buf.slice(0, r.max_end)
+}
+
+/// Reassembles all pushed `CRYPTO` frames and dispatches them to `handshake.blood`.
+pub fn CryptoReassembler.dispatch_handshakes(r: CryptoReassembler) -> Vec<TlsHandshake> fails { QuicError, TlsParseError } {
+    let stream = r.assemble()?
+    parse_handshakes(stream)?
+}
+
+/// Convenience helper that reassembles `frames` and parses TLS handshake messages via `handshake.blood`.
+pub fn parse_quic_crypto_handshakes(frames: [QuicCryptoFrame]) -> Vec<TlsHandshake> fails { QuicError, TlsParseError } {
+    let reasm = CryptoReassembler.new(MAX_CRYPTO_BUFFER_SIZE)
+    for i in 0..frames.len() {
+        reasm.push_frame(QuicCryptoFrame {
+            offset: frames[i].offset,
+            data: copy_slice_quic(frames[i].data),
+        })?
+    }
+    reasm.dispatch_handshakes()?
+}
