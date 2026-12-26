@@ -225,4 +225,85 @@ describe('dark-room CSS & CSP-safe favicon regression', () => {
       ).toMatch(new RegExp(`${escaped}[^{]*\\{[^}]+\\}`, 'm'));
     }
   });
+
+  it('declares @layer ordering and forbids !important outside [hidden]', () => {
+    const layerOrderMatch = stylesCss.match(
+      /^\s*@layer\s+tokens\s*,\s*base\s*,\s*layout\s*,\s*components\s*,\s*utilities\s*;/m,
+    );
+    expect(layerOrderMatch, 'Expected @layer tokens, base, layout, components, utilities;').not.toBeNull();
+
+    const orderIdx = stylesCss.indexOf(layerOrderMatch![0]);
+    const tokenIdx = stylesCss.indexOf('@layer tokens {');
+    const baseIdx = stylesCss.indexOf('@layer base {');
+    const layoutIdx = stylesCss.indexOf('@layer layout {');
+    const componentsIdx = stylesCss.indexOf('@layer components {');
+    const utilitiesIdx = stylesCss.indexOf('@layer utilities {');
+
+    expect(orderIdx).toBeLessThan(tokenIdx);
+    expect(tokenIdx).toBeLessThan(baseIdx);
+    expect(baseIdx).toBeLessThan(layoutIdx);
+    expect(layoutIdx).toBeLessThan(componentsIdx);
+    expect(componentsIdx).toBeLessThan(utilitiesIdx);
+
+    const importantMatches = stylesCss.match(/!important/g) ?? [];
+    expect(importantMatches).toHaveLength(1);
+    expect(stylesCss).toMatch(/\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  });
+
+  it('uses Blood-Sonar Obsidian OKLCH tokens and color-mix(in oklab, ...) without legacy hex or color-mix(in oklch, ...)', () => {
+    expect(stylesCss).toContain('--bg-abyssal: oklch(');
+    expect(stylesCss).toContain('--accent-crimson: oklch(');
+    expect(stylesCss).toContain('--accent-cyan: oklch(');
+    expect(stylesCss).toContain('--accent-emerald: oklch(');
+
+    for (const legacyHex of ['#0f172a', '#1e293b', '#273549', '#334155', '#38bdf8', '#f8fafc', '#94a3b8']) {
+      expect(stylesCss.toLowerCase()).not.toContain(legacyHex);
+    }
+
+    expect(stylesCss).toMatch(/color-mix\(\s*in\s+oklab\s*,/);
+    expect(stylesCss).not.toMatch(/color-mix\(\s*in\s+oklch\b/i);
+    expect(existsSync(resolve(WEB_DIR, 'DESIGN_SYSTEM.md'))).toBe(true);
+  });
+
+  it('includes pure-CSS radial-gradient texture, fluid clamp() typography, cockpit header, popover/dialog, and mobile touch targets', () => {
+    expect(stylesCss).toContain('radial-gradient(');
+    expect(stylesCss).toContain('clamp(');
+    expect(stylesCss).toContain('font-variant-numeric: tabular-nums');
+
+    expect(stylesCss).toMatch(/\.cockpit-header[\s\S]*?position:\s*sticky;/);
+    expect(stylesCss).toMatch(/max-height:\s*64px;/);
+    expect(stylesCss).toContain('.telemetry-pills');
+    expect(stylesCss).toContain('.telemetry-pill');
+    expect(stylesCss).toContain('[popover]');
+    expect(stylesCss).toContain('dialog.shortcuts-dialog');
+    expect(stylesCss).toContain('@starting-style');
+    expect(stylesCss).toContain('transition-behavior: allow-discrete');
+    expect(stylesCss).toContain('.intake-hero');
+    expect(stylesCss).toContain('translateY(-2px)');
+    expect(stylesCss).toMatch(/min-height:\s*44px;/);
+  });
+
+  it('gates micro-interactions inside @media (prefers-reduced-motion: no-preference) and defines forced-colors overrides', () => {
+    const reducedMotionMatch = stylesCss.match(
+      /@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{([\s\S]*)\n\}\n\n\/\*\s*High-contrast/,
+    );
+    expect(reducedMotionMatch, 'Expected @media (prefers-reduced-motion: no-preference) block').not.toBeNull();
+    const motionBlock = reducedMotionMatch?.[1] ?? '';
+
+    expect(motionBlock).toContain('scale(0.98)');
+    expect(motionBlock).toContain('translateY(-2px)');
+    expect(motionBlock).toContain('@keyframes sonar-shimmer');
+    expect(motionBlock).toContain('::view-transition-');
+    expect(motionBlock).toContain('@starting-style');
+
+    const forcedColorsMatch = stylesCss.match(
+      /@media\s*\(forced-colors:\s*active\)\s*\{([\s\S]*)\n\}\s*\n\}/,
+    );
+    expect(forcedColorsMatch, 'Expected @media (forced-colors: active) block').not.toBeNull();
+    const forcedBlock = forcedColorsMatch?.[1] ?? '';
+
+    for (const sysColor of ['Canvas', 'CanvasText', 'Highlight', 'HighlightText', 'ButtonFace', 'ButtonText']) {
+      expect(forcedBlock).toContain(sysColor);
+    }
+  });
 });
