@@ -97,6 +97,54 @@ function writeUtf8Result(
   return { resPtr, resLen: bytes.byteLength };
 }
 
+function createPcapngChunkMockAbi() {
+  return createMockDissectAbi({
+    onDissect: (mem, ptr, len, alloc) => {
+      const chunk = new Uint8Array(mem.buffer, ptr, len);
+      const cv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      const le = cv.getUint32(8, true) === 0x1a2b3c4d;
+      const packets = [];
+      let pos = 48; // after SHB(28)+IDB(20)
+      let idx = 0;
+      while (pos < chunk.byteLength) {
+        const bLen = cv.getUint32(pos + 4, le);
+        packets.push({
+          index: idx,
+          ts_sec: 1700000000 + idx,
+          ts_nsec: 0,
+          cap_len: 4,
+          orig_len: 4,
+          data_offset: pos + 24,
+          link_type: 1,
+          interface_id: 0,
+          link: null,
+          network: null,
+          transport: null,
+          app: null,
+          flow: null,
+          tls: null,
+          diagnostics: [],
+        });
+        idx += 1;
+        pos += bLen;
+      }
+      const { resPtr, resLen } = writeUtf8Result(
+        mem,
+        alloc,
+        JSON.stringify({
+          status: ABI_STATUS.OK,
+          format: 'pcapng',
+          truncated: false,
+          packet_count: packets.length,
+          packets,
+          sessions: [],
+        }),
+      );
+      return { status: ABI_STATUS.OK, resPtr, resLen };
+    },
+  });
+}
+
 class MockWorker implements WorkerLike {
   onmessage: ((event: MessageEvent<WorkerResponse>) => void) | null = null;
   onerror: ((event: ErrorEvent) => void) | null = null;
@@ -447,50 +495,7 @@ describe('WasmWorkerClient.dissectCapture & worker handler', () => {
       ngView.setUint32(off + 28, 32, true); // trailing len
     }
 
-    const { exports: ngAbi } = createMockDissectAbi({
-      onDissect: (mem, ptr, len, alloc) => {
-        const chunk = new Uint8Array(mem.buffer, ptr, len);
-        const cv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        const packets = [];
-        let pos = 48; // after SHB(28)+IDB(20)
-        let idx = 0;
-        while (pos < chunk.byteLength) {
-          const bLen = cv.getUint32(pos + 4, true);
-          packets.push({
-            index: idx,
-            ts_sec: 1700000000 + idx,
-            ts_nsec: 0,
-            cap_len: 4,
-            orig_len: 4,
-            data_offset: pos + 24,
-            link_type: 1,
-            interface_id: 0,
-            link: null,
-            network: null,
-            transport: null,
-            app: null,
-            flow: null,
-            tls: null,
-            diagnostics: [],
-          });
-          idx += 1;
-          pos += bLen;
-        }
-        const { resPtr, resLen } = writeUtf8Result(
-          mem,
-          alloc,
-          JSON.stringify({
-            status: ABI_STATUS.OK,
-            format: 'pcapng',
-            truncated: false,
-            packet_count: packets.length,
-            packets,
-            sessions: [],
-          }),
-        );
-        return { status: ABI_STATUS.OK, resPtr, resLen };
-      },
-    });
+    const { exports: ngAbi } = createPcapngChunkMockAbi();
 
     const mergedNg = dissectCaptureChunked(ngAbi, ngBuf, 80);
     expect(mergedNg.index.format).toBe('pcapng');
@@ -524,51 +529,7 @@ describe('WasmWorkerClient.dissectCapture & worker handler', () => {
     writeSection(0, true, 0xb1);
     writeSection(80, false, 0xb2);
 
-    const { exports: multiNgAbi } = createMockDissectAbi({
-      onDissect: (mem, ptr, len, alloc) => {
-        const chunk = new Uint8Array(mem.buffer, ptr, len);
-        const cv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        const le = cv.getUint32(8, true) === 0x1a2b3c4d;
-        const packets = [];
-        let pos = 48; // after SHB(28)+IDB(20)
-        let idx = 0;
-        while (pos < chunk.byteLength) {
-          const bLen = cv.getUint32(pos + 4, le);
-          packets.push({
-            index: idx,
-            ts_sec: 1700000000 + idx,
-            ts_nsec: 0,
-            cap_len: 4,
-            orig_len: 4,
-            data_offset: pos + 24,
-            link_type: 1,
-            interface_id: 0,
-            link: null,
-            network: null,
-            transport: null,
-            app: null,
-            flow: null,
-            tls: null,
-            diagnostics: [],
-          });
-          idx += 1;
-          pos += bLen;
-        }
-        const { resPtr, resLen } = writeUtf8Result(
-          mem,
-          alloc,
-          JSON.stringify({
-            status: ABI_STATUS.OK,
-            format: 'pcapng',
-            truncated: false,
-            packet_count: packets.length,
-            packets,
-            sessions: [],
-          }),
-        );
-        return { status: ABI_STATUS.OK, resPtr, resLen };
-      },
-    });
+    const { exports: multiNgAbi } = createPcapngChunkMockAbi();
 
     const multiMergedNg = dissectCaptureChunked(multiNgAbi, multiNgBuf, 100);
     expect(multiMergedNg.packets).toHaveLength(2);
