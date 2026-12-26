@@ -1,0 +1,195 @@
+namespace wasmshark.dissect.l4
+
+/// Structured errors returned by the TCP dissector.
+@derive(Copy, Eq, Show)
+pub enum TcpError {
+    Truncated { needed: u64, available: u64 }
+    InvalidDataOffset { data_offset: u8, header_len: u64, available: u64 }
+    InvalidOptionLength { kind: u8, len: u8 }
+    MalformedHeader
+}
+
+/// Decoded 8-bit TCP control flags.
+@derive(Copy, Eq, Show)
+pub struct TcpFlags {
+    pub cwr: bool,
+    pub ece: bool,
+    pub urg: bool,
+    pub ack: bool,
+    pub psh: bool,
+    pub rst: bool,
+    pub syn: bool,
+    pub fin: bool,
+    pub raw: u8,
+}
+
+/// Decodes a TCP flags byte into individual boolean flags.
+pub fn TcpFlags.from_byte(raw: u8) -> TcpFlags {
+    TcpFlags {
+        cwr: (raw & 0x80) != 0,
+        ece: (raw & 0x40) != 0,
+        urg: (raw & 0x20) != 0,
+        ack: (raw & 0x10) != 0,
+        psh: (raw & 0x08) != 0,
+        rst: (raw & 0x04) != 0,
+        syn: (raw & 0x02) != 0,
+        fin: (raw & 0x01) != 0,
+        raw,
+    }
+}
+
+/// Parsed TCP header options.
+@derive(Copy, Eq, Show)
+pub struct TcpOptions {
+    pub mss: Option<u16>,
+    pub wscale: Option<u8>,
+    pub sack_permitted: bool,
+    pub ts_val: Option<u32>,
+    pub ts_ecr: Option<u32>,
+    pub unknown_count: u8,
+}
+
+/// Returns an empty `TcpOptions` value.
+pub fn TcpOptions.empty() -> TcpOptions {
+    TcpOptions {
+        mss: .None,
+        wscale: .None,
+        sack_permitted: false,
+        ts_val: .None,
+        ts_ecr: .None,
+        unknown_count: 0,
+    }
+}
+
+/// Parsed TCP segment header, options, and payload slice.
+pub struct TcpSegment {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub data_offset: u8,
+    pub header_len: u64,
+    pub flags: TcpFlags,
+    pub window: u16,
+    pub checksum: u16,
+    pub urgent_ptr: u16,
+    pub options: TcpOptions,
+    pub payload: [u8],
+}
+
+priv fn tcp_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> TcpError {
+    match err {
+        .Truncated { needed, available } => .Truncated { needed, available },
+        .Overflow => .MalformedHeader,
+        .InvalidOffset => .MalformedHeader,
+        .Malformed => .MalformedHeader,
+    }
+}
+
+priv fn parse_tcp_options(mut r: wasmshark.dissect.cursor.ByteReader) -> TcpOptions fails { TcpError } {
+    let opts = TcpOptions.empty()
+    while !r.is_empty() {
+        let kind = r.read_u8() catch { e => fail tcp_from_cursor_err(e) }
+        // Kind 0: End of Option List (EOL)
+        if kind == 0 {
+            break
+        }
+        // Kind 1: No-Operation (NOP)
+        if kind == 1 {
+            continue
+        }
+
+        let len = r.read_u8() catch { e => fail tcp_from_cursor_err(e) }
+        // Guard against zero-length or length-1 options that would otherwise stall or underflow.
+        if len < 2 {
+            fail .InvalidOptionLength { kind, len }
+        }
+        let data_len = (len - 2).to_u64()
+        if data_len > r.remaining() {
+            fail .Truncated { needed: data_len, available: r.remaining() }
+        }
+
+        if kind == 2 {
+            if len != 4 {
+                fail .InvalidOptionLength { kind, len }
+            }
+            let mss = r.read_u16_be() catch { e => fail tcp_from_cursor_err(e) }
+            opts.mss = .Some(mss)
+        } else if kind == 3 {
+            if len != 3 {
+                fail .InvalidOptionLength { kind, len }
+            }
+            let wscale = r.read_u8() catch { e => fail tcp_from_cursor_err(e) }
+            opts.wscale = .Some(wscale)
+        } else if kind == 4 {
+            if len != 2 {
+                fail .InvalidOptionLength { kind, len }
+            }
+            opts.sack_permitted = true
+        } else if kind == 8 {
+            if len != 10 {
+                fail .InvalidOptionLength { kind, len }
+            }
+            let ts_val = r.read_u32_be() catch { e => fail tcp_from_cursor_err(e) }
+            let ts_ecr = r.read_u32_be() catch { e => fail tcp_from_cursor_err(e) }
+            opts.ts_val = .Some(ts_val)
+            opts.ts_ecr = .Some(ts_ecr)
+        } else {
+            r.skip(data_len) catch { e => fail tcp_from_cursor_err(e) }
+            opts.unknown_count += 1
+        }
+    }
+    opts
+}
+
+/// Dissects a TCP segment header and options from `data`.
+pub fn parse_tcp(data: [u8]) -> TcpSegment fails { TcpError } {
+    let total_len = data.len()
+    if total_len < 20 {
+        fail .Truncated { needed: 20, available: total_len }
+    }
+
+    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let src_port = r.read_u16_be() catch { e => fail tcp_from_cursor_err(e) }
+    let dst_port = r.read_u16_be() catch { e => fail tcp_from_cursor_err(e) }
+    let seq = r.read_u32_be() catch { e => fail tcp_from_cursor_err(e) }
+    let ack = r.read_u32_be() catch { e => fail tcp_from_cursor_err(e) }
+
+    let offset_byte = r.read_u8() catch { e => fail tcp_from_cursor_err(e) }
+    let data_offset = (offset_byte >> 4) & 0x0F
+    let header_len = data_offset.to_u64() * 4
+    if data_offset < 5 || header_len > total_len {
+        fail .InvalidDataOffset { data_offset, header_len, available: total_len }
+    }
+
+    let flags_byte = r.read_u8() catch { e => fail tcp_from_cursor_err(e) }
+    let flags = TcpFlags.from_byte(flags_byte)
+    let window = r.read_u16_be() catch { e => fail tcp_from_cursor_err(e) }
+    let checksum = r.read_u16_be() catch { e => fail tcp_from_cursor_err(e) }
+    let urgent_ptr = r.read_u16_be() catch { e => fail tcp_from_cursor_err(e) }
+
+    let options_len = header_len - 20
+    let options = if options_len > 0 {
+        let opt_reader = r.sub_reader(options_len) catch { e => fail tcp_from_cursor_err(e) }
+        parse_tcp_options(mut opt_reader)?
+    } else {
+        TcpOptions.empty()
+    }
+
+    let payload = data[r.pos()..total_len]
+
+    TcpSegment {
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        data_offset,
+        header_len,
+        flags,
+        window,
+        checksum,
+        urgent_ptr,
+        options,
+        payload,
+    }
+}

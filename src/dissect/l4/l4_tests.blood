@@ -1,0 +1,286 @@
+namespace wasmshark.dissect.l4
+
+test "parse_tcp valid 20-byte header and all flags" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u16_be(54321)       // src_port
+    buf.push_u16_be(443)         // dst_port
+    buf.push_u32_be(0x11223344)  // seq
+    buf.push_u32_be(0x55667788)  // ack
+    buf.push_byte(0x50)          // data_offset = 5 (20 bytes)
+    buf.push_byte(0xFF)          // all 8 flags set
+    buf.push_u16_be(65535)       // window
+    buf.push_u16_be(0xABCD)      // checksum
+    buf.push_u16_be(0x0010)      // urgent_ptr
+    buf.push_bytes(b"hello")
+
+    let .Ok(seg) = try { parse_tcp(buf.view_of())? } else {
+        assert false
+        return
+    }
+    assert seg.src_port == 54321
+    assert seg.dst_port == 443
+    assert seg.seq == 0x11223344
+    assert seg.ack == 0x55667788
+    assert seg.data_offset == 5
+    assert seg.header_len == 20
+    assert seg.flags.cwr
+    assert seg.flags.ece
+    assert seg.flags.urg
+    assert seg.flags.ack
+    assert seg.flags.psh
+    assert seg.flags.rst
+    assert seg.flags.syn
+    assert seg.flags.fin
+    assert seg.window == 65535
+    assert seg.checksum == 0xABCD
+    assert seg.urgent_ptr == 0x0010
+    assert seg.payload.len() == 5
+    assert seg.payload[0] == 0x68
+}
+
+test "parse_tcp options MSS, WScale, SACK Permitted, Timestamps, NOP, EOL" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u16_be(12345)
+    buf.push_u16_be(80)
+    buf.push_u32_be(1000)
+    buf.push_u32_be(0)
+    // 20-byte base + 24 bytes options = 44 bytes -> data_offset = 11 (0xB0)
+    buf.push_byte(0xB0)
+    buf.push_byte(0x02) // SYN
+    buf.push_u16_be(32768)
+    buf.push_u16_be(0x1234)
+    buf.push_u16_be(0)
+
+    // Options (24 bytes):
+    // MSS (4 bytes): kind=2, len=4, mss=1460
+    buf.push_byte(2)
+    buf.push_byte(4)
+    buf.push_u16_be(1460)
+    // SACK Permitted (2 bytes): kind=4, len=2
+    buf.push_byte(4)
+    buf.push_byte(2)
+    // Timestamps (10 bytes): kind=8, len=10, tsval=100, tsecr=50
+    buf.push_byte(8)
+    buf.push_byte(10)
+    buf.push_u32_be(100)
+    buf.push_u32_be(50)
+    // NOP (1 byte)
+    buf.push_byte(1)
+    // WScale (3 bytes): kind=3, len=3, shift=7
+    buf.push_byte(3)
+    buf.push_byte(3)
+    buf.push_byte(7)
+    // Unknown option (3 bytes): kind=30, len=3, val=0x99
+    buf.push_byte(30)
+    buf.push_byte(3)
+    buf.push_byte(0x99)
+    // EOL (1 byte): kind=0
+    buf.push_byte(0)
+    // Payload (2 bytes)
+    buf.push_bytes(b"\xCA\xFE")
+
+    let .Ok(seg) = try { parse_tcp(buf.view_of())? } else {
+        assert false
+        return
+    }
+    assert seg.data_offset == 11
+    assert seg.header_len == 44
+    assert seg.options.mss == .Some(1460)
+    assert seg.options.wscale == .Some(7)
+    assert seg.options.sack_permitted
+    assert seg.options.ts_val == .Some(100)
+    assert seg.options.ts_ecr == .Some(50)
+    assert seg.options.unknown_count == 1
+    assert seg.payload.len() == 2
+}
+
+test "parse_tcp truncated and invalid data_offset" {
+    let short_buf = b"\x00\x50\x01\xBB\x00\x00\x00\x01"
+    let .Err(e_short) = try { parse_tcp(short_buf)? } else {
+        assert false
+        return
+    }
+    assert e_short == .Truncated { needed: 20, available: 8 }
+
+    // data_offset = 4 (< 5)
+    let bad_off = std.bytes.Bytes.new()
+    for _ in 0..12 { bad_off.push_byte(0) }
+    bad_off.push_byte(0x40)
+    for _ in 0..7 { bad_off.push_byte(0) }
+    let .Err(e_off) = try { parse_tcp(bad_off.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_off == .InvalidDataOffset { data_offset: 4, header_len: 16, available: 20 }
+
+    // data_offset = 8 (32 bytes) on 20-byte slice
+    let oob_off = std.bytes.Bytes.new()
+    for _ in 0..12 { oob_off.push_byte(0) }
+    oob_off.push_byte(0x80)
+    for _ in 0..7 { oob_off.push_byte(0) }
+    let .Err(e_oob) = try { parse_tcp(oob_off.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_oob == .InvalidDataOffset { data_offset: 8, header_len: 32, available: 20 }
+}
+
+test "parse_tcp malformed and zero-length options do not loop" {
+    // Zero-length option: kind=2, len=0
+    let zero_opt = std.bytes.Bytes.new()
+    for _ in 0..12 { zero_opt.push_byte(0) }
+    zero_opt.push_byte(0x60) // data_offset = 6 (24 bytes)
+    for _ in 0..7 { zero_opt.push_byte(0) }
+    zero_opt.push_byte(2)
+    zero_opt.push_byte(0)
+    zero_opt.push_byte(1)
+    zero_opt.push_byte(1)
+
+    let .Err(e_zero) = try { parse_tcp(zero_opt.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_zero == .InvalidOptionLength { kind: 2, len: 0 }
+
+    // Length-1 option: kind=8, len=1
+    let one_opt = std.bytes.Bytes.new()
+    for _ in 0..12 { one_opt.push_byte(0) }
+    one_opt.push_byte(0x60)
+    for _ in 0..7 { one_opt.push_byte(0) }
+    one_opt.push_byte(8)
+    one_opt.push_byte(1)
+    one_opt.push_byte(0)
+    one_opt.push_byte(0)
+
+    let .Err(e_one) = try { parse_tcp(one_opt.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_one == .InvalidOptionLength { kind: 8, len: 1 }
+
+    // Option claiming length larger than remaining option space
+    let trunc_opt = std.bytes.Bytes.new()
+    for _ in 0..12 { trunc_opt.push_byte(0) }
+    trunc_opt.push_byte(0x60) // 4 bytes of options
+    for _ in 0..7 { trunc_opt.push_byte(0) }
+    trunc_opt.push_byte(8)    // Timestamps
+    trunc_opt.push_byte(10)   // needs 8 more bytes, only 2 available
+    trunc_opt.push_byte(0)
+    trunc_opt.push_byte(0)
+
+    let .Err(e_trunc) = try { parse_tcp(trunc_opt.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_trunc == .Truncated { needed: 8, available: 2 }
+}
+
+test "parse_udp valid, padded, truncated, and invalid length" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u16_be(5353)
+    buf.push_u16_be(53)
+    buf.push_u16_be(12)     // 8 header + 4 payload
+    buf.push_u16_be(0xCAFE)
+    buf.push_bytes(b"abcd")
+    buf.push_bytes(b"\x00\x00") // trailing L2 padding
+
+    let .Ok(udp) = try { parse_udp(buf.view_of())? } else {
+        assert false
+        return
+    }
+    assert udp.src_port == 5353
+    assert udp.dst_port == 53
+    assert udp.length == 12
+    assert udp.checksum == 0xCAFE
+    assert udp.payload.len() == 4
+    assert udp.payload[0] == 0x61
+
+    let .Err(e_trunc) = try { parse_udp(b"\x00\x35\x00")? } else {
+        assert false
+        return
+    }
+    assert e_trunc == .Truncated { needed: 8, available: 3 }
+
+    // Length < 8
+    let bad_len = std.bytes.Bytes.new()
+    bad_len.push_u16_be(1000)
+    bad_len.push_u16_be(2000)
+    bad_len.push_u16_be(4)
+    bad_len.push_u16_be(0)
+    let .Err(e_len) = try { parse_udp(bad_len.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_len == .InvalidUdpLength { length: 4, available: 8 }
+}
+
+test "parse_icmp and parse_icmpv6 echo and dest unreachable" {
+    // ICMPv4 Echo Request
+    let v4_echo = std.bytes.Bytes.new()
+    v4_echo.push_byte(8)
+    v4_echo.push_byte(0)
+    v4_echo.push_u16_be(0x1122)
+    v4_echo.push_u16_be(0x4242) // identifier
+    v4_echo.push_u16_be(7)      // sequence
+    v4_echo.push_bytes(b"ping")
+
+    let .Ok(p_echo) = try { parse_icmp(v4_echo.view_of())? } else {
+        assert false
+        return
+    }
+    assert p_echo.version == .V4
+    assert p_echo.icmp_type == 8
+    assert p_echo.echo == .Some(IcmpEcho { identifier: 0x4242, sequence: 7 })
+    assert p_echo.dest_unreach.is_none()
+    assert p_echo.payload.len() == 4
+
+    // ICMPv4 Dest Unreachable (Fragmentation Needed, MTU=1400)
+    let v4_unreach = std.bytes.Bytes.new()
+    v4_unreach.push_byte(3)
+    v4_unreach.push_byte(4)
+    v4_unreach.push_u16_be(0x3344)
+    v4_unreach.push_u16_be(0)
+    v4_unreach.push_u16_be(1400)
+    v4_unreach.push_bytes(b"\x45\x00")
+
+    let .Ok(p_unreach) = try { parse_icmp(v4_unreach.view_of())? } else {
+        assert false
+        return
+    }
+    assert p_unreach.dest_unreach == .Some(IcmpDestUnreach { code: 4, next_hop_mtu: 1400 })
+    assert p_unreach.echo.is_none()
+
+    // ICMPv6 Echo Reply
+    let v6_echo = std.bytes.Bytes.new()
+    v6_echo.push_byte(129)
+    v6_echo.push_byte(0)
+    v6_echo.push_u16_be(0x5566)
+    v6_echo.push_u16_be(0x0001)
+    v6_echo.push_u16_be(99)
+
+    let .Ok(p_v6) = try { parse_icmpv6(v6_echo.view_of())? } else {
+        assert false
+        return
+    }
+    assert p_v6.version == .V6
+    assert p_v6.echo == .Some(IcmpEcho { identifier: 1, sequence: 99 })
+
+    // ICMPv6 Dest Unreachable
+    let v6_unreach = std.bytes.Bytes.new()
+    v6_unreach.push_byte(1)
+    v6_unreach.push_byte(3)
+    v6_unreach.push_u16_be(0x7788)
+    v6_unreach.push_u32_be(0)
+    let .Ok(p_v6_u) = try { parse_icmpv6(v6_unreach.view_of())? } else {
+        assert false
+        return
+    }
+    assert p_v6_u.dest_unreach == .Some(IcmpDestUnreach { code: 3, next_hop_mtu: 0 })
+
+    // Truncated ICMP
+    let .Err(e_icmp) = try { parse_icmp(b"\x08\x00\x00")? } else {
+        assert false
+        return
+    }
+    assert e_icmp == .Truncated { needed: 8, available: 3 }
+}

@@ -1,0 +1,184 @@
+namespace wasmshark.dissect.session
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+}
+
+priv fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+    .V4(wasmshark.dissect.l2l3.Ipv4Addr { b0: a, b1: b, b2: c, b3: d })
+}
+
+priv fn tcp_flags(syn: bool, ack: bool, fin: bool, rst: bool) -> wasmshark.dissect.l4.TcpFlags {
+    let raw: u8 =
+        (if syn { 0x02 } else { 0 }) |
+        (if ack { 0x10 } else { 0 }) |
+        (if fin { 0x01 } else { 0 }) |
+        (if rst { 0x04 } else { 0 })
+    wasmshark.dissect.l4.TcpFlags.from_byte(raw)
+}
+
+test "canonical_flow_key and session_id_for_key are direction-invariant" {
+    let client = ip4(10, 0, 0, 2)
+    let server = ip4(192, 168, 1, 10)
+    let k_fwd = canonical_flow_key(client, server, 6, 51000, 443)
+    let k_rev = canonical_flow_key(server, client, 6, 443, 51000)
+    assert k_fwd == k_rev
+
+    let sip = test_sip_key()
+    assert session_id_for_key(k_fwd, sip) == session_id_for_key(k_rev, sip)
+
+    // Different protocol produces distinct key
+    let k_udp = canonical_flow_key(client, server, 17, 51000, 443)
+    assert k_fwd != k_udp
+
+    // IPv6 symmetry
+    let v6_a = IpAddr.V6(wasmshark.dissect.l2l3.Ipv6Addr { hi: 0x20010db800000000, lo: 1 })
+    let v6_b = IpAddr.V6(wasmshark.dissect.l2l3.Ipv6Addr { hi: 0xfe80000000000000, lo: 2 })
+    assert canonical_flow_key(v6_a, v6_b, 6, 8080, 80) == canonical_flow_key(v6_b, v6_a, 6, 80, 8080)
+}
+
+test "SessionTracker aggregates counts, timestamps, duration, and directionality" {
+    let tracker = SessionTracker.with_key(test_sip_key())
+    let a = ip4(10, 0, 0, 1)
+    let b = ip4(10, 0, 0, 2)
+
+    let (k1, d1) = tracker.observe(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 6, src_port: 50000, dst_port: 80,
+        byte_len: 60, timestamp_ns: 1_000_000,
+        tcp: .Some(TcpObservation { seq: 100, ack: 0, payload_len: 0, flags: tcp_flags(true, false, false, false) }),
+    })
+    assert d1 == .InitiatorToResponder
+
+    let (k2, d2) = tracker.observe(PacketObservation {
+        src_ip: b, dst_ip: a, proto: 6, src_port: 80, dst_port: 50000,
+        byte_len: 60, timestamp_ns: 1_500_000,
+        tcp: .Some(TcpObservation { seq: 200, ack: 101, payload_len: 0, flags: tcp_flags(true, true, false, false) }),
+    })
+    assert k1 == k2
+    assert d2 == .ResponderToInitiator
+
+    let (_, d3) = tracker.observe(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 6, src_port: 50000, dst_port: 80,
+        byte_len: 52, timestamp_ns: 2_000_000,
+        tcp: .Some(TcpObservation { seq: 101, ack: 201, payload_len: 0, flags: tcp_flags(false, true, false, false) }),
+    })
+    assert d3 == .InitiatorToResponder
+
+    let (_, _) = tracker.observe(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 6, src_port: 50000, dst_port: 80,
+        byte_len: 152, timestamp_ns: 3_000_000,
+        tcp: .Some(TcpObservation { seq: 101, ack: 201, payload_len: 100, flags: tcp_flags(false, true, false, false) }),
+    })
+
+    assert tracker.len() == 1
+    let .Some(s) = tracker.get(k1) else {
+        assert false
+        return
+    }
+    assert s.packet_count == 4
+    assert s.byte_count == 324
+    assert s.fwd_packets == 3
+    assert s.fwd_bytes == 264
+    assert s.rev_packets == 1
+    assert s.rev_bytes == 60
+    assert s.start_ts_ns == 1_000_000
+    assert s.end_ts_ns == 3_000_000
+    assert s.duration_ns() == 2_000_000
+    assert s.anomalies == TcpAnomalies.empty()
+}
+
+test "TCP sequence-number wrap-around does not false-trigger anomalies" {
+    assert seq_lt(0xFFFF_FFF0, 0x0000_0010)
+    assert !seq_lt(0x0000_0010, 0xFFFF_FFF0)
+
+    let tracker = SessionTracker.with_key(test_sip_key())
+    let a = ip4(172, 16, 0, 1)
+    let b = ip4(172, 16, 0, 2)
+
+    let (k, _) = tracker.observe(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 6, src_port: 4000, dst_port: 9000,
+        byte_len: 84, timestamp_ns: 100,
+        tcp: .Some(TcpObservation { seq: 0xFFFF_FFF0, ack: 1, payload_len: 32, flags: tcp_flags(false, true, false, false) }),
+    })
+    let (_, _) = tracker.observe(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 6, src_port: 4000, dst_port: 9000,
+        byte_len: 72, timestamp_ns: 200,
+        tcp: .Some(TcpObservation { seq: 0x0000_0010, ack: 1, payload_len: 20, flags: tcp_flags(false, true, false, false) }),
+    })
+
+    let .Some(s_ok) = tracker.get(k) else {
+        assert false
+        return
+    }
+    assert !s_ok.anomalies.retransmission
+    assert !s_ok.anomalies.out_of_order
+
+    // Retransmitting pre-wrap segment after wrap-around triggers retransmission.
+    let (_, _) = tracker.observe(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 6, src_port: 4000, dst_port: 9000,
+        byte_len: 84, timestamp_ns: 300,
+        tcp: .Some(TcpObservation { seq: 0xFFFF_FFF0, ack: 1, payload_len: 32, flags: tcp_flags(false, true, false, false) }),
+    })
+    let .Some(s_retx) = tracker.get(k) else {
+        assert false
+        return
+    }
+    assert s_retx.anomalies.retransmission
+}
+
+test "TCP anomaly states: retransmission, out_of_order, rst_abort, syn_only_scan" {
+    let tracker = SessionTracker.with_key(test_sip_key())
+    let scanner = ip4(192, 0, 2, 5)
+    let target = ip4(198, 51, 100, 9)
+
+    // 1. SYN-only scan
+    let (k_scan, _) = tracker.observe(PacketObservation {
+        src_ip: scanner, dst_ip: target, proto: 6, src_port: 60000, dst_port: 22,
+        byte_len: 60, timestamp_ns: 10,
+        tcp: .Some(TcpObservation { seq: 1, ack: 0, payload_len: 0, flags: tcp_flags(true, false, false, false) }),
+    })
+    let .Some(s_scan) = tracker.get(k_scan) else {
+        assert false
+        return
+    }
+    assert s_scan.anomalies.syn_only_scan
+    assert !s_scan.anomalies.rst_abort
+
+    // Closed port replies RST -> both syn_only_scan and rst_abort set
+    let (_, _) = tracker.observe(PacketObservation {
+        src_ip: target, dst_ip: scanner, proto: 6, src_port: 22, dst_port: 60000,
+        byte_len: 40, timestamp_ns: 20,
+        tcp: .Some(TcpObservation { seq: 0, ack: 2, payload_len: 0, flags: tcp_flags(false, true, false, true) }),
+    })
+    let .Some(s_scan_rst) = tracker.get(k_scan) else {
+        assert false
+        return
+    }
+    assert s_scan_rst.anomalies.syn_only_scan
+    assert s_scan_rst.anomalies.rst_abort
+
+    // 2. Out-of-order + Retransmission
+    let (k_ooo, _) = tracker.observe(PacketObservation {
+        src_ip: scanner, dst_ip: target, proto: 6, src_port: 60001, dst_port: 80,
+        byte_len: 100, timestamp_ns: 100,
+        tcp: .Some(TcpObservation { seq: 100, ack: 1, payload_len: 50, flags: tcp_flags(false, true, false, false) }),
+    })
+    // Gap: expected seq 150, received seq 200 -> out_of_order
+    let (_, _) = tracker.observe(PacketObservation {
+        src_ip: scanner, dst_ip: target, proto: 6, src_port: 60001, dst_port: 80,
+        byte_len: 100, timestamp_ns: 200,
+        tcp: .Some(TcpObservation { seq: 200, ack: 1, payload_len: 50, flags: tcp_flags(false, true, false, false) }),
+    })
+    // Duplicate seq 100 -> retransmission
+    let (_, _) = tracker.observe(PacketObservation {
+        src_ip: scanner, dst_ip: target, proto: 6, src_port: 60001, dst_port: 80,
+        byte_len: 100, timestamp_ns: 300,
+        tcp: .Some(TcpObservation { seq: 100, ack: 1, payload_len: 50, flags: tcp_flags(false, true, false, false) }),
+    })
+    let .Some(s_ooo) = tracker.get(k_ooo) else {
+        assert false
+        return
+    }
+    assert s_ooo.anomalies.out_of_order
+    assert s_ooo.anomalies.retransmission
+}
