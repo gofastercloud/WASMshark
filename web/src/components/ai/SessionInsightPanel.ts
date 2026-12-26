@@ -33,11 +33,11 @@ export interface SessionInsightPanelHandle {
 export function formatInsightSourceLabel(source: InsightSource): string {
   switch (source) {
     case 'heuristic':
-      return 'Heuristic';
+      return 'Deterministic Heuristic';
     case 'local-llm-webgpu':
-      return 'Local LLM (WebGPU)';
+      return 'On-Device LLM (WebGPU)';
     case 'local-llm-wasm':
-      return 'Local LLM (WASM)';
+      return 'On-Device LLM (WASM)';
   }
 }
 
@@ -64,7 +64,7 @@ function isSessionSummary(
 
 /**
  * Creates a session insight explainer panel displaying category, provenance
- * badge (`Heuristic` vs `Local LLM (WebGPU)` / `Local LLM (WASM)`), 2-sentence
+ * badge (`Deterministic Heuristic` vs `On-Device LLM (WebGPU)` / `On-Device LLM (WASM)`), 2-sentence
  * plain-English explanation, and a clickable one-click filter chip.
  */
 export function createSessionInsightPanel(

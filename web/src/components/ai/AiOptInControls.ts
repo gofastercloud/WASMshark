@@ -63,6 +63,16 @@ function formatProgressLabel(progress: DownloadProgress | null): string {
     const loadedMb = (progress.loaded / (1024 * 1024)).toFixed(1);
     const totalMb = (progress.total / (1024 * 1024)).toFixed(1);
     parts.push(`${loadedMb} / ${totalMb} MB`);
+  } else if (
+    typeof progress.loaded === 'number' &&
+    Number.isFinite(progress.loaded) &&
+    progress.loaded >= 0
+  ) {
+    parts.push(
+      progress.loaded >= 1024 * 1024
+        ? `${(progress.loaded / (1024 * 1024)).toFixed(1)} MB`
+        : `${Math.round(progress.loaded)} B`,
+    );
   }
   if (parts.length === 0) {
     return progress.status || 'Downloading…';
@@ -139,10 +149,18 @@ export function createAiOptInControls(
   const descEl = doc.createElement('p');
   descEl.className = 'ai-model-description';
 
-  consentEl.append(modelNameEl, sizeEl, descEl);
+  const originsEl = doc.createElement('p');
+  originsEl.className = 'ai-model-origins';
+
+  consentEl.append(modelNameEl, sizeEl, descEl, originsEl);
 
   const statusEl = doc.createElement('div');
   statusEl.className = 'ai-status-text';
+
+  const diagnosticEl = doc.createElement('div');
+  diagnosticEl.className = 'ai-status-diagnostic';
+  diagnosticEl.hidden = true;
+  diagnosticEl.setAttribute('role', 'status');
 
   const progressContainer = doc.createElement('div');
   progressContainer.className = 'ai-progress-container';
@@ -177,7 +195,14 @@ export function createAiOptInControls(
   clearBtn.textContent = 'Clear Cached Model';
 
   actionsRow.append(enableBtn, clearBtn);
-  root.append(headerRow, consentEl, statusEl, progressContainer, actionsRow);
+  root.append(
+    headerRow,
+    consentEl,
+    statusEl,
+    diagnosticEl,
+    progressContainer,
+    actionsRow,
+  );
   container.append(root);
 
   const render = (status: LocalAiStatus): void => {
@@ -185,6 +210,7 @@ export function createAiOptInControls(
     modelNameEl.textContent = manifest.displayName;
     sizeEl.textContent = `Download size: ${manifest.approxSizeLabel}`;
     descEl.textContent = manifest.description;
+    originsEl.textContent = `Contacted only after opt-in: Hugging Face (${manifest.allowedHosts.join(', ')}).`;
 
     backendBadge.textContent = formatBackendLabel(status);
     backendBadge.dataset.backend = status.backend ?? 'none';
@@ -194,6 +220,20 @@ export function createAiOptInControls(
 
     statusEl.textContent = formatStatusText(status);
     statusEl.dataset.state = status.state;
+
+    if (status.diagnostic) {
+      diagnosticEl.hidden = false;
+      diagnosticEl.textContent = status.diagnostic.message;
+      diagnosticEl.dataset.code = status.diagnostic.code;
+      diagnosticEl.dataset.severity = status.diagnostic.severity;
+      diagnosticEl.className = `ai-status-diagnostic ai-status-diagnostic--${status.diagnostic.severity}`;
+    } else {
+      diagnosticEl.hidden = true;
+      diagnosticEl.textContent = '';
+      delete diagnosticEl.dataset.code;
+      delete diagnosticEl.dataset.severity;
+      diagnosticEl.className = 'ai-status-diagnostic';
+    }
 
     const isDownloading = status.state === 'downloading';
     progressContainer.hidden = !isDownloading;

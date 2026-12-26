@@ -240,17 +240,27 @@ function buildPacketSessionSummaryInput(
 ): SessionSummaryInput {
   const sessionId = getPacketSessionId(matched) ?? `frame-${matched.row.frameNumber}`;
   let byteCount = 0;
-  let hasRetransmit = false;
-  let hasReset = false;
+  let retransmitCount = 0;
+  let resetCount = 0;
+  let nxdomainCount = 0;
   for (const pkt of sessionPackets) {
     byteCount += pkt.row.length;
     if (pkt.filterRecord.tcpRetransmit === true) {
-      hasRetransmit = true;
+      retransmitCount += 1;
     }
     if (pkt.filterRecord.tcpFlagsRst === true) {
-      hasReset = true;
+      resetCount += 1;
+    }
+    const pktRcode = pkt.filterRecord.dnsRcode;
+    if (
+      pktRcode !== undefined &&
+      (String(pktRcode).toUpperCase() === 'NXDOMAIN' || String(pktRcode) === '3')
+    ) {
+      nxdomainCount += 1;
     }
   }
+  const hasRetransmit = retransmitCount > 0;
+  const hasReset = resetCount > 0;
 
   const tlsVersion =
     stream?.tls?.version ??
@@ -301,8 +311,9 @@ function buildPacketSessionSummaryInput(
     anomalyFlags.push('tcp_rst');
   }
   if (
-    dnsRcode !== undefined &&
-    (String(dnsRcode).toUpperCase() === 'NXDOMAIN' || String(dnsRcode) === '3')
+    nxdomainCount > 0 ||
+    (dnsRcode !== undefined &&
+      (String(dnsRcode).toUpperCase() === 'NXDOMAIN' || String(dnsRcode) === '3'))
   ) {
     anomalyFlags.push('nxdomain');
   }
@@ -328,6 +339,9 @@ function buildPacketSessionSummaryInput(
     byteCount,
     hasRetransmit,
     hasReset,
+    retransmitCount,
+    resetCount,
+    nxdomainCount,
     anomalyFlags,
   };
 }
