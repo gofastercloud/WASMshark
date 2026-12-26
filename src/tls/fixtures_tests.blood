@@ -354,3 +354,85 @@ test "Fixture (d): QUIC Initial packet over UDP/443 yields q13 JA4 and QUIC post
     }
     assert ja4.ja4_a == "q13d0205h3"
 }
+
+test "TLS 1.2 abbreviated ServerHello + ChangeCipherSpec + encrypted Finished preserves JA4S and posture" {
+    let sh_exts = std.bytes.Bytes.new()
+    sh_exts.push_bytes(ext_alpn(["http/1.1"]).view_of())
+    let sh_hs = build_server_hello_hs(TLS_VERSION_1_2, 0xC02F, sh_exts.view_of())
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(wrap_tls_record_bytes(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, sh_hs.view_of()).view_of())
+    stream.push_bytes(wrap_tls_record_bytes(CONTENT_TYPE_CHANGE_CIPHER_SPEC, TLS_VERSION_1_2, b"\x01").view_of())
+    // Encrypted Finished record (content_type 22) with ciphertext payload that is not a valid handshake header.
+    stream.push_bytes(wrap_tls_record_bytes(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, b"\xFF\xFF\xFF\xFF\xDE\xAD\xBE\xEF\x12\x34\x56\x78\x9A\xBC\xDE\xF0").view_of())
+
+    let res = dissect_tls_stream(stream.view_of(), 1_750_000_000) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert res.records.len() == 3
+    assert res.handshakes.len() == 1
+    assert res.server_hello.is_some()
+    let .Some(ja4s) = res.ja4s else {
+        assert false
+        return
+    }
+    assert ja4s.ja4s_a == "t1201h1"
+    assert ja4s.ja4s_b == "c02f"
+    assert ja4s.fingerprint == "t1201h1_c02f_0b08e3dcc50f"
+    assert res.posture.posture == .CLASSICAL_HNDL_EXPOSED
+}
+
+test "TLS 1.2 full stream with ChangeCipherSpec and encrypted Finished preserves JA4, JA4S, and posture" {
+    let ch_exts = std.bytes.Bytes.new()
+    ch_exts.push_bytes(ext_sni("resumed.example.net").view_of())
+    let ch_hs = build_client_hello_hs(TLS_VERSION_1_2, [0x002F, 0xC02F], ch_exts.view_of())
+    let sh_hs = build_server_hello_hs(TLS_VERSION_1_2, 0x002F, b"")
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(wrap_tls_record_bytes(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, ch_hs.view_of()).view_of())
+    stream.push_bytes(wrap_tls_record_bytes(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, sh_hs.view_of()).view_of())
+    stream.push_bytes(wrap_tls_record_bytes(CONTENT_TYPE_CHANGE_CIPHER_SPEC, TLS_VERSION_1_2, b"\x01").view_of())
+    stream.push_bytes(wrap_tls_record_bytes(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, b"\x99\x88\x77\x66\x55\x44\x33\x22\x11\x00").view_of())
+
+    let frame = wrap_eth_ipv4_tcp(40001, 443, stream.view_of())
+    let tracker = make_test_tracker()
+    let out = dissect_packet_with_tls(frame, wasmshark.dissect.l2l3.LINKTYPE_ETHERNET, 4_000, mut tracker, 1_750_000_000)
+
+    let .Some(tls_res) = out.tls else {
+        assert false
+        return
+    }
+    assert tls_res.records.len() == 4
+    assert tls_res.handshakes.len() == 2
+    assert tls_res.posture.posture == .WEAK_OR_DEPRECATED
+    let .Some(ja4) = tls_res.ja4 else {
+        assert false
+        return
+    }
+    assert ja4.ja4_a == "t12d020100"
+    let .Some(ja4s) = tls_res.ja4s else {
+        assert false
+        return
+    }
+    assert ja4s.fingerprint == "t120000_002f_000000000000"
+}
+
+test "ChangeCipherSpec followed by encrypted Finished with no prior handshakes succeeds with empty handshakes" {
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(wrap_tls_record_bytes(CONTENT_TYPE_CHANGE_CIPHER_SPEC, TLS_VERSION_1_2, b"\x01").view_of())
+    stream.push_bytes(wrap_tls_record_bytes(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, b"\xCA\xFE\xBA\xBE\x01\x02\x03\x04").view_of())
+
+    let res = dissect_tls_stream(stream.view_of(), 1_750_000_000) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert res.records.len() == 2
+    assert res.handshakes.is_empty()
+    assert res.client_hello.is_none()
+    assert res.server_hello.is_none()
+}

@@ -189,6 +189,11 @@ pub fn dissect_tls_stream(
     let records = parse_records(data)?
     let hs_buf = std.bytes.Bytes.new()
     for i in 0..records.len() {
+        // Once ChangeCipherSpec is seen, subsequent Handshake records (e.g., TLS 1.2
+        // encrypted Finished) are ciphertext and must not be fed to parse_handshakes.
+        if records[i].content_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC {
+            break
+        }
         if records[i].content_type == CONTENT_TYPE_HANDSHAKE {
             hs_buf.push_bytes(records[i].payload)
         }
