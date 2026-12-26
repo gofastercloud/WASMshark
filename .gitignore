@@ -10,7 +10,9 @@
 .env.bsq
 
 # Build & local outputs
+node_modules/
 /dist/
+web/dist/
 /build/
 /target/
 *.wasm.map
