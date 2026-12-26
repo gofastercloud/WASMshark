@@ -307,4 +307,60 @@ describe('dark-room CSS & CSP-safe favicon regression', () => {
       expect(forcedBlock).toContain(sysColor);
     }
   });
+
+  it('stacks .cockpit-header at z-index: 30, wraps into 2 rows at <=1080px, and isolates .viz3d-stage-host', () => {
+    const extractBraceBlock = (source: string, headerRe: RegExp): string => {
+      const match = source.match(headerRe);
+      expect(match, `Expected block matching ${headerRe}`).not.toBeNull();
+      const startIdx = (match?.index ?? 0) + (match?.[0].length ?? 0);
+      let depth = 1;
+      let idx = startIdx;
+      while (idx < source.length && depth > 0) {
+        if (source[idx] === '{') depth++;
+        else if (source[idx] === '}') depth--;
+        idx++;
+      }
+      expect(depth, `Unclosed brace block for ${headerRe}`).toBe(0);
+      return source.slice(startIdx, idx - 1);
+    };
+
+    const layoutLayer = extractBraceBlock(stylesCss, /@layer layout\s*\{/);
+    const componentsLayer = extractBraceBlock(stylesCss, /@layer components\s*\{/);
+
+    const headerMatch = layoutLayer.match(
+      /\.app-header\s*,\s*\.workspace-header\s*,\s*\.cockpit-header\s*\{([^}]*)\}/,
+    );
+    expect(headerMatch, 'Expected .app-header, .workspace-header, .cockpit-header rule').not.toBeNull();
+    const headerBlock = headerMatch?.[1] ?? '';
+    expect(headerBlock).toMatch(/z-index\s*:\s*30\s*;/);
+    expect(headerBlock).toMatch(
+      /background\s*:\s*color-mix\(\s*in\s+oklab\s*,\s*var\(--surface-glass\)\s+94%\s*,\s*var\(--bg-abyssal\)\s*\)\s*;/,
+    );
+    expect(headerBlock).toMatch(/flex-wrap\s*:\s*nowrap\s*;/);
+    expect(headerBlock).toMatch(/max-height\s*:\s*64px\s*;/);
+
+    const layout1080Block = extractBraceBlock(layoutLayer, /@media\s*\(max-width:\s*1080px\)\s*\{/);
+    expect(layout1080Block).toMatch(/max-height\s*:\s*none\s*;/);
+    expect(layout1080Block).toMatch(/flex-wrap\s*:\s*wrap\s*;/);
+    expect(layout1080Block).toMatch(/\.workspace-brand\s*\{[^}]*flex\s*:\s*1\s+1\s+auto\s*;/);
+
+    const layout600Block = extractBraceBlock(layoutLayer, /@media\s*\(max-width:\s*600px\)\s*\{/);
+    expect(layout600Block).not.toMatch(/flex-wrap\s*:\s*nowrap\s*;/);
+
+    const comp1080Block = extractBraceBlock(componentsLayer, /@media\s*\(max-width:\s*1080px\)\s*\{/);
+    expect(comp1080Block).toMatch(
+      /\.telemetry-pills\s*\{[^}]*order\s*:\s*3\s*;[^}]*flex\s*:\s*1\s+1\s+100%\s*;[^}]*overflow-x\s*:\s*auto\s*;/s,
+    );
+    expect(comp1080Block).toMatch(
+      /\.telemetry-pill\s*\{[^}]*min-width\s*:\s*0\s*;[^}]*overflow\s*:\s*hidden\s*;[^}]*text-overflow\s*:\s*ellipsis\s*;[^}]*white-space\s*:\s*nowrap\s*;/s,
+    );
+
+    const comp540Block = extractBraceBlock(componentsLayer, /@media\s*\(max-width:\s*540px\)\s*\{/);
+    expect(comp540Block).toMatch(/\.cockpit-actions\s*\{[^}]*flex-wrap\s*:\s*wrap\s*;/);
+    expect(comp540Block).toMatch(/\.cockpit-action-btn\s*\{[^}]*padding\s*:/);
+
+    const stageHostBlock = extractRuleBlock(stylesCss, '.viz3d-stage-host');
+    expect(stageHostBlock).toMatch(/isolation\s*:\s*isolate\s*;/);
+    expect(stageHostBlock).toMatch(/z-index\s*:\s*0\s*;/);
+  });
 });

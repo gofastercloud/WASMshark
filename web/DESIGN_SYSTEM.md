@@ -74,10 +74,12 @@ All derived tints, translucent overlays, hover states, and hairline highlights *
 
 ## 5. Layout, Cockpit Header & Mobile (`390px`) Polish
 
-- **Sticky Cockpit Header (`<= 64px`)**: `.workspace-header` / `.cockpit-header` stays pinned (`position: sticky; top: 0`) as a compact single-row smoked-glass bar (`max-height: 64px`) with live telemetry pills, native `[popover]` panels, and a `<dialog>` keyboard shortcuts modal.
+- **Sticky Cockpit Header (`<= 64px` desktop, `z-index: 30`)**: `.workspace-header` / `.cockpit-header` stays pinned (`position: sticky; top: 0; z-index: 30`) as a compact single-row smoked-glass bar (`max-height: 64px`, `94%` `--surface-glass` over `--bg-abyssal`) on viewports wider than `1080px`, with live telemetry pills, native `[popover]` panels, and a `<dialog>` keyboard shortcuts modal.
+- **3D Viewport Stacking Boundary**: `.viz3d-stage-host` establishes an isolated stacking context (`isolation: isolate; z-index: 0`) so the WebGL canvas and floating 3D HUD/labels never bleed over the sticky `.cockpit-header` while scrolling.
 - **Asymmetric Hero Intake**: The capture drop-zone features concentric pure-CSS radar rings, paired with a 3-card sample deck that elevates `transform: translateY(-2px)` on hover.
-- **Mobile `390px` Ergonomics**:
-  - Cockpit bar remains single-row without wrapping (`overflow: hidden` / ellipsis on secondary text).
+- **Mobile & Narrow (`<= 1080px` / `390px`) Ergonomics**:
+  - At `<= 1080px`, the cockpit header switches to a 2-row wrap (`max-height: none; flex-wrap: wrap`): Row 1 keeps `.workspace-brand` (`flex: 1 1 auto; min-width: 0`) on the left and `.cockpit-actions` on the right, while Row 2 places `.telemetry-pills` (`order: 3; flex: 1 1 100%; overflow-x: auto`) below with `ellipsis` truncation on `.telemetry-pill` / `.telemetry-value` so long capture filenames never collide with the brand.
+  - At `<= 540px`, `.cockpit-actions` and `.cockpit-action-btn` tighten spacing/padding and allow clean wrapping so `Intake`, `ASN Table`, `AI Settings`, and `?` remain accessible with zero off-screen clipping at `390×844`.
   - Primary interactive touch targets (`.file-picker-label`, `.sample-button`, `.viz3d-btn`, `.filter-clear-button`, `.dismiss-button`, `.cockpit-action-btn`) enforce `min-height: 44px`.
   - `PacketTable` preserves synchronized horizontal scrolling via `.inspector-packet-table` (`overflow-x: auto`) and `.packet-table-inner` (`min-width: 1094px`).
 
