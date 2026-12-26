@@ -1,0 +1,208 @@
+namespace wasmshark.tls
+
+/// TLS record content types (RFC 5246 Section 6.2.1 / RFC 8446 Section 5.1).
+pub const CONTENT_TYPE_CHANGE_CIPHER_SPEC: u8 = 0x14
+pub const CONTENT_TYPE_ALERT: u8 = 0x15
+pub const CONTENT_TYPE_HANDSHAKE: u8 = 0x16
+pub const CONTENT_TYPE_APPLICATION_DATA: u8 = 0x17
+pub const CONTENT_TYPE_HEARTBEAT: u8 = 0x18
+
+/// TLS handshake message types (RFC 5246 Section 7.4 / RFC 8446 Section 4).
+pub const HANDSHAKE_CLIENT_HELLO: u8 = 0x01
+pub const HANDSHAKE_SERVER_HELLO: u8 = 0x02
+pub const HANDSHAKE_NEW_SESSION_TICKET: u8 = 0x04
+pub const HANDSHAKE_ENCRYPTED_EXTENSIONS: u8 = 0x08
+pub const HANDSHAKE_CERTIFICATE: u8 = 0x0B
+pub const HANDSHAKE_CERTIFICATE_VERIFY: u8 = 0x0F
+pub const HANDSHAKE_FINISHED: u8 = 0x14
+
+/// TLS extension type identifiers.
+pub const EXT_SERVER_NAME: u16 = 0x0000
+pub const EXT_SUPPORTED_GROUPS: u16 = 0x000A
+pub const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000D
+pub const EXT_ALPN: u16 = 0x0010
+pub const EXT_PRE_SHARED_KEY: u16 = 0x0029
+pub const EXT_SUPPORTED_VERSIONS: u16 = 0x002B
+pub const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 0x002D
+pub const EXT_KEY_SHARE: u16 = 0x0033
+pub const EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xFE0D
+
+/// TLS protocol version wire constants.
+pub const TLS_VERSION_1_0: u16 = 0x0301
+pub const TLS_VERSION_1_1: u16 = 0x0302
+pub const TLS_VERSION_1_2: u16 = 0x0303
+pub const TLS_VERSION_1_3: u16 = 0x0304
+
+/// Maximum TLS record payload length (RFC 5246 Section 6.2.3: 2^14 + 2048).
+pub const MAX_TLS_RECORD_LEN: u64 = 18432
+
+/// Maximum number of TLS records decoded from a single buffer.
+pub const MAX_TLS_RECORDS: u64 = 1024
+
+/// Maximum number of handshake messages decoded from a single buffer.
+pub const MAX_TLS_HANDSHAKES: u64 = 256
+
+/// Maximum number of TLS extensions decoded from a single handshake message.
+pub const MAX_TLS_EXTENSIONS: u64 = 256
+
+/// Structured errors returned by the TLS record and handshake dissectors.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TlsParseError {
+    Truncated { needed: u64, available: u64 }
+    InvalidContentType { content_type: u8 }
+    UnsupportedVersion { version: u16 }
+    RecordTooLarge { length: u64, max: u64 }
+    TooManyRecords { max: u64 }
+    TooManyHandshakes { max: u64 }
+    TooManyExtensions { max: u64 }
+    InvalidLength { context: u8, length: u64 }
+    MalformedAlert { length: u64 }
+    MalformedExtension { ext_type: u16 }
+    TrailingBytes { remaining: u64 }
+}
+
+/// TLS protocol version decoded from a 16-bit wire version field.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TlsVersion {
+    Tls10
+    Tls11
+    Tls12
+    Tls13
+    Unknown(u16)
+}
+
+/// Decodes a 16-bit big-endian TLS wire version into `TlsVersion`.
+pub fn TlsVersion.from_u16(raw: u16) -> TlsVersion {
+    if raw == TLS_VERSION_1_0 { return .Tls10 }
+    if raw == TLS_VERSION_1_1 { return .Tls11 }
+    if raw == TLS_VERSION_1_2 { return .Tls12 }
+    if raw == TLS_VERSION_1_3 { return .Tls13 }
+    .Unknown(raw)
+}
+
+/// Encodes a `TlsVersion` back to its 16-bit wire representation.
+pub fn TlsVersion.to_u16(v: TlsVersion) -> u16 {
+    match v {
+        .Tls10 => TLS_VERSION_1_0,
+        .Tls11 => TLS_VERSION_1_1,
+        .Tls12 => TLS_VERSION_1_2,
+        .Tls13 => TLS_VERSION_1_3,
+        .Unknown(raw) => raw,
+    }
+}
+
+/// Parsed 2-byte TLS Alert record payload (RFC 5246 Section 7.2 / RFC 8446 Section 6).
+@derive(Copy, Eq, Show, std.Json)
+pub struct TlsAlert {
+    pub level: u8,
+    pub description: u8,
+    pub is_fatal: bool,
+}
+
+/// Parsed TLS record layer frame (5-byte header + bounded payload).
+@derive(Eq, Show, std.Json)
+pub struct TlsRecord {
+    pub content_type: u8,
+    pub version: TlsVersion,
+    pub version_raw: u16,
+    pub length: u16,
+    pub payload: Vec<u8>,
+    pub alert: Option<TlsAlert>,
+}
+
+/// A single KeyShare entry from a `key_share` (`0x0033`) extension.
+@derive(Eq, Show, std.Json)
+pub struct KeyShareEntry {
+    pub group: u16,
+    pub key_exchange_len: u16,
+    pub key_exchange: Vec<u8>,
+}
+
+/// Parsed TLS extensions preserving raw extension IDs and wire order.
+@derive(Eq, Show, std.Json)
+pub struct TlsExtensions {
+    pub raw_extension_ids: Vec<u16>,
+    pub sni: Vec<str>,
+    pub supported_groups: Vec<u16>,
+    pub signature_algorithms: Vec<u16>,
+    pub alpn: Vec<str>,
+    pub supported_versions: Vec<u16>,
+    pub key_shares: Vec<KeyShareEntry>,
+    pub has_psk: bool,
+    pub psk_modes: Vec<u8>,
+    pub psk_identities_count: u16,
+    pub psk_selected_identity: Option<u16>,
+    pub has_ech: bool,
+    pub ech_client_hello_type: Option<u8>,
+}
+
+/// Returns an empty `TlsExtensions` structure.
+pub fn TlsExtensions.empty() -> TlsExtensions {
+    TlsExtensions {
+        raw_extension_ids: [],
+        sni: [],
+        supported_groups: [],
+        signature_algorithms: [],
+        alpn: [],
+        supported_versions: [],
+        key_shares: [],
+        has_psk: false,
+        psk_modes: [],
+        psk_identities_count: 0,
+        psk_selected_identity: .None,
+        has_ech: false,
+        ech_client_hello_type: .None,
+    }
+}
+
+/// Parsed TLS ClientHello (`0x01`) handshake message.
+@derive(Eq, Show, std.Json)
+pub struct ClientHello {
+    pub legacy_version: TlsVersion,
+    pub legacy_version_raw: u16,
+    pub random: Vec<u8>,
+    pub legacy_session_id: Vec<u8>,
+    pub cipher_suites: Vec<u16>,
+    pub legacy_compression_methods: Vec<u8>,
+    pub extensions: TlsExtensions,
+}
+
+/// Parsed TLS ServerHello (`0x02`) handshake message.
+@derive(Eq, Show, std.Json)
+pub struct ServerHello {
+    pub legacy_version: TlsVersion,
+    pub legacy_version_raw: u16,
+    pub random: Vec<u8>,
+    pub legacy_session_id_echo: Vec<u8>,
+    pub cipher_suite: u16,
+    pub legacy_compression_method: u8,
+    pub extensions: TlsExtensions,
+}
+
+/// Parsed TLS 1.3 HelloRetryRequest (`0x02` with RFC 8446 sentinel random).
+@derive(Eq, Show, std.Json)
+pub struct HelloRetryRequest {
+    pub legacy_version: TlsVersion,
+    pub legacy_version_raw: u16,
+    pub random: Vec<u8>,
+    pub legacy_session_id_echo: Vec<u8>,
+    pub cipher_suite: u16,
+    pub legacy_compression_method: u8,
+    pub extensions: TlsExtensions,
+}
+
+/// Parsed TLS 1.3 EncryptedExtensions (`0x08`) handshake message.
+@derive(Eq, Show, std.Json)
+pub struct EncryptedExtensions {
+    pub extensions: TlsExtensions,
+}
+
+/// Parsed TLS handshake message.
+@derive(Eq, Show, std.Json)
+pub enum TlsHandshake {
+    ClientHello(ClientHello)
+    ServerHello(ServerHello)
+    HelloRetryRequest(HelloRetryRequest)
+    EncryptedExtensions(EncryptedExtensions)
+    Other { msg_type: u8, length: u32, raw: Vec<u8> }
+}

@@ -1,0 +1,117 @@
+namespace wasmshark.tls
+
+/// Copies a borrowed `[u8]` slice into an owned `Vec<u8>` via `std.bytes.Bytes`.
+priv fn copy_slice_to_vec(slice: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(slice)
+    b.into_vec()
+}
+
+/// Returns `true` when `ct` is a recognized TLS record content type.
+priv fn is_valid_content_type(ct: u8) -> bool {
+    ct == CONTENT_TYPE_CHANGE_CIPHER_SPEC ||
+        ct == CONTENT_TYPE_ALERT ||
+        ct == CONTENT_TYPE_HANDSHAKE ||
+        ct == CONTENT_TYPE_APPLICATION_DATA ||
+        ct == CONTENT_TYPE_HEARTBEAT
+}
+
+/// Returns `true` when `ver` is a supported TLS record-layer version (1.0–1.3).
+priv fn is_supported_record_version(ver: u16) -> bool {
+    ver == TLS_VERSION_1_0 ||
+        ver == TLS_VERSION_1_1 ||
+        ver == TLS_VERSION_1_2 ||
+        ver == TLS_VERSION_1_3
+}
+
+/// Parses a 2-byte TLS Alert payload (`level`, `description`).
+pub fn parse_alert(payload: [u8]) -> TlsAlert fails { TlsParseError } {
+    let r = std.bytes.Reader.new(payload)
+    if r.remaining() < 2 {
+        fail .Truncated { needed: 2, available: r.remaining() }
+    }
+    if r.remaining() > 2 {
+        fail .MalformedAlert { length: r.remaining() }
+    }
+    let .Some(level) = r.u8() else {
+        fail .Truncated { needed: 2, available: 0 }
+    }
+    let .Some(description) = r.u8() else {
+        fail .Truncated { needed: 2, available: 1 }
+    }
+    TlsAlert {
+        level,
+        description,
+        is_fatal: level == 2,
+    }
+}
+
+/// Reads a single bounds-checked TLS record from `r` and advances the cursor.
+pub fn read_record(mut r: std.bytes.Reader) -> TlsRecord fails { TlsParseError } {
+    if r.remaining() < 5 {
+        fail .Truncated { needed: 5, available: r.remaining() }
+    }
+    let .Some(content_type) = r.u8() else {
+        fail .Truncated { needed: 5, available: r.remaining() }
+    }
+    if !is_valid_content_type(content_type) {
+        fail .InvalidContentType { content_type }
+    }
+    let .Some(version_raw) = r.u16_be() else {
+        fail .Truncated { needed: 2, available: r.remaining() }
+    }
+    if !is_supported_record_version(version_raw) {
+        fail .UnsupportedVersion { version: version_raw }
+    }
+    let .Some(length) = r.u16_be() else {
+        fail .Truncated { needed: 2, available: r.remaining() }
+    }
+    let length_u64 = length.to_u64()
+    if length_u64 > MAX_TLS_RECORD_LEN {
+        fail .RecordTooLarge { length: length_u64, max: MAX_TLS_RECORD_LEN }
+    }
+    let avail = r.remaining()
+    if avail < length_u64 {
+        fail .Truncated { needed: length_u64, available: avail }
+    }
+    let .Some(payload_slice) = r.take(length_u64) else {
+        fail .Truncated { needed: length_u64, available: avail }
+    }
+    let alert: Option<TlsAlert> = if content_type == CONTENT_TYPE_ALERT {
+        .Some(parse_alert(payload_slice)?)
+    } else {
+        .None
+    }
+    TlsRecord {
+        content_type,
+        version: TlsVersion.from_u16(version_raw),
+        version_raw,
+        length,
+        payload: copy_slice_to_vec(payload_slice),
+        alert,
+    }
+}
+
+/// Parses a single TLS record from `data`, rejecting trailing bytes.
+pub fn parse_record(data: [u8]) -> TlsRecord fails { TlsParseError } {
+    let r = std.bytes.Reader.new(data)
+    let rec = read_record(mut r)?
+    if !r.is_empty() {
+        fail .TrailingBytes { remaining: r.remaining() }
+    }
+    rec
+}
+
+/// Splits and parses a sequence of TLS records from `data`.
+pub fn parse_records(data: [u8]) -> Vec<TlsRecord> fails { TlsParseError } {
+    let r = std.bytes.Reader.new(data)
+    let records: Vec<TlsRecord> = []
+    while !r.is_empty() {
+        if records.len() >= MAX_TLS_RECORDS {
+            fail .TooManyRecords { max: MAX_TLS_RECORDS }
+        }
+        let rec = read_record(mut r)?
+        records.push(move rec)
+    }
+    records
+}

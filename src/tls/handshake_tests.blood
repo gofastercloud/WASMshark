@@ -1,0 +1,388 @@
+namespace wasmshark.tls
+
+priv fn push_record(mut buf: std.bytes.Bytes, ct: u8, ver: u16, payload: [u8]) {
+    buf.push_byte(ct)
+    buf.push_u16_be(ver)
+    buf.push_u16_be(payload.len().to_u16())
+    buf.push_bytes(payload)
+}
+
+priv fn push_handshake(mut buf: std.bytes.Bytes, msg_type: u8, body: [u8]) {
+    buf.push_byte(msg_type)
+    buf.push_u24_be(body.len().to_u32())
+    buf.push_bytes(body)
+}
+
+priv fn push_ext(mut buf: std.bytes.Bytes, ext_type: u16, data: [u8]) {
+    buf.push_u16_be(ext_type)
+    buf.push_u16_be(data.len().to_u16())
+    buf.push_bytes(data)
+}
+
+priv fn push_32_seq(mut buf: std.bytes.Bytes, base: u8) {
+    for i in 0..32 {
+        buf.push_byte((base + i.to_u8()) & 0xFF)
+    }
+}
+
+priv fn build_all_extensions_ch() -> std.bytes.Bytes {
+    let exts = std.bytes.Bytes.new()
+
+    // 1. SNI (0x0000): "example.com"
+    let sni = std.bytes.Bytes.new()
+    sni.push_u16_be(14)
+    sni.push_byte(0)
+    sni.push_u16_be(11)
+    sni.push_str("example.com")
+    push_ext(mut exts, EXT_SERVER_NAME, sni)
+
+    // 2. SupportedGroups (0x000a): x25519 (0x001d), secp256r1 (0x0017), X25519MLKEM768 (0x11ec)
+    let groups = std.bytes.Bytes.new()
+    groups.push_u16_be(6)
+    groups.push_u16_be(0x001D)
+    groups.push_u16_be(0x0017)
+    groups.push_u16_be(0x11EC)
+    push_ext(mut exts, EXT_SUPPORTED_GROUPS, groups)
+
+    // 3. SignatureAlgorithms (0x000d): ecdsa_secp256r1_sha256 (0x0403), rsa_pss_rsae_sha256 (0x0804)
+    let sigs = std.bytes.Bytes.new()
+    sigs.push_u16_be(4)
+    sigs.push_u16_be(0x0403)
+    sigs.push_u16_be(0x0804)
+    push_ext(mut exts, EXT_SIGNATURE_ALGORITHMS, sigs)
+
+    // 4. ALPN (0x0010): "h2", "http/1.1"
+    let alpn = std.bytes.Bytes.new()
+    alpn.push_u16_be(12)
+    alpn.push_byte(2)
+    alpn.push_str("h2")
+    alpn.push_byte(8)
+    alpn.push_str("http/1.1")
+    push_ext(mut exts, EXT_ALPN, alpn)
+
+    // 5. SupportedVersions (0x002b): TLS 1.3 (0x0304), TLS 1.2 (0x0303)
+    let vers = std.bytes.Bytes.new()
+    vers.push_byte(4)
+    vers.push_u16_be(TLS_VERSION_1_3)
+    vers.push_u16_be(TLS_VERSION_1_2)
+    push_ext(mut exts, EXT_SUPPORTED_VERSIONS, vers)
+
+    // 6. KeyShare (0x0033): x25519 (0x001d) with 4-byte test key
+    let ks = std.bytes.Bytes.new()
+    ks.push_u16_be(8)
+    ks.push_u16_be(0x001D)
+    ks.push_u16_be(4)
+    ks.push_bytes(b"\xAA\xBB\xCC\xDD")
+    push_ext(mut exts, EXT_KEY_SHARE, ks)
+
+    // 7. Unknown extension (0x9999) preserved in wire order
+    push_ext(mut exts, 0x9999, b"\x01\x02\x03")
+
+    // 8a. PSK key exchange modes (0x002d): psk_dhe_ke (1)
+    let modes = std.bytes.Bytes.new()
+    modes.push_byte(1)
+    modes.push_byte(1)
+    push_ext(mut exts, EXT_PSK_KEY_EXCHANGE_MODES, modes)
+
+    // 8b. ECH (0xfe0d): outer ClientHello (0)
+    push_ext(mut exts, EXT_ENCRYPTED_CLIENT_HELLO, b"\x00\x00\x01\x02")
+
+    // 8c. PreSharedKey (0x0029): 1 identity + 1 binder (must be last in TLS 1.3)
+    let psk = std.bytes.Bytes.new()
+    psk.push_u16_be(9)
+    psk.push_u16_be(3)
+    psk.push_bytes(b"\x10\x20\x30")
+    psk.push_u32_be(0x01020304)
+    psk.push_u16_be(4)
+    psk.push_byte(3)
+    psk.push_bytes(b"\xDE\xAD\xBE")
+    push_ext(mut exts, EXT_PRE_SHARED_KEY, psk)
+
+    exts
+}
+
+test "record layer framing TLS 1.0 to 1.3, multi-record split, and alerts" {
+    let stream = std.bytes.Bytes.new()
+    push_record(mut stream, CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_0, b"\x01\x00\x00\x01\x00")
+    push_record(mut stream, CONTENT_TYPE_CHANGE_CIPHER_SPEC, TLS_VERSION_1_1, b"\x01")
+    push_record(mut stream, CONTENT_TYPE_ALERT, TLS_VERSION_1_2, b"\x01\x00")
+    push_record(mut stream, CONTENT_TYPE_APPLICATION_DATA, TLS_VERSION_1_3, b"\xCA\xFE")
+
+    let recs = parse_records(stream)?
+    assert recs.len() == 4
+    assert recs[0].version == .Tls10
+    assert recs[0].content_type == CONTENT_TYPE_HANDSHAKE
+    assert recs[0].alert.is_none()
+
+    assert recs[1].version == .Tls11
+    assert recs[1].content_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC
+
+    assert recs[2].version == .Tls12
+    assert recs[2].content_type == CONTENT_TYPE_ALERT
+    assert recs[2].alert == .Some(TlsAlert { level: 1, description: 0, is_fatal: false })
+
+    assert recs[3].version == .Tls13
+    assert recs[3].content_type == CONTENT_TYPE_APPLICATION_DATA
+    assert recs[3].payload.len() == 2
+
+    // Fatal alert record
+    let fatal_buf = std.bytes.Bytes.new()
+    push_record(mut fatal_buf, CONTENT_TYPE_ALERT, TLS_VERSION_1_2, b"\x02\x28")
+    let fatal_rec = parse_record(fatal_buf)?
+    assert fatal_rec.alert == .Some(TlsAlert { level: 2, description: 40, is_fatal: true })
+}
+
+test "record layer error handling on truncated and malformed inputs" {
+    let .Err(e_empty) = try { parse_record(b"")? } else {
+        assert false
+        return
+    }
+    assert e_empty == .Truncated { needed: 5, available: 0 }
+
+    let .Err(e_ct) = try { parse_record(b"\x99\x03\x03\x00\x01\x00")? } else {
+        assert false
+        return
+    }
+    assert e_ct == .InvalidContentType { content_type: 0x99 }
+
+    let .Err(e_ver) = try { parse_record(b"\x16\x03\x00\x00\x01\x00")? } else {
+        assert false
+        return
+    }
+    assert e_ver == .UnsupportedVersion { version: 0x0300 }
+
+    let .Err(e_big) = try { parse_record(b"\x17\x03\x03\x48\x01\x00")? } else {
+        assert false
+        return
+    }
+    assert e_big == .RecordTooLarge { length: 18433, max: MAX_TLS_RECORD_LEN }
+
+    let .Err(e_trunc_payload) = try { parse_record(b"\x17\x03\x03\x00\x05\x01\x02")? } else {
+        assert false
+        return
+    }
+    assert e_trunc_payload == .Truncated { needed: 5, available: 2 }
+
+    let .Err(e_bad_alert) = try { parse_record(b"\x15\x03\x03\x00\x03\x01\x00\x00")? } else {
+        assert false
+        return
+    }
+    assert e_bad_alert == .MalformedAlert { length: 3 }
+
+    let .Err(e_trail) = try { parse_record(b"\x14\x03\x03\x00\x01\x01\xFF")? } else {
+        assert false
+        return
+    }
+    assert e_trail == .TrailingBytes { remaining: 1 }
+}
+
+test "TLS 1.3 ClientHello with all 8 extensions and unknown extension order" {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(TLS_VERSION_1_2)
+    push_32_seq(mut body, 1)
+    body.push_byte(4)
+    body.push_bytes(b"\x11\x22\x33\x44")
+    body.push_u16_be(6)
+    body.push_u16_be(0x1301)
+    body.push_u16_be(0x1302)
+    body.push_u16_be(0xC02F)
+    body.push_byte(1)
+    body.push_byte(0)
+
+    let exts = build_all_extensions_ch()
+    body.push_u16_be(exts.len().to_u16())
+    body.push_bytes(exts)
+
+    let msg = std.bytes.Bytes.new()
+    push_handshake(mut msg, HANDSHAKE_CLIENT_HELLO, body)
+
+    let hs = parse_handshake(msg)?
+    let .ClientHello(ch) = hs else {
+        assert false
+        return
+    }
+    assert ch.legacy_version == .Tls12
+    assert ch.random.len() == 32
+    assert ch.legacy_session_id.len() == 4
+    assert ch.cipher_suites.len() == 3
+    assert ch.cipher_suites[0] == 0x1301
+    assert ch.cipher_suites[1] == 0x1302
+    assert ch.cipher_suites[2] == 0xC02F
+
+    // Verify all 10 raw extension IDs preserved in wire order (including 0x9999)
+    assert ch.extensions.raw_extension_ids.len() == 10
+    assert ch.extensions.raw_extension_ids[0] == EXT_SERVER_NAME
+    assert ch.extensions.raw_extension_ids[6] == 0x9999
+    assert ch.extensions.raw_extension_ids[9] == EXT_PRE_SHARED_KEY
+
+    assert ch.extensions.sni.len() == 1
+    assert ch.extensions.sni[0] == "example.com"
+    assert ch.extensions.supported_groups.len() == 3
+    assert ch.extensions.supported_groups[2] == 0x11EC
+    assert ch.extensions.signature_algorithms.len() == 2
+    assert ch.extensions.alpn.len() == 2
+    assert ch.extensions.alpn[0] == "h2"
+    assert ch.extensions.alpn[1] == "http/1.1"
+    assert ch.extensions.supported_versions.len() == 2
+    assert ch.extensions.supported_versions[0] == TLS_VERSION_1_3
+    assert ch.extensions.key_shares.len() == 1
+    assert ch.extensions.key_shares[0].group == 0x001D
+    assert ch.extensions.key_shares[0].key_exchange_len == 4
+    assert ch.extensions.has_psk
+    assert ch.extensions.psk_modes.len() == 1
+    assert ch.extensions.psk_modes[0] == 1
+    assert ch.extensions.psk_identities_count == 1
+    assert ch.extensions.has_ech
+    assert ch.extensions.ech_client_hello_type == .Some(0)
+
+    // Verify @derive(std.Json) encode/decode round-trip
+    let encoded = std.json.encode(ch)
+    let decoded = std.json.decode<ClientHello>(encoded)?
+    assert decoded == ch
+}
+
+test "TLS 1.0 legacy ClientHello without extensions" {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(TLS_VERSION_1_0)
+    push_32_seq(mut body, 0x20)
+    body.push_byte(0)
+    body.push_u16_be(2)
+    body.push_u16_be(0x002F)
+    body.push_byte(1)
+    body.push_byte(0)
+
+    let msg = std.bytes.Bytes.new()
+    push_handshake(mut msg, HANDSHAKE_CLIENT_HELLO, body)
+
+    let .ClientHello(ch) = parse_handshake(msg)? else {
+        assert false
+        return
+    }
+    assert ch.legacy_version == .Tls10
+    assert ch.cipher_suites.len() == 1
+    assert ch.cipher_suites[0] == 0x002F
+    assert ch.extensions.raw_extension_ids.is_empty()
+}
+
+test "TLS 1.3 ServerHello and HelloRetryRequest detection" {
+    // Normal ServerHello
+    let sh_body = std.bytes.Bytes.new()
+    sh_body.push_u16_be(TLS_VERSION_1_2)
+    push_32_seq(mut sh_body, 0x50)
+    sh_body.push_byte(0)
+    sh_body.push_u16_be(0x1301)
+    sh_body.push_byte(0)
+
+    let sh_exts = std.bytes.Bytes.new()
+    push_ext(mut sh_exts, EXT_SUPPORTED_VERSIONS, b"\x03\x04")
+    push_ext(mut sh_exts, EXT_KEY_SHARE, b"\x00\x1D\x00\x02\xAA\xBB")
+    push_ext(mut sh_exts, EXT_PRE_SHARED_KEY, b"\x00\x00")
+    sh_body.push_u16_be(sh_exts.len().to_u16())
+    sh_body.push_bytes(sh_exts)
+
+    let sh_msg = std.bytes.Bytes.new()
+    push_handshake(mut sh_msg, HANDSHAKE_SERVER_HELLO, sh_body)
+
+    let .ServerHello(sh) = parse_handshake(sh_msg)? else {
+        assert false
+        return
+    }
+    assert sh.cipher_suite == 0x1301
+    assert sh.extensions.supported_versions.len() == 1
+    assert sh.extensions.supported_versions[0] == TLS_VERSION_1_3
+    assert sh.extensions.key_shares.len() == 1
+    assert sh.extensions.key_shares[0].key_exchange_len == 2
+    assert sh.extensions.psk_selected_identity == .Some(0)
+
+    // HelloRetryRequest (RFC 8446 sentinel random)
+    let hrr_body = std.bytes.Bytes.new()
+    hrr_body.push_u16_be(TLS_VERSION_1_2)
+    hrr_body.push_bytes(b"\xCF\x21\xAD\x74\xE5\x9A\x61\x11\xBE\x1D\x8C\x02\x1E\x65\xB8\x91\xC2\xA2\x11\x16\x7A\xBB\x8C\x5E\x07\x9E\x09\xE2\xC8\xA8\x33\x9C")
+    hrr_body.push_byte(0)
+    hrr_body.push_u16_be(0x1302)
+    hrr_body.push_byte(0)
+
+    let hrr_exts = std.bytes.Bytes.new()
+    push_ext(mut hrr_exts, EXT_SUPPORTED_VERSIONS, b"\x03\x04")
+    push_ext(mut hrr_exts, EXT_KEY_SHARE, b"\x00\x17")
+    hrr_body.push_u16_be(hrr_exts.len().to_u16())
+    hrr_body.push_bytes(hrr_exts)
+
+    let hrr_msg = std.bytes.Bytes.new()
+    push_handshake(mut hrr_msg, HANDSHAKE_SERVER_HELLO, hrr_body)
+
+    let .HelloRetryRequest(hrr) = parse_handshake(hrr_msg)? else {
+        assert false
+        return
+    }
+    assert hrr.cipher_suite == 0x1302
+    assert hrr.extensions.supported_versions[0] == TLS_VERSION_1_3
+    assert hrr.extensions.key_shares.len() == 1
+    assert hrr.extensions.key_shares[0].group == 0x0017
+    assert hrr.extensions.key_shares[0].key_exchange_len == 0
+}
+
+test "EncryptedExtensions parsing with empty SNI ack, ALPN, and ECH" {
+    let exts = std.bytes.Bytes.new()
+    push_ext(mut exts, EXT_SERVER_NAME, b"")
+    let alpn = std.bytes.Bytes.new()
+    alpn.push_u16_be(3)
+    alpn.push_byte(2)
+    alpn.push_str("h2")
+    push_ext(mut exts, EXT_ALPN, alpn)
+    push_ext(mut exts, EXT_ENCRYPTED_CLIENT_HELLO, b"\x01")
+
+    let ee_body = std.bytes.Bytes.new()
+    ee_body.push_u16_be(exts.len().to_u16())
+    ee_body.push_bytes(exts)
+
+    let ee_msg = std.bytes.Bytes.new()
+    push_handshake(mut ee_msg, HANDSHAKE_ENCRYPTED_EXTENSIONS, ee_body)
+
+    let .EncryptedExtensions(ee) = parse_handshake(ee_msg)? else {
+        assert false
+        return
+    }
+    assert ee.extensions.raw_extension_ids.len() == 3
+    assert ee.extensions.sni.is_empty()
+    assert ee.extensions.alpn.len() == 1
+    assert ee.extensions.alpn[0] == "h2"
+    assert ee.extensions.has_ech
+}
+
+test "handshake and extension malformed/truncated error handling" {
+    let .Err(e_short) = try { parse_handshake(b"\x01\x00\x00")? } else {
+        assert false
+        return
+    }
+    assert e_short == .Truncated { needed: 3, available: 2 }
+
+    // Odd SupportedGroups length
+    let bad_groups = std.bytes.Bytes.new()
+    push_ext(mut bad_groups, EXT_SUPPORTED_GROUPS, b"\x00\x03\x00\x1D\x00")
+    let .Err(e_odd_groups) = try { parse_extensions(bad_groups, .ClientHello)? } else {
+        assert false
+        return
+    }
+    assert e_odd_groups == .InvalidLength { context: 4, length: 3 }
+
+    // Zero-length ALPN protocol
+    let bad_alpn = std.bytes.Bytes.new()
+    push_ext(mut bad_alpn, EXT_ALPN, b"\x00\x01\x00")
+    let .Err(e_alpn) = try { parse_extensions(bad_alpn, .ClientHello)? } else {
+        assert false
+        return
+    }
+    assert e_alpn == .MalformedExtension { ext_type: EXT_ALPN }
+
+    // ClientHello with session_id_len > 32
+    let bad_sid = std.bytes.Bytes.new()
+    bad_sid.push_u16_be(TLS_VERSION_1_2)
+    push_32_seq(mut bad_sid, 0)
+    bad_sid.push_byte(33)
+    let .Err(e_sid) = try { parse_client_hello(bad_sid)? } else {
+        assert false
+        return
+    }
+    assert e_sid == .InvalidLength { context: 1, length: 33 }
+}
