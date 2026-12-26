@@ -1,0 +1,432 @@
+namespace wasmshark.pcapng
+
+const BLOCK_TYPE_SHB: u32 = 0x0a0d0d0a
+const BLOCK_TYPE_IDB: u32 = 0x00000001
+const BLOCK_TYPE_SPB: u32 = 0x00000003
+const BLOCK_TYPE_EPB: u32 = 0x00000006
+
+const BYTE_ORDER_MAGIC_LE: u32 = 0x1a2b3c4d
+const BYTE_ORDER_MAGIC_BE: u32 = 0x4d3c2b1a
+
+const MIN_BLOCK_LEN: u32 = 12
+const MIN_SHB_LEN: u32 = 28
+const MIN_IDB_LEN: u32 = 20
+const MIN_SPB_LEN: u32 = 16
+const MIN_EPB_LEN: u32 = 32
+
+const OPT_ENDOFOPT: u16 = 0
+const OPT_IF_TSRESOL: u16 = 9
+
+const DEFAULT_DECIMAL_EXP: u8 = 6
+const MAX_DECIMAL_EXP: u8 = 19
+const MAX_BINARY_EXP: u8 = 63
+
+const NSEC_PER_SEC: u64 = 1_000_000_000
+const MAX_U32_U64: u64 = 4_294_967_295
+
+@derive(Copy, Eq, Show)
+priv struct TsResol {
+    pub is_binary: bool
+    pub exponent: u8
+}
+
+@derive(Copy, Eq, Show)
+priv struct InterfaceDesc {
+    pub link_type: u16
+    pub snaplen: u32
+    pub ts_resol: TsResol
+}
+
+priv fn read_u16(data: [u8], offset: u64, is_le: bool) -> Option<u16> {
+    if is_le {
+        wasmshark.types.read_u16_le(data, offset)
+    } else {
+        wasmshark.types.read_u16_be(data, offset)
+    }
+}
+
+priv fn read_u32(data: [u8], offset: u64, is_le: bool) -> Option<u32> {
+    if is_le {
+        wasmshark.types.read_u32_le(data, offset)
+    } else {
+        wasmshark.types.read_u32_be(data, offset)
+    }
+}
+
+priv fn pad4(n: u64) -> u64 {
+    let rem: u64 = n & 3
+    if rem == 0 {
+        n
+    } else {
+        n + (4 - rem)
+    }
+}
+
+priv fn pow10_u64(exp: u8) -> u64 {
+    let acc: u64 = 1
+    let i: u8 = 0
+    while i < exp {
+        acc = acc * 10
+        i += 1
+    }
+    acc
+}
+
+/// Converts a 64-bit `.pcapng` tick counter into `(ts_sec, ts_nsec)` using
+/// bounded, overflow-free `u64` arithmetic for both decimal (`10^-n`, `n <= 19`)
+/// and binary (`2^-n`, `n <= 63`) timestamp resolutions.
+priv fn decode_timestamp(ticks: u64, resol: TsResol) -> (u64, u32) {
+    let exp: u8 = resol.exponent
+    if !resol.is_binary {
+        if exp == 0 {
+            return (ticks, 0)
+        }
+        let denom: u64 = pow10_u64(exp)
+        let sec: u64 = ticks / denom
+        let rem: u64 = ticks % denom
+        let nsec_u64: u64 = if exp <= 9 {
+            rem * pow10_u64(9 - exp)
+        } else {
+            rem / pow10_u64(exp - 9)
+        }
+        let clamped: u64 = if nsec_u64 >= NSEC_PER_SEC { NSEC_PER_SEC - 1 } else { nsec_u64 }
+        return (sec, clamped.to_u32())
+    }
+
+    if exp == 0 {
+        return (ticks, 0)
+    }
+    let shift: u64 = exp.to_u64()
+    let sec: u64 = ticks >> shift
+    let mask: u64 = (1 << shift) - 1
+    let rem: u64 = ticks & mask
+    let nsec_u64: u64 = if exp <= 34 {
+        (rem * NSEC_PER_SEC) >> shift
+    } else {
+        // Exact 128-bit identity: floor((rem * 10^9) / 2^exp) == ((hi * 10^9 + ((lo * 10^9) >> k)) >> 32)
+        // where k = exp - 32 (3..=31), hi < 2^32, and lo < 2^k <= 2^31.
+        let k: u64 = shift - 32
+        let hi: u64 = rem >> k
+        let lo: u64 = rem & ((1 << k) - 1)
+        let q_k: u64 = (hi * NSEC_PER_SEC) + ((lo * NSEC_PER_SEC) >> k)
+        q_k >> 32
+    }
+    let clamped: u64 = if nsec_u64 >= NSEC_PER_SEC { NSEC_PER_SEC - 1 } else { nsec_u64 }
+    (sec, clamped.to_u32())
+}
+
+priv fn parse_idb_tsresol(data: [u8], opt_start: u64, opt_end: u64, is_le: bool) -> Result<TsResol, wasmshark.types.ParseError> {
+    let resol: TsResol = TsResol {
+        is_binary: false,
+        exponent: DEFAULT_DECIMAL_EXP,
+    }
+    let pos: u64 = opt_start
+    while pos < opt_end {
+        let rem: u64 = opt_end - pos
+        if rem < 4 {
+            return .Err(.CorruptHeader)
+        }
+        let .Some(opt_code) = read_u16(data, pos, is_le) else {
+            return .Err(.CorruptHeader)
+        }
+        let .Some(opt_len) = read_u16(data, pos + 2, is_le) else {
+            return .Err(.CorruptHeader)
+        }
+        if opt_code == OPT_ENDOFOPT {
+            if opt_len != 0 {
+                return .Err(.CorruptHeader)
+            }
+            break
+        }
+        let padded_len: u64 = pad4(opt_len.to_u64())
+        if padded_len > rem - 4 {
+            return .Err(.CorruptHeader)
+        }
+        if opt_code == OPT_IF_TSRESOL {
+            if opt_len != 1 {
+                return .Err(.InvalidTimestamp)
+            }
+            let raw: u8 = data[pos + 4]
+            let is_bin: bool = (raw & 0x80) != 0
+            let exp: u8 = raw & 0x7f
+            if is_bin {
+                if exp > MAX_BINARY_EXP {
+                    return .Err(.InvalidTimestamp)
+                }
+            } else {
+                if exp > MAX_DECIMAL_EXP {
+                    return .Err(.InvalidTimestamp)
+                }
+            }
+            resol = TsResol {
+                is_binary: is_bin,
+                exponent: exp,
+            }
+        }
+        pos = pos + 4 + padded_len
+    }
+    .Ok(resol)
+}
+
+/// Parses a `.pcapng` byte buffer into a `CaptureIndex`, supporting multi-section
+/// captures (LE and BE SHBs), per-section `Vec` interface tables with `if_tsresol`
+/// decoding, Enhanced and Simple Packet Blocks, strict 4-byte aligned block
+/// framing, safe unknown-block skipping, and graceful trailing truncation.
+pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshark.types.ParseError> {
+    if data.len() < MIN_BLOCK_LEN.to_u64() {
+        return .Err(.TooShort)
+    }
+    let .Some(first_type) = wasmshark.types.read_u32_le(data, 0) else {
+        return .Err(.TooShort)
+    }
+    if first_type != BLOCK_TYPE_SHB {
+        return .Err(.InvalidMagic)
+    }
+
+    let packets: Vec<wasmshark.types.PacketMeta> = []
+    let interfaces: Vec<InterfaceDesc> = []
+    let has_section: bool = false
+    let section_le: bool = true
+    let primary_link_type: u32 = 0
+    let has_primary_link_type: bool = false
+    let offset: u64 = 0
+    let index: u32 = 0
+    let truncated: bool = false
+
+    while offset < data.len() {
+        let rem: u64 = data.len() - offset
+        if rem < MIN_BLOCK_LEN.to_u64() {
+            if !has_section {
+                return .Err(.TooShort)
+            }
+            truncated = true
+            break
+        }
+
+        let .Some(raw_type_le) = wasmshark.types.read_u32_le(data, offset) else {
+            truncated = true
+            break
+        }
+
+        if raw_type_le == BLOCK_TYPE_SHB {
+            let .Some(bom_le) = wasmshark.types.read_u32_le(data, offset + 8) else {
+                if !has_section {
+                    return .Err(.TooShort)
+                }
+                truncated = true
+                break
+            }
+            let next_le: bool = if bom_le == BYTE_ORDER_MAGIC_LE {
+                true
+            } else if bom_le == BYTE_ORDER_MAGIC_BE {
+                false
+            } else {
+                return .Err(.InvalidMagic)
+            }
+
+            let .Some(shb_total_len) = read_u32(data, offset + 4, next_le) else {
+                return .Err(.TooShort)
+            }
+            if shb_total_len < MIN_SHB_LEN || (shb_total_len & 3) != 0 {
+                return .Err(.CorruptHeader)
+            }
+            let shb_len_u64: u64 = shb_total_len.to_u64()
+            if shb_len_u64 > rem {
+                if !has_section {
+                    return .Err(.TooShort)
+                }
+                truncated = true
+                break
+            }
+
+            let .Some(trailing_shb_len) = read_u32(data, offset + shb_len_u64 - 4, next_le) else {
+                return .Err(.CorruptHeader)
+            }
+            if trailing_shb_len != shb_total_len {
+                return .Err(.CorruptHeader)
+            }
+
+            let .Some(ver_major) = read_u16(data, offset + 12, next_le) else {
+                return .Err(.CorruptHeader)
+            }
+            let .Some(_ver_minor) = read_u16(data, offset + 14, next_le) else {
+                return .Err(.CorruptHeader)
+            }
+            if ver_major != 1 {
+                return .Err(.UnsupportedVersion)
+            }
+
+            section_le = next_le
+            has_section = true
+            interfaces = []
+            offset = offset + shb_len_u64
+            continue
+        }
+
+        if !has_section {
+            return .Err(.InvalidMagic)
+        }
+
+        let .Some(block_type) = read_u32(data, offset, section_le) else {
+            truncated = true
+            break
+        }
+        let .Some(block_total_len) = read_u32(data, offset + 4, section_le) else {
+            truncated = true
+            break
+        }
+        if block_total_len < MIN_BLOCK_LEN || (block_total_len & 3) != 0 {
+            return .Err(.CorruptHeader)
+        }
+        if block_type == BLOCK_TYPE_IDB && block_total_len < MIN_IDB_LEN {
+            return .Err(.CorruptHeader)
+        }
+        if block_type == BLOCK_TYPE_EPB && block_total_len < MIN_EPB_LEN {
+            return .Err(.CorruptHeader)
+        }
+        if block_type == BLOCK_TYPE_SPB && block_total_len < MIN_SPB_LEN {
+            return .Err(.CorruptHeader)
+        }
+
+        let block_len_u64: u64 = block_total_len.to_u64()
+        if block_len_u64 > rem {
+            truncated = true
+            break
+        }
+
+        let .Some(trailing_len) = read_u32(data, offset + block_len_u64 - 4, section_le) else {
+            return .Err(.CorruptHeader)
+        }
+        if trailing_len != block_total_len {
+            return .Err(.CorruptHeader)
+        }
+
+        if block_type == BLOCK_TYPE_IDB {
+            let .Some(link_type) = read_u16(data, offset + 8, section_le) else {
+                return .Err(.CorruptHeader)
+            }
+            let .Some(snaplen) = read_u32(data, offset + 12, section_le) else {
+                return .Err(.CorruptHeader)
+            }
+            let opt_start: u64 = offset + 16
+            let opt_end: u64 = offset + block_len_u64 - 4
+            let ts_resol: TsResol = match parse_idb_tsresol(data, opt_start, opt_end, section_le) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            interfaces.push(InterfaceDesc {
+                link_type: link_type,
+                snaplen: snaplen,
+                ts_resol: ts_resol,
+            })
+            if !has_primary_link_type {
+                primary_link_type = link_type.to_u32()
+                has_primary_link_type = true
+            }
+        } else if block_type == BLOCK_TYPE_EPB {
+            let .Some(interface_id) = read_u32(data, offset + 8, section_le) else {
+                return .Err(.CorruptHeader)
+            }
+            let iface_idx: u64 = interface_id.to_u64()
+            if iface_idx >= interfaces.len() {
+                return .Err(.CorruptHeader)
+            }
+            let .Some(ts_high) = read_u32(data, offset + 12, section_le) else {
+                return .Err(.CorruptHeader)
+            }
+            let .Some(ts_low) = read_u32(data, offset + 16, section_le) else {
+                return .Err(.CorruptHeader)
+            }
+            let .Some(cap_len) = read_u32(data, offset + 20, section_le) else {
+                return .Err(.CorruptHeader)
+            }
+            let .Some(orig_len) = read_u32(data, offset + 24, section_le) else {
+                return .Err(.CorruptHeader)
+            }
+
+            let padded_cap: u64 = pad4(cap_len.to_u64())
+            let avail_body: u64 = block_len_u64 - MIN_EPB_LEN.to_u64()
+            if padded_cap > avail_body {
+                return .Err(.CorruptHeader)
+            }
+
+            let data_offset_u64: u64 = offset + 28
+            if data_offset_u64 > MAX_U32_U64 {
+                truncated = true
+                break
+            }
+
+            let iface: InterfaceDesc = interfaces[iface_idx]
+            let raw_ticks: u64 = (ts_high.to_u64() << 32) | ts_low.to_u64()
+            let (ts_sec, ts_nsec) = decode_timestamp(raw_ticks, iface.ts_resol)
+
+            packets.push(wasmshark.types.PacketMeta {
+                index: index,
+                ts_sec: ts_sec,
+                ts_nsec: ts_nsec,
+                cap_len: cap_len,
+                orig_len: orig_len,
+                data_offset: data_offset_u64.to_u32(),
+                link_type: iface.link_type.to_u32(),
+                interface_id: interface_id,
+            })
+            if index == 4_294_967_295 {
+                if offset + block_len_u64 < data.len() {
+                    truncated = true
+                }
+                break
+            }
+            index += 1
+        } else if block_type == BLOCK_TYPE_SPB {
+            if interfaces.len() == 0 {
+                return .Err(.CorruptHeader)
+            }
+            let .Some(orig_len) = read_u32(data, offset + 8, section_le) else {
+                return .Err(.CorruptHeader)
+            }
+            let iface0: InterfaceDesc = interfaces[0]
+            let cap_len: u32 = if iface0.snaplen > 0 && iface0.snaplen < orig_len {
+                iface0.snaplen
+            } else {
+                orig_len
+            }
+            let avail_body: u64 = block_len_u64 - MIN_SPB_LEN.to_u64()
+            if pad4(cap_len.to_u64()) > avail_body {
+                return .Err(.CorruptHeader)
+            }
+
+            let data_offset_u64: u64 = offset + 12
+            if data_offset_u64 > MAX_U32_U64 {
+                truncated = true
+                break
+            }
+
+            packets.push(wasmshark.types.PacketMeta {
+                index: index,
+                ts_sec: 0,
+                ts_nsec: 0,
+                cap_len: cap_len,
+                orig_len: orig_len,
+                data_offset: data_offset_u64.to_u32(),
+                link_type: iface0.link_type.to_u32(),
+                interface_id: 0,
+            })
+            if index == 4_294_967_295 {
+                if offset + block_len_u64 < data.len() {
+                    truncated = true
+                }
+                break
+            }
+            index += 1
+        }
+
+        offset = offset + block_len_u64
+    }
+
+    .Ok(wasmshark.types.CaptureIndex {
+        format: .PcapNg,
+        link_type: primary_link_type,
+        packets: packets,
+        truncated: truncated,
+    })
+}
