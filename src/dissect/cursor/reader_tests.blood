@@ -1,0 +1,205 @@
+namespace wasmshark.dissect.cursor
+
+test "ByteReader integer reads BE and LE" {
+    let data: [u8; 16] = [
+        0x12,
+        0x34, 0x56,
+        0x78, 0x9a,
+        0x01, 0x02, 0x03, 0x04,
+        0x05, 0x06, 0x07, 0x08,
+        0x11, 0x22, 0x33,
+    ]
+    let r = ByteReader.new(data)
+    assert r.pos() == 0
+    assert r.remaining() == 16
+    assert !r.is_empty()
+
+    let .Ok(p) = try { r.peek_u8()? } else {
+        assert false
+        return
+    }
+    assert p == 0x12
+    assert r.pos() == 0
+
+    let .Ok(v_u8) = try { r.read_u8()? } else {
+        assert false
+        return
+    }
+    assert v_u8 == 0x12
+
+    let .Ok(v_u16_be) = try { r.read_u16_be()? } else {
+        assert false
+        return
+    }
+    assert v_u16_be == 0x3456
+
+    let .Ok(v_u16_le) = try { r.read_u16_le()? } else {
+        assert false
+        return
+    }
+    assert v_u16_le == 0x9a78
+
+    let .Ok(v_u32_be) = try { r.read_u32_be()? } else {
+        assert false
+        return
+    }
+    assert v_u32_be == 0x01020304
+
+    let .Ok(v_u32_le) = try { r.read_u32_le()? } else {
+        assert false
+        return
+    }
+    assert v_u32_le == 0x08070605
+
+    assert r.pos() == 13
+    assert r.remaining() == 3
+}
+
+test "ByteReader u64 BE and LE" {
+    let data: [u8; 16] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+    ]
+    let r = ByteReader.new(data)
+    let .Ok(be) = try { r.read_u64_be()? } else {
+        assert false
+        return
+    }
+    assert be == 0x0102030405060708
+
+    let .Ok(le) = try { r.read_u64_le()? } else {
+        assert false
+        return
+    }
+    assert le == 0x8070605040302010
+    assert r.is_empty()
+}
+
+test "ByteReader truncation preserves cursor position" {
+    let data: [u8; 3] = [0xaa, 0xbb, 0xcc]
+    let r = ByteReader.new(data)
+
+    let .Err(e1) = try { r.read_u32_be()? } else {
+        assert false
+        return
+    }
+    assert e1 == .Truncated { needed: 4, available: 3 }
+    assert r.pos() == 0
+    assert r.remaining() == 3
+
+    let .Err(e2) = try { r.read_u64_le()? } else {
+        assert false
+        return
+    }
+    assert e2 == .Truncated { needed: 8, available: 3 }
+    assert r.pos() == 0
+
+    let .Err(e3) = try { r.read_bytes(4)? } else {
+        assert false
+        return
+    }
+    assert e3 == .Truncated { needed: 4, available: 3 }
+
+    let .Err(e4) = try { r.skip(10)? } else {
+        assert false
+        return
+    }
+    assert e4 == .Truncated { needed: 10, available: 3 }
+}
+
+test "ByteReader empty buffer and EOF behavior" {
+    let r = ByteReader.new(b"")
+    assert r.is_empty()
+    assert r.remaining() == 0
+
+    let .Err(e_peek) = try { r.peek_u8()? } else {
+        assert false
+        return
+    }
+    assert e_peek == .Truncated { needed: 1, available: 0 }
+
+    let .Err(e_u8) = try { r.read_u8()? } else {
+        assert false
+        return
+    }
+    assert e_u8 == .Truncated { needed: 1, available: 0 }
+
+    // Zero-length read/skip succeeds at EOF.
+    let .Ok(empty_slice) = try { r.read_bytes(0)? } else {
+        assert false
+        return
+    }
+    assert empty_slice.len() == 0
+
+    let .Ok(_) = try { r.skip(0)? } else {
+        assert false
+        return
+    }
+}
+
+test "ByteReader sub_reader, sub_reader_clamped, seek, and checked arithmetic" {
+    let data: [u8; 6] = [10, 20, 30, 40, 50, 60]
+    let r = ByteReader.new(data)
+    let .Ok(_) = try { r.skip(1)? } else {
+        assert false
+        return
+    }
+    let .Ok(sub) = try { r.sub_reader(3)? } else {
+        assert false
+        return
+    }
+    assert sub.remaining() == 3
+
+    let .Ok(v) = try { sub.read_u16_be()? } else {
+        assert false
+        return
+    }
+    assert v == (20 << 8) | 30
+
+    assert r.pos() == 4
+    assert r.remaining() == 2
+
+    let clamped = r.sub_reader_clamped(100)
+    assert clamped.remaining() == 2
+    assert r.is_empty()
+
+    let .Err(seek_err) = try { r.seek(7)? } else {
+        assert false
+        return
+    }
+    assert seek_err == .InvalidOffset
+
+    let .Ok(_) = try { r.seek(2)? } else {
+        assert false
+        return
+    }
+    assert r.pos() == 2
+
+    let .Err(add_err) = try { checked_add_u64(std.u64.MAX, 1)? } else {
+        assert false
+        return
+    }
+    assert add_err == .Overflow
+
+    let .Err(sub_err) = try { checked_sub_u64(3, 4)? } else {
+        assert false
+        return
+    }
+    assert sub_err == .Overflow
+}
+
+test "ByteReader fuzz: arbitrary lengths never panic on max-sized reads" {
+    // Exercise 0..=16 byte buffers and huge length requests.
+    let buf = std.bytes.Bytes.new()
+    for len in 0..=16 {
+        let r = ByteReader.new(buf.view_of())
+        let _ = try { r.read_u8()? }
+        let _ = try { r.read_u16_be()? }
+        let _ = try { r.read_u32_le()? }
+        let _ = try { r.read_u64_be()? }
+        let _ = try { r.read_bytes(std.u64.MAX)? }
+        let _ = try { r.skip(std.u64.MAX)? }
+        let _ = r.sub_reader_clamped(std.u64.MAX)
+        buf.push_byte(len.to_u8())
+    }
+}
