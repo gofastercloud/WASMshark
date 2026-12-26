@@ -11,6 +11,7 @@ import {
   dissectCaptureWithAbi,
   parseCaptureWithAbi,
   serializeError,
+  sliceFrameBytes,
   validateWasmExports,
   WasmAbiError,
   type WasmAbiExports,
@@ -188,38 +189,55 @@ function readPcapngBlockLen(
   return blockLen;
 }
 
-function planPcapngChunks(
-  input: Uint8Array,
+function readPcapngSectionPreambleEnd(
   view: DataView,
-  maxChunkBytes: number,
-): CaptureChunkPlan[] {
-  let littleEndian = detectPcapngEndianness(view, 0);
-  const shbLen = readPcapngBlockLen(view, 0, littleEndian, input.byteLength);
+  sectionOffset: number,
+  totalBytes: number,
+): { littleEndian: boolean; preambleEnd: number } {
+  const littleEndian = detectPcapngEndianness(view, sectionOffset);
+  const shbLen = readPcapngBlockLen(
+    view,
+    sectionOffset,
+    littleEndian,
+    totalBytes,
+  );
 
-  let preambleEnd = shbLen;
-  while (preambleEnd < input.byteLength) {
-    if (preambleEnd + PCAPNG_MIN_BLOCK_LEN > input.byteLength) {
+  let preambleEnd = sectionOffset + shbLen;
+  while (preambleEnd < totalBytes) {
+    if (preambleEnd + PCAPNG_MIN_BLOCK_LEN > totalBytes) {
       throw new WasmAbiError(
         'CORRUPT_HEADER',
         'Truncated PCAPNG block after SHB',
         ABI_STATUS.CORRUPT_HEADER,
       );
     }
-    const nextType = view.getUint32(preambleEnd, littleEndian);
-    if (nextType !== PCAPNG_IDB_TYPE) {
+    if (view.getUint32(preambleEnd, littleEndian) !== PCAPNG_IDB_TYPE) {
       break;
     }
-    const idbLen = readPcapngBlockLen(
+    preambleEnd += readPcapngBlockLen(
       view,
       preambleEnd,
       littleEndian,
-      input.byteLength,
+      totalBytes,
     );
-    preambleEnd += idbLen;
   }
 
-  let preamble = input.subarray(0, preambleEnd);
-  let pos = preambleEnd;
+  return { littleEndian, preambleEnd };
+}
+
+function planPcapngChunks(
+  input: Uint8Array,
+  view: DataView,
+  maxChunkBytes: number,
+): CaptureChunkPlan[] {
+  const initialSection = readPcapngSectionPreambleEnd(
+    view,
+    0,
+    input.byteLength,
+  );
+  let littleEndian = initialSection.littleEndian;
+  let preamble = input.subarray(0, initialSection.preambleEnd);
+  let pos = initialSection.preambleEnd;
   let chunkStart = pos;
   const chunks: CaptureChunkPlan[] = [];
 
@@ -236,34 +254,14 @@ function planPcapngChunks(
       if (pos > chunkStart) {
         chunks.push({ preamble, dataStart: chunkStart, dataEnd: pos });
       }
-      littleEndian = detectPcapngEndianness(view, pos);
-      const newShbLen = readPcapngBlockLen(
+      const nextSection = readPcapngSectionPreambleEnd(
         view,
         pos,
-        littleEndian,
         input.byteLength,
       );
-      let newPreambleEnd = pos + newShbLen;
-      while (newPreambleEnd < input.byteLength) {
-        if (newPreambleEnd + PCAPNG_MIN_BLOCK_LEN > input.byteLength) {
-          throw new WasmAbiError(
-            'CORRUPT_HEADER',
-            'Truncated PCAPNG block after SHB',
-            ABI_STATUS.CORRUPT_HEADER,
-          );
-        }
-        if (view.getUint32(newPreambleEnd, littleEndian) !== PCAPNG_IDB_TYPE) {
-          break;
-        }
-        newPreambleEnd += readPcapngBlockLen(
-          view,
-          newPreambleEnd,
-          littleEndian,
-          input.byteLength,
-        );
-      }
-      preamble = input.subarray(pos, newPreambleEnd);
-      pos = newPreambleEnd;
+      littleEndian = nextSection.littleEndian;
+      preamble = input.subarray(pos, nextSection.preambleEnd);
+      pos = nextSection.preambleEnd;
       chunkStart = pos;
       continue;
     }
@@ -287,20 +285,6 @@ function planPcapngChunks(
     chunks.push({ preamble, dataStart: chunkStart, dataEnd: pos });
   }
   return chunks;
-}
-
-function sliceOriginalFrameBytes(
-  input: Uint8Array,
-  origOffset: number,
-  capLen: number,
-): Uint8Array {
-  if (!Number.isFinite(origOffset) || !Number.isFinite(capLen)) {
-    return new Uint8Array(0);
-  }
-  const start = Math.max(0, Math.min(input.byteLength, Math.trunc(origOffset)));
-  const safeCapLen = Math.max(0, Math.trunc(capLen));
-  const end = Math.max(start, Math.min(input.byteLength, start + safeCapLen));
-  return input.subarray(start, end);
 }
 
 /**
@@ -397,7 +381,7 @@ export function dissectCaptureChunked(
       mergedPackets.push({
         ...pkt,
         meta: remappedMeta,
-        bytes: sliceOriginalFrameBytes(input, origDataOffset, pkt.meta.capLen),
+        bytes: sliceFrameBytes(input, origDataOffset, pkt.meta.capLen),
         flow: pkt.flow
           ? {
               ...pkt.flow,

@@ -499,6 +499,91 @@ describe('WasmWorkerClient.dissectCapture & worker handler', () => {
     expect(mergedNg.packets[0]!.bytes.buffer).toBe(ngBuf.buffer);
     expect(mergedNg.packets[1]!.bytes.buffer).toBe(ngBuf.buffer);
 
+    // Multi-section PCAPNG: Section 1 (LE: SHB+IDB+EPB) + Section 2 (BE: SHB+IDB+EPB)
+    const multiNgBuf = new Uint8Array(160);
+    const multiView = new DataView(multiNgBuf.buffer);
+    const writeSection = (
+      offset: number,
+      le: boolean,
+      fillByte: number,
+    ): void => {
+      multiView.setUint32(offset, 0x0a0d0d0a, false); // SHB
+      multiView.setUint32(offset + 4, 28, le);
+      multiView.setUint32(offset + 8, 0x1a2b3c4d, le);
+      multiView.setUint32(offset + 24, 28, le);
+      multiView.setUint32(offset + 28, 0x00000001, le); // IDB
+      multiView.setUint32(offset + 32, 20, le);
+      multiView.setUint32(offset + 44, 20, le);
+      const epb = offset + 48;
+      multiView.setUint32(epb, 0x00000006, le); // EPB
+      multiView.setUint32(epb + 4, 32, le);
+      multiView.setUint32(epb + 20, 4, le);
+      multiNgBuf.fill(fillByte, epb + 24, epb + 28);
+      multiView.setUint32(epb + 28, 32, le);
+    };
+    writeSection(0, true, 0xb1);
+    writeSection(80, false, 0xb2);
+
+    const { exports: multiNgAbi } = createMockDissectAbi({
+      onDissect: (mem, ptr, len, alloc) => {
+        const chunk = new Uint8Array(mem.buffer, ptr, len);
+        const cv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        const le = cv.getUint32(8, true) === 0x1a2b3c4d;
+        const packets = [];
+        let pos = 48; // after SHB(28)+IDB(20)
+        let idx = 0;
+        while (pos < chunk.byteLength) {
+          const bLen = cv.getUint32(pos + 4, le);
+          packets.push({
+            index: idx,
+            ts_sec: 1700000000 + idx,
+            ts_nsec: 0,
+            cap_len: 4,
+            orig_len: 4,
+            data_offset: pos + 24,
+            link_type: 1,
+            interface_id: 0,
+            link: null,
+            network: null,
+            transport: null,
+            app: null,
+            flow: null,
+            tls: null,
+            diagnostics: [],
+          });
+          idx += 1;
+          pos += bLen;
+        }
+        const { resPtr, resLen } = writeUtf8Result(
+          mem,
+          alloc,
+          JSON.stringify({
+            status: ABI_STATUS.OK,
+            format: 'pcapng',
+            truncated: false,
+            packet_count: packets.length,
+            packets,
+            sessions: [],
+          }),
+        );
+        return { status: ABI_STATUS.OK, resPtr, resLen };
+      },
+    });
+
+    const multiMergedNg = dissectCaptureChunked(multiNgAbi, multiNgBuf, 100);
+    expect(multiMergedNg.packets).toHaveLength(2);
+    expect(multiMergedNg.packets.map((p) => p.meta.dataOffset)).toEqual([
+      72, 152,
+    ]);
+    expect(Array.from(multiMergedNg.packets[0]!.bytes)).toEqual([
+      0xb1, 0xb1, 0xb1, 0xb1,
+    ]);
+    expect(Array.from(multiMergedNg.packets[1]!.bytes)).toEqual([
+      0xb2, 0xb2, 0xb2, 0xb2,
+    ]);
+    expect(multiMergedNg.packets[0]!.bytes.buffer).toBe(multiNgBuf.buffer);
+    expect(multiMergedNg.packets[1]!.bytes.buffer).toBe(multiNgBuf.buffer);
+
     // Malformed PCAPNG block length (< 12) throws CORRUPT_HEADER without looping
     const badNg = ngBuf.slice();
     new DataView(badNg.buffer).setUint32(48 + 4, 8, true);

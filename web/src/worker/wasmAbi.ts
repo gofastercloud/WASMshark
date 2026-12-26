@@ -561,7 +561,8 @@ function normalizeCaptureFormat(format: unknown): CaptureFormat {
   return 'unknown';
 }
 
-function sliceFrameBytes(
+/** Returns a bounds-clamped zero-copy frame slice, or an empty view for non-finite bounds. */
+export function sliceFrameBytes(
   input: Uint8Array,
   dataOffset: number,
   capLen: number,
