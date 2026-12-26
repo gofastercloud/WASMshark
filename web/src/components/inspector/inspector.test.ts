@@ -438,6 +438,79 @@ describe('PacketTable', () => {
 
     table.dispose();
   });
+
+  it('emits protocol, zebra, anomaly, and muted cell classes on rows', () => {
+    const { doc, container } = createMockEnv();
+    const rows: PacketRow[] = [
+      {
+        index: 0,
+        timestampSec: 0.001,
+        srcIp: '10.0.0.1',
+        dstIp: '1.1.1.1',
+        protocol: 'TLS',
+        length: 120,
+        info: 'ClientHello',
+        tlsPosture: 'legacy',
+      },
+      {
+        index: 1,
+        timestampSec: 0.002,
+        srcIp: '10.0.0.1',
+        dstIp: '8.8.8.8',
+        protocol: 'DNS',
+        length: 72,
+        info: 'Standard query response NXDOMAIN',
+      },
+      {
+        index: 2,
+        timestampSec: 0.003,
+        srcIp: '10.0.0.1',
+        dstIp: '10.0.0.2',
+        protocol: 'TCP',
+        length: 54,
+        info: '[RST, ACK] Seq=1 Ack=1',
+      },
+      {
+        index: 3,
+        timestampSec: 0.004,
+        srcIp: '10.0.0.1',
+        dstIp: '10.0.0.2',
+        protocol: 'HTTP',
+        length: 256,
+        info: 'GET /index.html HTTP/1.1',
+        asnLabel: 'AS15169 Google',
+      },
+    ];
+
+    const table = createPacketTable(container as unknown as HTMLElement, {
+      doc,
+      rows,
+      rowHeight: 28,
+      viewportHeight: 280,
+    });
+
+    const root = table.root as unknown as MockElement;
+    const renderedRows = root.querySelectorAll('.packet-row');
+    expect(renderedRows).toHaveLength(4);
+
+    expect(renderedRows[0]!.classList.contains('packet-row--even')).toBe(true);
+    expect(renderedRows[0]!.classList.contains('packet-row--proto-tls')).toBe(true);
+    expect(renderedRows[0]!.classList.contains('packet-row--anomaly')).toBe(true);
+    expect(renderedRows[0]!.querySelector('.packet-cell--asn')!.classList.contains('packet-cell--muted')).toBe(true);
+
+    expect(renderedRows[1]!.classList.contains('packet-row--odd')).toBe(true);
+    expect(renderedRows[1]!.classList.contains('packet-row--proto-dns')).toBe(true);
+    expect(renderedRows[1]!.classList.contains('packet-row--anomaly')).toBe(true);
+    expect(renderedRows[1]!.querySelector('.packet-cell--posture')!.classList.contains('packet-cell--muted')).toBe(true);
+
+    expect(renderedRows[2]!.classList.contains('packet-row--proto-tcp')).toBe(true);
+    expect(renderedRows[2]!.classList.contains('packet-row--anomaly')).toBe(true);
+
+    expect(renderedRows[3]!.classList.contains('packet-row--proto-http')).toBe(true);
+    expect(renderedRows[3]!.classList.contains('packet-row--anomaly')).toBe(false);
+
+    table.dispose();
+  });
 });
 
 describe('DissectionTree & HexViewer synchronization', () => {
@@ -616,6 +689,126 @@ describe('DissectionTree & HexViewer synchronization', () => {
     expect(jumpedByte.classList.contains('is-highlighted')).toBe(true);
     jumpedByte.click();
     expect(onByteClick).toHaveBeenCalledWith(32_003, null);
+
+    hex.dispose();
+  });
+
+  it('renders DissectionTree Expand/Collapse All header and normalised data-layer attributes', () => {
+    const { doc, container } = createMockEnv();
+    const nestedNodes: readonly DissectionNode[] = [
+      {
+        id: 'frame-0',
+        layer: 'frame',
+        label: 'Frame 1',
+        offset: 0,
+        length: 64,
+        children: [
+          {
+            id: 'net-ip',
+            layer: 'network',
+            label: 'IPv4',
+            offset: 14,
+            length: 20,
+            children: [
+              {
+                id: 'tls-rec',
+                layer: 'TLS',
+                label: 'TLS Record',
+                offset: 34,
+                length: 30,
+              },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'l2-node',
+        layer: 'L2',
+        label: 'Ethernet II',
+        offset: 0,
+        length: 14,
+      },
+    ];
+
+    const tree = createDissectionTree(container as unknown as HTMLElement, {
+      doc,
+      nodes: nestedNodes,
+    });
+
+    const root = tree.root as unknown as MockElement;
+    expect(root.querySelector('.dissection-tree-title')!.textContent).toBe('Packet Details');
+
+    const expandAllBtn = root.querySelector('.dissection-tree-btn--expand')!;
+    const collapseAllBtn = root.querySelector('.dissection-tree-btn--collapse')!;
+
+    // Initially top-level is expanded, grandchild is collapsed
+    expect(tree.isExpanded('frame-0')).toBe(true);
+    expect(tree.isExpanded('net-ip')).toBe(false);
+
+    // Expand All reveals nested grandchild and exposes normalised data-layer
+    expandAllBtn.click();
+    expect(tree.isExpanded('net-ip')).toBe(true);
+    const badges = root.querySelectorAll('.dissection-layer-badge');
+    expect(badges.map((b) => b.dataset.layer)).toEqual([
+      'frame',
+      'network',
+      'tls',
+      'l2',
+    ]);
+
+    // Collapse All collapses all expandable nodes
+    collapseAllBtn.click();
+    expect(tree.isExpanded('frame-0')).toBe(false);
+    expect(tree.isExpanded('net-ip')).toBe(false);
+    expect(
+      root
+        .querySelectorAll('.dissection-node')
+        .find((el) => el.dataset.nodeId === 'net-ip'),
+    ).toBeUndefined();
+
+    tree.dispose();
+  });
+
+  it('renders HexViewer ruler header and byte-class modifiers for zero, printable, and control bytes', () => {
+    const { doc, container } = createMockEnv();
+    const bytes = new Uint8Array(16);
+    bytes[0] = 0x00; // zero
+    bytes[1] = 0x41; // printable 'A'
+    bytes[2] = 0x0a; // control '\n'
+    bytes[3] = 0xff; // control/non-ascii
+
+    const hex = createHexViewer(container as unknown as HTMLElement, {
+      doc,
+      bytes,
+      bytesPerRow: 16,
+      rowHeight: 22,
+      viewportHeight: 88,
+    });
+
+    const root = hex.root as unknown as MockElement;
+    const ruler = root.querySelector('.hex-ruler')!;
+    expect(ruler.querySelector('.hex-ruler-offset')!.textContent).toBe('OFFSET');
+    expect(ruler.querySelector('.hex-ruler-ascii')!.textContent).toBe('ASCII');
+
+    const rulerBytes = ruler.querySelectorAll('.hex-ruler-byte');
+    expect(rulerBytes).toHaveLength(16);
+    expect(rulerBytes[0]!.textContent).toBe('00');
+    expect(rulerBytes[8]!.classList.contains('hex-byte--mid-gap')).toBe(true);
+    expect(rulerBytes[15]!.textContent).toBe('0F');
+
+    const firstRow = root.querySelector('.hex-row')!;
+    expect(firstRow.classList.contains('hex-row--even')).toBe(true);
+
+    const rowHexBytes = firstRow.querySelectorAll('.hex-byte');
+    expect(rowHexBytes[0]!.classList.contains('hex-byte--zero')).toBe(true);
+    expect(rowHexBytes[1]!.classList.contains('hex-byte--printable')).toBe(true);
+    expect(rowHexBytes[2]!.classList.contains('hex-byte--control')).toBe(true);
+    expect(rowHexBytes[3]!.classList.contains('hex-byte--control')).toBe(true);
+
+    const rowAscii = firstRow.querySelectorAll('.ascii-char');
+    expect(rowAscii[0]!.classList.contains('ascii-char--dot')).toBe(true);
+    expect(rowAscii[1]!.classList.contains('ascii-char--dot')).toBe(false);
+    expect(rowAscii[2]!.classList.contains('ascii-char--dot')).toBe(true);
 
     hex.dispose();
   });

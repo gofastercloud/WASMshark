@@ -82,8 +82,19 @@ function toHexOffset(offset: number): string {
   return offset.toString(16).toUpperCase().padStart(4, '0');
 }
 
+function isPrintableAscii(value: number): boolean {
+  return value >= 0x20 && value <= 0x7e;
+}
+
 function toAsciiChar(value: number): string {
-  return value >= 0x20 && value <= 0x7e ? String.fromCharCode(value) : '.';
+  return isPrintableAscii(value) ? String.fromCharCode(value) : '.';
+}
+
+function getHexByteClass(value: number): string {
+  if (value === 0x00) {
+    return 'hex-byte--zero';
+  }
+  return isPrintableAscii(value) ? 'hex-byte--printable' : 'hex-byte--control';
 }
 
 /**
@@ -130,6 +141,33 @@ export function createHexViewer(
   root.className = 'inspector-hex-viewer';
   root.setAttribute('aria-label', 'Packet hex dump');
 
+  const ruler = doc.createElement('div');
+  ruler.className = 'hex-ruler';
+  ruler.setAttribute('aria-hidden', 'true');
+
+  const rulerOffset = doc.createElement('span');
+  rulerOffset.className = 'hex-offset hex-ruler-offset';
+  rulerOffset.textContent = 'OFFSET';
+
+  const rulerBytes = doc.createElement('span');
+  rulerBytes.className = 'hex-bytes hex-ruler-bytes';
+  const midGapIndex = Math.floor(bytesPerRow / 2);
+  for (let col = 0; col < bytesPerRow; col += 1) {
+    const colHeader = doc.createElement('span');
+    colHeader.className = 'hex-byte hex-ruler-byte';
+    if (col === midGapIndex) {
+      colHeader.classList.add('hex-byte--mid-gap');
+    }
+    colHeader.textContent = toHexByte(col);
+    rulerBytes.append(colHeader);
+  }
+
+  const rulerAscii = doc.createElement('span');
+  rulerAscii.className = 'hex-ascii hex-ruler-ascii';
+  rulerAscii.textContent = 'ASCII';
+
+  ruler.append(rulerOffset, rulerBytes, rulerAscii);
+
   const viewport = doc.createElement('div');
   viewport.className = 'hex-viewer-viewport';
   viewport.style.height = `${viewportHeight}px`;
@@ -150,7 +188,7 @@ export function createHexViewer(
 
   spacer.append(rowsContainer);
   viewport.append(spacer);
-  root.append(viewport);
+  root.append(ruler, viewport);
   container.append(root);
 
   const handleByteSelection = (byteOffset: number): void => {
@@ -246,7 +284,7 @@ export function createHexViewer(
     for (let rowIdx = renderedWindow.start; rowIdx < renderedWindow.end; rowIdx += 1) {
       const rowOffset = rowIdx * bytesPerRow;
       const rowEl = doc.createElement('div');
-      rowEl.className = 'hex-row';
+      rowEl.className = rowIdx % 2 === 0 ? 'hex-row hex-row--even' : 'hex-row hex-row--odd';
       rowEl.dataset.rowOffset = String(rowOffset);
       rowEl.style.height = `${rowHeight}px`;
 
@@ -263,12 +301,13 @@ export function createHexViewer(
       const rowEnd = Math.min(bytes.length, rowOffset + bytesPerRow);
       for (let i = rowOffset; i < rowEnd; i += 1) {
         const byteVal = bytes[i] ?? 0;
+        const printable = isPrintableAscii(byteVal);
         const isHighlighted =
           highlight !== null && i >= highlight.start && i < highlight.end;
 
         const hexCell = doc.createElement('span');
-        hexCell.className = 'hex-byte';
-        if (i - rowOffset === Math.floor(bytesPerRow / 2)) {
+        hexCell.className = `hex-byte ${getHexByteClass(byteVal)}`;
+        if (i - rowOffset === midGapIndex) {
           hexCell.classList.add('hex-byte--mid-gap');
         }
         if (isHighlighted) {
@@ -280,7 +319,7 @@ export function createHexViewer(
         hexCol.append(hexCell);
 
         const asciiCell = doc.createElement('span');
-        asciiCell.className = 'ascii-char';
+        asciiCell.className = printable ? 'ascii-char' : 'ascii-char ascii-char--dot';
         if (isHighlighted) {
           asciiCell.classList.add('is-highlighted');
           asciiCell.dataset.highlighted = 'true';

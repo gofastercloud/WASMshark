@@ -103,6 +103,16 @@ function formatTimestamp(tsSec: number): string {
   return tsSec.toFixed(6);
 }
 
+const ANOMALY_INFO_PATTERN = /\b(?:RST|NXDOMAIN|Alert|Retransmission)\b/i;
+
+function isAnomalyRow(row: PacketRow): boolean {
+  return row.tlsPosture === 'legacy' || ANOMALY_INFO_PATTERN.test(row.info);
+}
+
+function normalizeToken(value: string): string {
+  return value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+}
+
 /**
  * Creates a lightweight, viewport-virtualised fixed-row-height packet table
  * capable of smooth 60fps scrolling over 100,000+ packet rows.
@@ -141,19 +151,19 @@ export function createPacketTable(
   const header = doc.createElement('div');
   header.className = 'packet-table-header';
   header.setAttribute('role', 'row');
-  for (const label of [
-    'No.',
-    'Time',
-    'Source',
-    'Destination',
-    'Protocol',
-    'ASN / Network',
-    'TLS Posture',
-    'Length',
-    'Info',
-  ]) {
+  for (const [colKey, label] of [
+    ['no', 'No.'],
+    ['time', 'Time'],
+    ['src', 'Source'],
+    ['dst', 'Destination'],
+    ['proto', 'Protocol'],
+    ['asn', 'ASN / Network'],
+    ['posture', 'TLS Posture'],
+    ['len', 'Length'],
+    ['info', 'Info'],
+  ] as const) {
     const cell = doc.createElement('span');
-    cell.className = 'packet-table-header-cell';
+    cell.className = `packet-table-header-cell packet-table-header-cell--${colKey}`;
     cell.setAttribute('role', 'columnheader');
     cell.textContent = label;
     header.append(cell);
@@ -188,8 +198,15 @@ export function createPacketTable(
   container.append(root);
 
   const createRowElement = (row: PacketRow, rowIndex: number): HTMLElement => {
+    const protoLower = normalizeToken(row.protocol);
     const rowEl = doc.createElement('div');
-    rowEl.className = 'packet-row';
+    rowEl.className = `packet-row ${rowIndex % 2 === 0 ? 'packet-row--even' : 'packet-row--odd'}`;
+    if (protoLower.length > 0) {
+      rowEl.classList.add(`packet-row--proto-${protoLower}`);
+    }
+    if (isAnomalyRow(row)) {
+      rowEl.classList.add('packet-row--anomaly');
+    }
     if (selectedIndex === rowIndex) {
       rowEl.classList.add('packet-row--selected');
     }
@@ -218,8 +235,9 @@ export function createPacketTable(
     const protoCell = doc.createElement('span');
     protoCell.className = 'packet-cell packet-cell--proto';
     const protoBadge = doc.createElement('span');
-    const protoLower = row.protocol.toLowerCase();
-    protoBadge.className = `proto-badge proto-badge--${protoLower}`;
+    protoBadge.className = protoLower.length > 0
+      ? `proto-badge proto-badge--${protoLower}`
+      : 'proto-badge';
     protoBadge.textContent = row.protocol.toUpperCase();
     protoCell.append(protoBadge);
 
@@ -231,6 +249,7 @@ export function createPacketTable(
       asnBadge.textContent = row.asnLabel;
       asnCell.append(asnBadge);
     } else {
+      asnCell.classList.add('packet-cell--muted');
       asnCell.textContent = '—';
     }
 
@@ -243,6 +262,7 @@ export function createPacketTable(
       pqcBadge.textContent = POSTURE_LABELS[row.tlsPosture];
       postureCell.append(pqcBadge);
     } else {
+      postureCell.classList.add('packet-cell--muted');
       postureCell.textContent = '—';
     }
 

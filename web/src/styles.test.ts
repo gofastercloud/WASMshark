@@ -168,9 +168,44 @@ describe('dark-room CSS & CSP-safe favicon regression', () => {
       /<link[^>]*rel=["']icon["'][^>]*type=["']image\/svg\+xml["'][^>]*href=["']data:image\/svg\+xml,/is,
     );
     expect(indexHtml).toContain(
-      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'",
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' https://huggingface.co https://*.hf.co https://cas-bridge.xethub.hf.co; img-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'",
     );
     expect(indexHtml).not.toMatch(/<style[\s>]/i);
     expect(indexHtml).toMatch(/<script\s+type=["']module["']\s+src=["']\/src\/main\.ts["']><\/script>/i);
+  });
+
+  it('defines dark-room protocol badges, DissectionTree, HexViewer, and SessionStream rules', () => {
+    const requiredRules = [
+      '.proto-badge--tls',
+      '.proto-badge--http',
+      '.proto-badge--dns',
+      '.proto-badge--tcp',
+      '.proto-badge--udp',
+      '.proto-badge--quic',
+      '.proto-badge--icmp',
+      '.proto-badge--arp',
+      '.dissection-node--selected',
+      '.dissection-layer-badge',
+      '.dissection-label',
+      '.dissection-value',
+      '.dissection-range',
+      '.hex-byte.is-highlighted',
+      '.ascii-char.is-highlighted',
+      '.hex-ruler',
+      '.hex-byte--zero',
+      '.hex-byte--printable',
+      '.hex-byte--control',
+      '.stream-turn--c2s .stream-turn-dir',
+      '.stream-turn--s2c .stream-turn-dir',
+    ];
+
+    for (const selector of requiredRules) {
+      expect(stylesCss, `Missing CSS rule for ${selector}`).toContain(selector);
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      expect(
+        stylesCss,
+        `Expected non-empty CSS block for ${selector}`,
+      ).toMatch(new RegExp(`${escaped}[^{]*\\{[^}]+\\}`, 'm'));
+    }
   });
 });
