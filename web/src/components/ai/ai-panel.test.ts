@@ -81,7 +81,7 @@ const PQC_SESSION: SessionSummary = {
 };
 
 describe('AiOptInControls', () => {
-  it('displays ~200-350 MB model size before opt-in and never auto-loads on mount', () => {
+  it('displays ~112-130 MB model size before opt-in and never auto-loads on mount', () => {
     const doc = createMockDoc();
     const container = new MockElement('div');
     const workerFactory = vi.fn(() => new MockWorker());
@@ -100,7 +100,7 @@ describe('AiOptInControls', () => {
 
     expect(enableSpy).not.toHaveBeenCalled();
     expect(workerFactory).not.toHaveBeenCalled();
-    expect(sizeText.textContent).toContain('~200-350 MB');
+    expect(sizeText.textContent).toContain('~112-130 MB');
     expect(enableBtn.textContent).toBe('Enable Local AI (WebGPU)');
     expect(enableBtn.disabled).toBe(false);
     expect(backendBadge.textContent).toBe('Off (Heuristic)');
@@ -217,7 +217,7 @@ describe('SessionInsightPanel', () => {
     await panel.setSession(LEGACY_TLS_SESSION);
 
     expect(categoryEl.textContent).toBe('HNDL-Exposed Legacy TLS');
-    expect(badgeEl.textContent).toBe('Heuristic');
+    expect(badgeEl.textContent).toBe('Deterministic Heuristic');
     expect(badgeEl.dataset.source).toBe('heuristic');
     expect(explanationEl.textContent.length).toBeGreaterThan(20);
 
@@ -256,7 +256,7 @@ describe('SessionInsightPanel', () => {
     });
 
     await vi.waitFor(() => {
-      expect(badgeEl.textContent).toBe('Local LLM (WebGPU)');
+      expect(badgeEl.textContent).toBe('On-Device LLM (WebGPU)');
     });
     expect(badgeEl.dataset.source).toBe('local-llm-webgpu');
     expect(explanationEl.textContent).toContain('hybrid ML-KEM');
@@ -282,7 +282,7 @@ describe('SessionInsightPanel', () => {
       el.classList.contains('ai-provenance-badge'),
     )[0]!;
 
-    expect(badgeEl.textContent).toBe('Heuristic');
+    expect(badgeEl.textContent).toBe('Deterministic Heuristic');
     expect(chipBtn.textContent.length).toBeGreaterThan(0);
 
     chipBtn.click();
@@ -380,10 +380,10 @@ describe('SessionInsightPanel', () => {
     await firstPromise;
 
     expect(categoryEl.textContent).toBe('PQC-Secured API');
-    expect(badgeEl.textContent).toBe('Local LLM (WASM)');
+    expect(badgeEl.textContent).toBe('On-Device LLM (WASM)');
 
     await controls.clearCache();
-    expect(badgeEl.textContent).toBe('Heuristic');
+    expect(badgeEl.textContent).toBe('Deterministic Heuristic');
 
     panel.dispose();
     controls.dispose();

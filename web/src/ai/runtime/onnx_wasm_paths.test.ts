@@ -39,7 +39,7 @@ describe('ONNX Runtime Web self-hosted WASM paths and diagnostics', () => {
     expect(resolveOnnxWasmBaseUrl('not-a-valid-url')).toBe('/onnx/');
   });
 
-  it('configures wasmPaths before pipeline() and sets single-thread fallback only when not crossOriginIsolated', async () => {
+  it('configures wasmPaths before pipeline() and forces numThreads=1 and proxy=false even when crossOriginIsolated is true', async () => {
     const { env, wasm } = makeMockTransformersEnv();
     let observedWasmPathsAtPipelineCall: unknown;
     let observedNumThreadsAtPipelineCall: unknown;
@@ -72,7 +72,8 @@ describe('ONNX Runtime Web self-hosted WASM paths and diagnostics', () => {
     expect(observedNumThreadsAtPipelineCall).toBe(1);
     expect(observedProxyAtPipelineCall).toBe(false);
 
-    // When crossOriginIsolated === true, numThreads and proxy are not forced.
+    // Even when crossOriginIsolated === true, numThreads=1 and proxy=false are forced
+    // to prevent nested ONNX pthread workers and iOS Safari JetSam OOM kills.
     const isolatedEnv: NonNullable<TransformersModuleLike['env']> = {};
     const isolatedHandler = createLocalAiWorkerHandler(() => {}, {
       getNavigator: () => undefined,
@@ -88,8 +89,8 @@ describe('ONNX Runtime Web self-hosted WASM paths and diagnostics', () => {
     await isolatedHandler({ data: { type: 'init', requestId: 'req-coi' } });
 
     expect(isolatedEnv.backends?.onnx?.wasm?.wasmPaths).toBe('/onnx/');
-    expect(isolatedEnv.backends?.onnx?.wasm?.numThreads).toBeUndefined();
-    expect(isolatedEnv.backends?.onnx?.wasm?.proxy).toBeUndefined();
+    expect(isolatedEnv.backends?.onnx?.wasm?.numThreads).toBe(1);
+    expect(isolatedEnv.backends?.onnx?.wasm?.proxy).toBe(false);
   });
 
   it('falls back cleanly to WASM on ERR: [webgpu] TypeError: Load failed and preserves diagnostic.detail', async () => {
@@ -115,7 +116,10 @@ describe('ONNX Runtime Web self-hosted WASM paths and diagnostics', () => {
       {
         getNavigator: () => ({
           gpu: {
-            requestAdapter: async () => ({ name: 'mock-adapter' }),
+            requestAdapter: async () => ({
+              name: 'mock-adapter',
+              features: new Set(['shader-f16']),
+            }),
           },
         }),
         isWasmSupported: () => true,
@@ -164,6 +168,28 @@ describe('ONNX Runtime Web self-hosted WASM paths and diagnostics', () => {
     );
     expect(hfFetchErr.diagnostic.code).toBe('network-fetch-failed');
     expect(hfFetchErr.message).toContain('huggingface.co');
+  });
+
+  it('decodes numeric Emscripten WASM abort codes, RangeError, and OOM errors into onnx-backend-init-failed', () => {
+    for (const input of [
+      576720528,
+      '576720528',
+      new RangeError('WebAssembly.Memory(): could not allocate memory'),
+      new Error('Cannot enlarge memory arrays to size 268435456 bytes (OOM)'),
+      new Error('std::bad_alloc during allocation failed: memory access out of bounds'),
+    ]) {
+      const formatted = formatLocalAiError(input);
+      expect(formatted.diagnostic.code).toBe('onnx-backend-init-failed');
+      expect(formatted.diagnostic.severity).toBe('error');
+      expect(formatted.diagnostic.detail).toBe(
+        input instanceof Error ? input.message : String(input),
+      );
+      expect(formatted.message).toContain('out of memory or aborted');
+      expect(formatted.message).toContain('heuristics');
+      expect(formatted.message).toContain(
+        `(${input instanceof Error ? input.message : String(input)})`,
+      );
+    }
   });
 
   it('serves only allowlisted ONNX JSEP assets with accurate Content-Type headers and rejects traversal', () => {

@@ -74,6 +74,19 @@ export interface TransformersModuleLike {
   ) => Promise<TextGenerationRunner>;
 }
 
+/** Minimal WebGPU adapter surface used to check `shader-f16` capability. */
+export interface GpuAdapterLike {
+  readonly features?: {
+    readonly has?: (feature: string) => boolean;
+  };
+}
+
+/** Detected WebGPU availability and `shader-f16` capability. */
+export interface WebGpuCapabilities {
+  readonly supported: boolean;
+  readonly hasShaderF16: boolean;
+}
+
 /** Minimal navigator surface used for WebGPU adapter detection. */
 export interface NavigatorGpuLike {
   readonly gpu?: {
@@ -533,21 +546,40 @@ export function parseModelInsightResponse(
   };
 }
 
+/**
+ * Detects whether WebGPU is usable and whether the adapter supports
+ * `shader-f16` (required for `q4f16` weights).
+ */
+export async function detectWebGpuCapabilities(
+  nav: NavigatorGpuLike | undefined = (
+    globalThis as { navigator?: NavigatorGpuLike }
+  ).navigator,
+): Promise<WebGpuCapabilities> {
+  if (!nav?.gpu || typeof nav.gpu.requestAdapter !== 'function') {
+    return { supported: false, hasShaderF16: false };
+  }
+  try {
+    const adapter = (await nav.gpu.requestAdapter()) as GpuAdapterLike | null;
+    if (!adapter) {
+      return { supported: false, hasShaderF16: false };
+    }
+    const hasShaderF16 =
+      typeof adapter.features?.has === 'function' &&
+      Boolean(adapter.features.has('shader-f16'));
+    return { supported: true, hasShaderF16 };
+  } catch {
+    return { supported: false, hasShaderF16: false };
+  }
+}
+
 /** Detects whether WebGPU is usable in the current execution environment. */
 export async function detectWebGpuSupport(
   nav: NavigatorGpuLike | undefined = (
     globalThis as { navigator?: NavigatorGpuLike }
   ).navigator,
 ): Promise<boolean> {
-  if (!nav?.gpu || typeof nav.gpu.requestAdapter !== 'function') {
-    return false;
-  }
-  try {
-    const adapter = await nav.gpu.requestAdapter();
-    return Boolean(adapter);
-  } catch {
-    return false;
-  }
+  const { supported } = await detectWebGpuCapabilities(nav);
+  return supported;
 }
 
 /**
@@ -613,12 +645,6 @@ export function createLocalAiWorkerHandler(
   const getLocationHref =
     deps.getLocationHref ??
     (() => (globalThis as { location?: { href?: string } }).location?.href);
-  const isCrossOriginIsolated =
-    deps.isCrossOriginIsolated ??
-    (() =>
-      Boolean(
-        (globalThis as { crossOriginIsolated?: unknown }).crossOriginIsolated,
-      ));
 
   let generator: TextGenerationRunner | null = null;
   let activeBackend: LocalAiBackend | null = null;
@@ -640,11 +666,16 @@ export function createLocalAiWorkerHandler(
     }
 
     initPromise = (async () => {
-      const hasWebGpu = await detectWebGpuSupport(getNavigator());
+      const webgpu = await detectWebGpuCapabilities(getNavigator());
+      const canUseWebGpuF16 = webgpu.supported && webgpu.hasShaderF16;
       const hasWasm = isWasmSupported();
 
-      if (!hasWebGpu && !hasWasm) {
-        const err = new Error('Neither WebGPU nor WebAssembly is supported in this browser.');
+      if (!canUseWebGpuF16 && !hasWasm) {
+        const err = new Error(
+          webgpu.supported
+            ? 'WebGPU adapter lacks shader-f16 support and WebAssembly is unavailable in this browser.'
+            : 'Neither WebGPU nor WebAssembly is supported in this browser.',
+        );
         (err as Error & { unsupported?: boolean }).unsupported = true;
         throw err;
       }
@@ -665,10 +696,10 @@ export function createLocalAiWorkerHandler(
         const onnx = (backends.onnx ??= {});
         const wasm = (onnx.wasm ??= {});
         wasm.wasmPaths = resolveOnnxWasmBaseUrl(getLocationHref());
-        if (!isCrossOriginIsolated()) {
-          wasm.numThreads = 1;
-          wasm.proxy = false;
-        }
+        // Force single-threaded WASM inside the worker to prevent nested ONNX
+        // pthread workers and iOS Safari JetSam OOM kills, even when COI is true.
+        wasm.numThreads = 1;
+        wasm.proxy = false;
       }
 
       const progressCallback = (info: Record<string, unknown>) => {
@@ -677,7 +708,7 @@ export function createLocalAiWorkerHandler(
 
       let fallbackDiagnostic: LocalAiDiagnostic | null = null;
 
-      if (hasWebGpu) {
+      if (canUseWebGpuF16) {
         try {
           generator = await transformers.pipeline(
             LOCAL_AI_MODEL_MANIFEST.task,
@@ -709,8 +740,9 @@ export function createLocalAiWorkerHandler(
         fallbackDiagnostic = {
           code: 'webgpu-unavailable-fallback-wasm',
           severity: 'warning',
-          message:
-            'WebGPU adapter unavailable; falling back to WebAssembly (WASM) backend.',
+          message: webgpu.supported
+            ? 'WebGPU adapter lacks shader-f16 support; falling back to WebAssembly (WASM) backend.'
+            : 'WebGPU adapter unavailable; falling back to WebAssembly (WASM) backend.',
         };
       }
 

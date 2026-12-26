@@ -109,7 +109,7 @@ function formatStatusText(status: LocalAiStatus): string {
 
 /**
  * Creates explicit opt-in controls for the on-device micro-LLM runtime.
- * Displays transparent model size (~200-350 MB) prior to consent and never
+ * Displays transparent model size (~112-130 MB) prior to consent and never
  * triggers `enableLocalAI()` on mount.
  */
 export function createAiOptInControls(

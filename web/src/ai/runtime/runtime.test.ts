@@ -7,6 +7,8 @@ import {
 import {
   clearModelCache,
   createLocalAiWorkerHandler,
+  detectWebGpuCapabilities,
+  detectWebGpuSupport,
   getModelCacheStatus,
   LOCAL_AI_MODEL_ID,
   LOCAL_AI_MODEL_MANIFEST,
@@ -135,14 +137,16 @@ afterEach(() => {
 });
 
 describe('protocol & manifest', () => {
-  it('defines SmolLM2-360M-Instruct manifest and full state machine', () => {
-    expect(LOCAL_AI_MODEL_ID).toBe('onnx-community/SmolLM2-360M-Instruct-ONNX');
+  it('defines SmolLM2-135M-Instruct manifest and full state machine', () => {
+    expect(LOCAL_AI_MODEL_ID).toBe('onnx-community/SmolLM2-135M-Instruct-ONNX');
     expect(LOCAL_AI_MODEL_MANIFEST.modelId).toBe(LOCAL_AI_MODEL_ID);
-    expect(LOCAL_AI_MODEL_MANIFEST.displayName).toBe('SmolLM2-360M-Instruct');
+    expect(LOCAL_AI_MODEL_MANIFEST.displayName).toBe('SmolLM2-135M-Instruct');
     expect(LOCAL_AI_MODEL_MANIFEST.webgpuDtype).toBe('q4f16');
-    expect(LOCAL_AI_MODEL_MANIFEST.wasmDtype).toBe('q4');
-    expect(LOCAL_AI_MODEL_MANIFEST.approxMinSizeMb).toBe(200);
-    expect(LOCAL_AI_MODEL_MANIFEST.approxMaxSizeMb).toBe(350);
+    expect(LOCAL_AI_MODEL_MANIFEST.wasmDtype).toBe('q8');
+    expect(LOCAL_AI_MODEL_MANIFEST.approxMinSizeMb).toBe(110);
+    expect(LOCAL_AI_MODEL_MANIFEST.approxMaxSizeMb).toBe(135);
+    expect(LOCAL_AI_MODEL_MANIFEST.approxSizeLabel).toBe('~112-130 MB');
+    expect(LOCAL_AI_MODEL_MANIFEST.description).toContain('135M parameter model');
     expect(LOCAL_AI_MODEL_MANIFEST.allowedHosts).toEqual([
       'huggingface.co',
       '*.hf.co',
@@ -216,7 +220,12 @@ describe('LocalAiClient strict opt-in & lifecycle', () => {
         loadTransformers: async () =>
           ({ pipeline: pipelineMock }) as unknown as TransformersModuleLike,
         getNavigator: () => ({
-          gpu: { requestAdapter: async () => ({ name: 'mock-gpu' }) },
+          gpu: {
+            requestAdapter: async () => ({
+              name: 'mock-gpu',
+              features: new Set(['shader-f16']),
+            }),
+          },
         }),
         isWasmSupported: () => true,
       },
@@ -238,7 +247,7 @@ describe('LocalAiClient strict opt-in & lifecycle', () => {
     expect(workerFactory).toHaveBeenCalledTimes(1);
     expect(pipelineMock).toHaveBeenCalledWith(
       'text-generation',
-      'onnx-community/SmolLM2-360M-Instruct-ONNX',
+      'onnx-community/SmolLM2-135M-Instruct-ONNX',
       expect.objectContaining({
         device: 'webgpu',
         dtype: 'q4f16',
@@ -305,7 +314,7 @@ describe('LocalAiClient strict opt-in & lifecycle', () => {
 });
 
 describe('Worker WebGPU -> WASM fallback & inference resilience', () => {
-  it('falls back to WASM (q4) when navigator.gpu has no adapter', async () => {
+  it('falls back to WASM (q8) when navigator.gpu has no adapter', async () => {
     const pipelineCalls: Array<{ device?: string; dtype?: string }> = [];
     const pipelineMock = vi.fn(async (_task, _model, opts) => {
       pipelineCalls.push({ device: opts?.device, dtype: opts?.dtype });
@@ -330,7 +339,7 @@ describe('Worker WebGPU -> WASM fallback & inference resilience', () => {
     });
 
     await handler({ data: { type: 'init', requestId: 'i1' } });
-    expect(pipelineCalls).toEqual([{ device: 'wasm', dtype: 'q4' }]);
+    expect(pipelineCalls).toEqual([{ device: 'wasm', dtype: 'q8' }]);
     expect(responses.find((r) => r.type === 'init_result')).toMatchObject({
       type: 'init_result',
       requestId: 'i1',
@@ -351,7 +360,53 @@ describe('Worker WebGPU -> WASM fallback & inference resilience', () => {
     );
   });
 
-  it('falls back to WASM (q4) when WebGPU pipeline initialization throws', async () => {
+  it('skips q4f16 and falls straight to WASM (q8) in a single pipeline() call when WebGPU lacks shader-f16', async () => {
+    const pipelineCalls: Array<{ device?: string; dtype?: string }> = [];
+    const pipelineMock = vi.fn(async (_task, _model, opts) => {
+      pipelineCalls.push({ device: opts?.device, dtype: opts?.dtype });
+      return async () => '[]';
+    });
+
+    const navWithoutF16 = {
+      gpu: {
+        requestAdapter: async () => ({
+          features: new Set<string>(['timestamp-query']),
+        }),
+      },
+    };
+    await expect(detectWebGpuCapabilities(navWithoutF16)).resolves.toEqual({
+      supported: true,
+      hasShaderF16: false,
+    });
+    await expect(detectWebGpuSupport(navWithoutF16)).resolves.toBe(true);
+
+    const responses: LocalAiWorkerResponse[] = [];
+    const handler = createLocalAiWorkerHandler((msg) => responses.push(msg), {
+      loadTransformers: async () =>
+        ({ pipeline: pipelineMock }) as unknown as TransformersModuleLike,
+      getNavigator: () => navWithoutF16,
+      isWasmSupported: () => true,
+    });
+
+    await handler({ data: { type: 'init', requestId: 'i-no-f16' } });
+    expect(pipelineCalls).toEqual([{ device: 'wasm', dtype: 'q8' }]);
+    const initResult = responses.find((r) => r.type === 'init_result');
+    expect(initResult).toMatchObject({
+      type: 'init_result',
+      requestId: 'i-no-f16',
+      ok: true,
+      backend: 'wasm',
+      diagnostic: {
+        code: 'webgpu-unavailable-fallback-wasm',
+        severity: 'warning',
+      },
+    });
+    expect(
+      initResult?.type === 'init_result' && initResult.diagnostic?.message,
+    ).toContain('shader-f16');
+  });
+
+  it('falls back to WASM (q8) when WebGPU pipeline initialization throws', async () => {
     const pipelineCalls: Array<{ device?: string; dtype?: string }> = [];
     const pipelineMock = vi.fn(async (_task, _model, opts) => {
       pipelineCalls.push({ device: opts?.device, dtype: opts?.dtype });
@@ -366,7 +421,12 @@ describe('Worker WebGPU -> WASM fallback & inference resilience', () => {
       loadTransformers: async () =>
         ({ pipeline: pipelineMock }) as unknown as TransformersModuleLike,
       getNavigator: () => ({
-        gpu: { requestAdapter: async () => ({ name: 'broken-gpu' }) },
+        gpu: {
+          requestAdapter: async () => ({
+            name: 'broken-gpu',
+            features: new Set(['shader-f16']),
+          }),
+        },
       }),
       isWasmSupported: () => true,
     });
@@ -374,7 +434,7 @@ describe('Worker WebGPU -> WASM fallback & inference resilience', () => {
     await handler({ data: { type: 'init', requestId: 'i2' } });
     expect(pipelineCalls).toEqual([
       { device: 'webgpu', dtype: 'q4f16' },
-      { device: 'wasm', dtype: 'q4' },
+      { device: 'wasm', dtype: 'q8' },
     ]);
     expect(responses.find((r) => r.type === 'init_result')).toMatchObject({
       type: 'init_result',

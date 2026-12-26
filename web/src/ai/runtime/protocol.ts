@@ -1,7 +1,7 @@
 import type { SessionInsight, SessionSummary } from '../classifier/index.ts';
 
 /** Hugging Face model identifier for the local opt-in micro-LLM. */
-export const LOCAL_AI_MODEL_ID = 'onnx-community/SmolLM2-360M-Instruct-ONNX';
+export const LOCAL_AI_MODEL_ID = 'onnx-community/SmolLM2-135M-Instruct-ONNX';
 
 /** Default inference timeout in milliseconds before falling back to heuristics. */
 export const DEFAULT_INFER_TIMEOUT_MS = 15_000;
@@ -28,7 +28,7 @@ export interface ModelManifest {
   readonly displayName: string;
   readonly task: 'text-generation';
   readonly webgpuDtype: 'q4f16';
-  readonly wasmDtype: 'q4';
+  readonly wasmDtype: 'q8';
   readonly approxMinSizeMb: number;
   readonly approxMaxSizeMb: number;
   readonly approxSizeLabel: string;
@@ -39,16 +39,16 @@ export interface ModelManifest {
 /** Static manifest for the opt-in local micro-LLM runtime. */
 export const LOCAL_AI_MODEL_MANIFEST: ModelManifest = {
   modelId: LOCAL_AI_MODEL_ID,
-  displayName: 'SmolLM2-360M-Instruct',
+  displayName: 'SmolLM2-135M-Instruct',
   task: 'text-generation',
   webgpuDtype: 'q4f16',
-  wasmDtype: 'q4',
-  approxMinSizeMb: 200,
-  approxMaxSizeMb: 350,
-  approxSizeLabel: '~200-350 MB',
+  wasmDtype: 'q8',
+  approxMinSizeMb: 110,
+  approxMaxSizeMb: 135,
+  approxSizeLabel: '~112-130 MB',
   allowedHosts: ['huggingface.co', '*.hf.co', 'cas-bridge.xethub.hf.co'],
   description:
-    'Optional on-device 360M parameter model cached locally in browser Cache Storage. No packet data leaves your device.',
+    'Optional on-device 135M parameter model cached locally in browser Cache Storage. No packet data leaves your device.',
 };
 
 /** Download and initialization progress reported by the model loader. */
@@ -158,20 +158,43 @@ export function createInitialLocalAiStatus(): LocalAiStatus {
 const ONNX_BACKEND_ERROR_RE =
   /no available backend found|ERR:\s*\[(?:webgpu|wasm)\]|ort-wasm/i;
 
+const WASM_ABORT_OR_OOM_RE =
+  /out of memory|\boom\b|bad_alloc|cannot enlarge memory|allocation failed|memory access out of bounds|\bRangeError\b/i;
+
+const NUMERIC_EMSCRIPTEN_PTR_RE = /^\d{5,}$/;
+
 const NETWORK_ERROR_RE =
   /failed to fetch|networkerror|load failed|err_blocked_by_client|content[- ]security[- ]policy|\bcsp\b/i;
 
 /**
- * Translates opaque ONNX Runtime / browser fetch / CSP errors into actionable
- * diagnostic messages. ONNX backend init errors are matched before generic
- * network patterns so `TypeError: Load failed` inside `ERR: [webgpu]`/`ERR: [wasm]`
- * is not misattributed to Hugging Face `connect-src`.
+ * Translates opaque ONNX Runtime / Emscripten WASM abort / browser fetch / CSP
+ * errors into actionable diagnostic messages. ONNX backend init and WASM
+ * abort/OOM errors are matched before generic network patterns so
+ * `TypeError: Load failed` inside `ERR: [webgpu]`/`ERR: [wasm]` is not
+ * misattributed to Hugging Face `connect-src`.
  */
 export function formatLocalAiError(err: unknown): {
   readonly message: string;
   readonly diagnostic: LocalAiDiagnostic;
 } {
   const rawMessage = err instanceof Error ? err.message : String(err);
+  if (
+    typeof err === 'number' ||
+    err instanceof RangeError ||
+    NUMERIC_EMSCRIPTEN_PTR_RE.test(rawMessage.trim()) ||
+    WASM_ABORT_OR_OOM_RE.test(rawMessage)
+  ) {
+    const message = `The browser WebAssembly/GPU runtime ran out of memory or aborted during model initialization (${rawMessage}). Deterministic heuristics remain active.`;
+    return {
+      message,
+      diagnostic: {
+        code: 'onnx-backend-init-failed',
+        severity: 'error',
+        message,
+        detail: rawMessage,
+      },
+    };
+  }
   if (ONNX_BACKEND_ERROR_RE.test(rawMessage)) {
     const message = `ONNX Runtime backend initialization failed (${rawMessage}). Ensure same-origin /onnx/ WebAssembly assets are served and WebAssembly is enabled.`;
     return {
