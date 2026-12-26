@@ -232,7 +232,6 @@ export function getProtocolColor(protocol: string): ColorSpec {
 }
 
 /** Resolves the active {@link ColorSpec} for either `'pqc'` or `'protocol'` colouring mode. */
-//bsq:future-use gofastercloud/wasmshark#5
 export function resolveEntityColor(
   colorMode: ColorMode,
   posture: PqcPosture,

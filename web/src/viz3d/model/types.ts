@@ -15,11 +15,9 @@ export type PqcPosture =
   | 'WEAK_OR_DEPRECATED';
 
 /** Supported 3D visualization modes. */
-//bsq:future-use gofastercloud/wasmshark#5
 export type Viz3dMode = 'constellation' | 'waterfall';
 
 /** Supported camera preset identifiers for the 3D viewport. */
-//bsq:future-use gofastercloud/wasmshark#5
 export type CameraPreset =
   | 'overview'
   | 'pqc_audit'
