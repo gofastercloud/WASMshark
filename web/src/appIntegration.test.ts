@@ -740,3 +740,263 @@ describe('App live dissection & AI insight integration', () => {
     app.dispose();
   });
 });
+
+describe('App cockpit header, popovers, shortcuts, and View Transitions', () => {
+  function mountShowcaseApp(opts: {
+    withStartViewTransition?: boolean;
+    reducedMotion?: boolean;
+  } = {}) {
+    const doc = createMockDoc() as unknown as Document & {
+      startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+      activeElement: MockElement | null;
+      dispatchEvent: (evt: Record<string, unknown>) => void;
+    };
+    const startViewTransitionSpy = vi.fn((cb: () => void) => {
+      cb();
+      return { finished: Promise.resolve() };
+    });
+    if (opts.withStartViewTransition) {
+      (doc as unknown as { startViewTransition: unknown }).startViewTransition =
+        startViewTransitionSpy;
+    }
+    if (opts.reducedMotion !== undefined) {
+      vi.stubGlobal('window', {
+        matchMedia: vi.fn(() => ({ matches: opts.reducedMotion })),
+      });
+    }
+
+    const container = new MockElement('div');
+    const showcaseFrames = createMultiAsnShowcasePackets();
+    const showcaseDissected = buildDissectedFromFrames(
+      'pcapng',
+      showcaseFrames,
+      'showcase',
+    );
+    const app = createApp(container as unknown as HTMLElement, {
+      doc,
+      client: {
+        parseCapture: vi.fn(async () => showcaseDissected.index),
+        dissectCapture: vi.fn(async () => showcaseDissected),
+      },
+      aiClient: new LocalAiClient({
+        workerFactory: () =>
+          ({
+            onmessage: null,
+            onerror: null,
+            postMessage: vi.fn(),
+            terminate: vi.fn(),
+          }) as unknown as LocalAiWorkerLike,
+      }),
+    });
+
+    return { doc, app, root: app.root as unknown as MockElement, startViewTransitionSpy, showcaseFrames };
+  }
+
+  it('wires cockpit telemetry pills and native [popover] / popovertarget triggers', async () => {
+    const { app, root, showcaseFrames } = mountShowcaseApp();
+
+    const header = root.findAll((el) => el.classList.contains('cockpit-header'))[0];
+    expect(header).toBeDefined();
+
+    // Popover triggers match [popover] hosts
+    const asnBtn = root.findAll((el) => el.classList.contains('cockpit-asn-btn'))[0]!;
+    const aiBtn = root.findAll((el) => el.classList.contains('cockpit-ai-btn'))[0]!;
+    const asnHost = root.findAll((el) => el.classList.contains('workspace-asn-host'))[0]!;
+    const aiHost = root.findAll((el) => el.classList.contains('workspace-ai-host'))[0]!;
+
+    expect(asnHost.getAttribute('popover')).toBe('');
+    expect(aiHost.getAttribute('popover')).toBe('');
+    expect(asnBtn.getAttribute('popovertarget')).toBe(asnHost.id);
+    expect(aiBtn.getAttribute('popovertarget')).toBe(aiHost.id);
+
+    // Initial telemetry before capture load
+    const pills = root.findAll((el) => el.classList.contains('telemetry-pills'))[0]!;
+    expect(pills.textContent).toContain('No capture');
+    expect(pills.textContent).toContain('0');
+
+    // Load sample capture -> telemetry updates with filename, packet count, and PQC posture
+    const showcaseBtn = root.findAll(
+      (el) => el.getAttribute('data-sample-id') === 'multi-asn-pqc-showcase',
+    )[0]!;
+    showcaseBtn.click();
+    await flushMicrotasks();
+
+    expect(pills.textContent).toContain('multi-asn-pqc-showcase.pcapng');
+    expect(pills.textContent).toContain(String(showcaseFrames.length));
+    expect(pills.textContent).toContain('PQC');
+    expect(pills.textContent).toContain('HNDL');
+
+    // Filtering updates packet count pill to filtered/total
+    app.applyFilter('proto == dns');
+    const filteredCount = app.getFilteredPackets().length;
+    expect(pills.textContent).toContain(`${filteredCount}/${showcaseFrames.length}`);
+
+    app.dispose();
+  });
+
+  it('wires keyboard shortcuts (/, j/k, ArrowDown/Up, 1/2, e/c, ?), ignores input focus, and cleans up on dispose', async () => {
+    const { doc, app, root } = mountShowcaseApp();
+
+    const showcaseBtn = root.findAll(
+      (el) => el.getAttribute('data-sample-id') === 'multi-asn-pqc-showcase',
+    )[0]!;
+    showcaseBtn.click();
+    await flushMicrotasks();
+
+    // Ensure focus starts outside inputs
+    (doc as unknown as { activeElement: MockElement | null }).activeElement = null;
+
+    // j / ArrowDown / k / ArrowUp step packets
+    doc.dispatchEvent({ type: 'keydown', key: 'j' });
+    await flushMicrotasks();
+    const treeRoot = root.findAll((el) => el.classList.contains('inspector-dissection-tree'))[0]!;
+    expect(treeRoot.textContent).toContain('Frame 1');
+
+    doc.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    await flushMicrotasks();
+    expect(treeRoot.textContent).toContain('Frame 2');
+
+    doc.dispatchEvent({ type: 'keydown', key: 'k' });
+    await flushMicrotasks();
+    expect(treeRoot.textContent).toContain('Frame 1');
+
+    // e / c expand & collapse DissectionTree
+    doc.dispatchEvent({ type: 'keydown', key: 'c' });
+    const collapsedBtns = treeRoot.findAll(
+      (el) => el.getAttribute('aria-expanded') === 'false',
+    );
+    expect(collapsedBtns.length).toBeGreaterThan(0);
+
+    doc.dispatchEvent({ type: 'keydown', key: 'e' });
+    const expandedBtns = treeRoot.findAll(
+      (el) => el.getAttribute('aria-expanded') === 'true',
+    );
+    expect(expandedBtns.length).toBeGreaterThan(0);
+
+    // 1 / 2 switch 3D Constellation vs Time-Strata Waterfall
+    expect(app.viz3dViewport.getMode()).toBe('constellation');
+    doc.dispatchEvent({ type: 'keydown', key: '2' });
+    expect(app.viz3dViewport.getMode()).toBe('waterfall');
+    doc.dispatchEvent({ type: 'keydown', key: '1' });
+    expect(app.viz3dViewport.getMode()).toBe('constellation');
+
+    // ? toggles native <dialog> shortcuts modal without redundant role/aria-modal
+    const dialog = root.findAll((el) => el.tagName === 'DIALOG')[0]!;
+    expect(dialog.getAttribute('role')).toBeNull();
+    expect(dialog.getAttribute('aria-modal')).toBeNull();
+    expect(dialog.open).toBe(false);
+
+    doc.dispatchEvent({ type: 'keydown', key: '?' });
+    expect(dialog.open).toBe(true);
+
+    // Backdrop click light-dismisses the dialog
+    dialog.click();
+    expect(dialog.open).toBe(false);
+
+    // Header ? button opens and Esc dismisses
+    const shortcutsBtn = root.findAll((el) => el.classList.contains('cockpit-shortcuts-btn'))[0]!;
+    shortcutsBtn.click();
+    expect(dialog.open).toBe(true);
+    doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    expect(dialog.open).toBe(false);
+
+    // '/' focuses FilterBar input, and shortcuts are ignored while focus is inside <input>/<textarea>/<select>
+    const filterInput = root.findAll((el) => el.classList.contains('filter-input'))[0]!;
+    doc.dispatchEvent({ type: 'keydown', key: '/' });
+    expect(doc.activeElement).toBe(filterInput);
+
+    doc.dispatchEvent({ type: 'keydown', key: '2', target: filterInput });
+    expect(app.viz3dViewport.getMode()).toBe('constellation');
+    doc.dispatchEvent({ type: 'keydown', key: '?', target: filterInput });
+    expect(dialog.open).toBe(false);
+
+    const textareaEl = doc.createElement('textarea') as unknown as MockElement;
+    textareaEl.focus();
+    doc.dispatchEvent({ type: 'keydown', key: '2', target: textareaEl });
+    expect(app.viz3dViewport.getMode()).toBe('constellation');
+
+    const selectEl = doc.createElement('select') as unknown as MockElement;
+    selectEl.focus();
+    doc.dispatchEvent({ type: 'keydown', key: '?', target: selectEl });
+    expect(dialog.open).toBe(false);
+
+    // Cleanup on dispose removes doc keydown listener
+    (doc as unknown as { activeElement: MockElement | null }).activeElement = null;
+    app.dispose();
+    doc.dispatchEvent({ type: 'keydown', key: '?' });
+    expect(dialog.open).toBe(false);
+  });
+
+  it('uses startViewTransition with focus routing when supported and falls back safely under reduced-motion or missing API', async () => {
+    try {
+      // Case 1: startViewTransition supported & reducedMotion = false
+      const supported = mountShowcaseApp({
+        withStartViewTransition: true,
+        reducedMotion: false,
+      });
+      const intakeHost = supported.root.findAll(
+        (el) => el.classList.contains('workspace-intake-host'),
+      )[0]!;
+      expect(supported.root.dataset.view).toBe('intake');
+      expect(intakeHost.hidden).toBe(false);
+
+      // Loading sample transitions Intake -> Active Capture Workspace via startViewTransition
+      const showcaseBtn = supported.root.findAll(
+        (el) => el.getAttribute('data-sample-id') === 'multi-asn-pqc-showcase',
+      )[0]!;
+      showcaseBtn.click();
+      await flushMicrotasks();
+
+      expect(supported.startViewTransitionSpy).toHaveBeenCalledTimes(1);
+      expect(supported.root.dataset.view).toBe('workspace');
+      expect(intakeHost.hidden).toBe(true);
+      expect(supported.doc.activeElement?.classList.contains('filter-input')).toBe(true);
+
+      // Intake toggle button transitions back to Intake and routes focus to .drop-zone
+      const intakeBtn = supported.root.findAll(
+        (el) => el.classList.contains('cockpit-intake-btn'),
+      )[0]!;
+      intakeBtn.click();
+      expect(supported.startViewTransitionSpy).toHaveBeenCalledTimes(2);
+      expect(supported.root.dataset.view).toBe('intake');
+      expect(intakeHost.hidden).toBe(false);
+      expect(supported.doc.activeElement?.classList.contains('drop-zone')).toBe(true);
+
+      // 3D mode switch also uses startViewTransition
+      supported.app.viz3dViewport.setMode('waterfall');
+      expect(supported.startViewTransitionSpy).toHaveBeenCalledTimes(3);
+      expect(supported.app.viz3dViewport.getMode()).toBe('waterfall');
+      supported.app.dispose();
+
+      // Case 2: prefers-reduced-motion: reduce bypasses startViewTransition
+      const reduced = mountShowcaseApp({
+        withStartViewTransition: true,
+        reducedMotion: true,
+      });
+      const reducedIntakeBtn = reduced.root.findAll(
+        (el) => el.classList.contains('cockpit-intake-btn'),
+      )[0]!;
+      reducedIntakeBtn.click();
+      expect(reduced.startViewTransitionSpy).not.toHaveBeenCalled();
+      expect(reduced.root.dataset.view).toBe('workspace');
+      reduced.app.viz3dViewport.setMode('waterfall');
+      expect(reduced.startViewTransitionSpy).not.toHaveBeenCalled();
+      expect(reduced.app.viz3dViewport.getMode()).toBe('waterfall');
+      reduced.app.dispose();
+
+      // Case 3: Missing startViewTransition API falls back synchronously
+      vi.unstubAllGlobals();
+      const fallback = mountShowcaseApp({ withStartViewTransition: false });
+      const fbIntakeBtn = fallback.root.findAll(
+        (el) => el.classList.contains('cockpit-intake-btn'),
+      )[0]!;
+      fbIntakeBtn.click();
+      expect(fallback.root.dataset.view).toBe('workspace');
+      fallback.app.viz3dViewport.setMode('waterfall');
+      expect(fallback.app.viz3dViewport.getMode()).toBe('waterfall');
+      fallback.app.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
