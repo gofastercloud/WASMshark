@@ -14,12 +14,16 @@ import {
   createInitialLocalAiStatus,
   DEFAULT_INFER_TIMEOUT_MS,
   formatLocalAiError,
+  type CaptureSummary,
+  type LocalAiAskResult,
   type LocalAiDiagnostic,
   type LocalAiStatus,
   type LocalAiWorkerRequest,
   type LocalAiWorkerResponse,
 } from './protocol.ts';
 import {
+  buildDeterministicAskAnswer,
+  sanitizeCaptureSummary,
   shouldPreferWasmBackend,
   type NavigatorGpuLike,
 } from './worker.ts';
@@ -45,7 +49,17 @@ export type LocalAiStatusListener = (status: LocalAiStatus) => void;
 
 interface PendingInfer {
   readonly summary: SessionSummary;
+  readonly startedAt: number;
   readonly resolve: (insight: SessionInsight) => void;
+  readonly timerId: ReturnType<typeof setTimeout>;
+}
+
+interface PendingAsk {
+  readonly question: string;
+  readonly summary: SessionSummary;
+  readonly captureSummary?: CaptureSummary;
+  readonly startedAt: number;
+  readonly resolve: (result: LocalAiAskResult) => void;
   readonly timerId: ReturnType<typeof setTimeout>;
 }
 
@@ -67,6 +81,7 @@ export class LocalAiClient {
   private readonly getNavigator: () => NavigatorGpuLike | undefined;
   private readonly listeners = new Set<LocalAiStatusListener>();
   private readonly pendingInfers = new Map<string, PendingInfer>();
+  private readonly pendingAsks = new Map<string, PendingAsk>();
 
   private status: LocalAiStatus = createInitialLocalAiStatus();
   private worker: LocalAiWorkerLike | null = null;
@@ -168,23 +183,95 @@ export class LocalAiClient {
 
     const requestId = this.allocateRequestId('infer');
     const worker = this.worker;
+    const startedAt = Date.now();
 
     return new Promise<SessionInsight>((resolve) => {
       const timerId = setTimeout(() => {
         this.pendingInfers.delete(requestId);
-        if (this.pendingInfers.size === 0 && this.status.state === 'inferring') {
-          this.updateStatus({ state: 'ready' });
-        }
-        resolve(classifySessionHeuristic(summary));
+        this.restoreReadyIfIdle();
+        const durationMs = Math.max(0, Date.now() - startedAt);
+        resolve({
+          ...classifySessionHeuristic(summary),
+          durationMs,
+          fallbackReason: `Local AI inference timed out after ${this.inferTimeoutMs}ms.`,
+        });
       }, this.inferTimeoutMs + 2_000);
 
-      this.pendingInfers.set(requestId, { summary, resolve, timerId });
+      this.pendingInfers.set(requestId, {
+        summary,
+        startedAt,
+        resolve,
+        timerId,
+      });
       this.updateStatus({ state: 'inferring' });
 
       worker.postMessage({
         type: 'infer',
         requestId,
         summary,
+        timeoutMs: this.inferTimeoutMs,
+      });
+    });
+  }
+
+  /**
+   * Answers an interactive security analyst question about a {@link SessionSummary}
+   * (and optional allowlist-only {@link CaptureSummary}).
+   * Returns a clearly labelled deterministic grounded answer immediately when local AI
+   * is not ready, or dispatches `'ask'` to the Web Worker with timeout fallback.
+   */
+  async askSession(
+    question: string,
+    summary: SessionSummary,
+    captureSummary?: CaptureSummary,
+  ): Promise<LocalAiAskResult> {
+    const safeCapture = sanitizeCaptureSummary(captureSummary);
+    if (
+      !this.worker ||
+      (this.status.state !== 'ready' && this.status.state !== 'inferring')
+    ) {
+      return {
+        answer: buildDeterministicAskAnswer(question, summary, safeCapture),
+        source: 'heuristic',
+        durationMs: 0,
+        fallbackUsed: true,
+        error: `Deterministic grounded answer (local AI is ${this.status.state}).`,
+      };
+    }
+
+    const requestId = this.allocateRequestId('ask');
+    const worker = this.worker;
+    const startedAt = Date.now();
+
+    return new Promise<LocalAiAskResult>((resolve) => {
+      const timerId = setTimeout(() => {
+        this.pendingAsks.delete(requestId);
+        this.restoreReadyIfIdle();
+        resolve({
+          answer: buildDeterministicAskAnswer(question, summary, safeCapture),
+          source: 'heuristic',
+          durationMs: Math.max(0, Date.now() - startedAt),
+          fallbackUsed: true,
+          error: `Local AI Q&A timed out after ${this.inferTimeoutMs}ms.`,
+        });
+      }, this.inferTimeoutMs + 2_000);
+
+      this.pendingAsks.set(requestId, {
+        question,
+        summary,
+        captureSummary: safeCapture,
+        startedAt,
+        resolve,
+        timerId,
+      });
+      this.updateStatus({ state: 'inferring' });
+
+      worker.postMessage({
+        type: 'ask',
+        requestId,
+        question,
+        summary,
+        ...(safeCapture ? { captureSummary: safeCapture } : {}),
         timeoutMs: this.inferTimeoutMs,
       });
     });
@@ -324,13 +411,31 @@ export class LocalAiClient {
         if (pending) {
           clearTimeout(pending.timerId);
           this.pendingInfers.delete(msg.requestId);
-          if (
-            this.pendingInfers.size === 0 &&
-            this.status.state === 'inferring'
-          ) {
-            this.updateStatus({ state: 'ready' });
-          }
-          pending.resolve(msg.insight);
+          this.restoreReadyIfIdle();
+          const durationMs =
+            msg.durationMs ??
+            msg.insight.durationMs ??
+            Math.max(0, Date.now() - pending.startedAt);
+          const fallbackReason =
+            msg.insight.fallbackReason ??
+            (msg.fallbackUsed
+              ? (msg.error ?? 'Fell back to deterministic heuristic.')
+              : undefined);
+          pending.resolve({
+            ...msg.insight,
+            durationMs,
+            ...(fallbackReason !== undefined ? { fallbackReason } : {}),
+          });
+        }
+        break;
+      }
+      case 'ask_result': {
+        const pending = this.pendingAsks.get(msg.requestId);
+        if (pending) {
+          clearTimeout(pending.timerId);
+          this.pendingAsks.delete(msg.requestId);
+          this.restoreReadyIfIdle();
+          pending.resolve(msg.result);
         }
         break;
       }
@@ -339,12 +444,42 @@ export class LocalAiClient {
     }
   }
 
+  private restoreReadyIfIdle(): void {
+    if (
+      this.pendingInfers.size === 0 &&
+      this.pendingAsks.size === 0 &&
+      this.status.state === 'inferring'
+    ) {
+      this.updateStatus({ state: 'ready' });
+    }
+  }
+
   private teardownWorker(resolvePendingInit = true): void {
     for (const [, pending] of this.pendingInfers) {
       clearTimeout(pending.timerId);
-      pending.resolve(classifySessionHeuristic(pending.summary));
+      pending.resolve({
+        ...classifySessionHeuristic(pending.summary),
+        durationMs: Math.max(0, Date.now() - pending.startedAt),
+        fallbackReason: 'Local AI worker terminated during inference.',
+      });
     }
     this.pendingInfers.clear();
+
+    for (const [, pending] of this.pendingAsks) {
+      clearTimeout(pending.timerId);
+      pending.resolve({
+        answer: buildDeterministicAskAnswer(
+          pending.question,
+          pending.summary,
+          pending.captureSummary,
+        ),
+        source: 'heuristic',
+        durationMs: Math.max(0, Date.now() - pending.startedAt),
+        fallbackUsed: true,
+        error: 'Local AI worker terminated during Q&A.',
+      });
+    }
+    this.pendingAsks.clear();
 
     if (this.worker) {
       this.worker.onmessage = null;

@@ -18,7 +18,9 @@ import {
   DEFAULT_INFER_TIMEOUT_MS,
   formatLocalAiError,
   LOCAL_AI_MODEL_MANIFEST,
+  type CaptureSummary,
   type DownloadProgress,
+  type LocalAiAskResult,
   type LocalAiBackend,
   type LocalAiDiagnostic,
   type LocalAiWorkerRequest,
@@ -114,23 +116,240 @@ export interface WorkerRuntimeDeps {
 
 const CATEGORY_SET: ReadonlySet<string> = new Set(SESSION_CATEGORIES);
 const MAX_EXPLANATION_LENGTH = 500;
+const ANALYST_MAX_NEW_TOKENS = 96;
+const MAX_QUESTION_LENGTH = 300;
+const MAX_TOP_LIST_ITEMS = 5;
 
-const SYSTEM_PROMPT = [
-  'You are a network security session analyst.',
-  'Given a privacy-sanitized SessionSummary JSON object, reply with ONLY a single valid JSON object (no markdown, no prose) with keys:',
-  `"category": one of ${JSON.stringify(SESSION_CATEGORIES)},`,
-  '"explanation": 1-2 concise sentences explaining the session posture or anomaly,',
-  '"filterChip": { "label": short string, "filterExpr": display filter expression },',
-  '"confidence": number between 0 and 1.',
+const ANALYST_SYSTEM_PROMPT = [
+  'You are a concise network security analyst.',
+  'Given an allowlisted list of network session facts, write a concise 2-3 sentence plain-English security analyst brief summarizing the traffic, cryptographic/TLS posture, and any anomalies.',
+  'Base every claim strictly on the provided facts. Do not output JSON, markdown, code blocks, or invented details.',
 ].join(' ');
 
-/** Builds the compact chat prompt from an allowlist-only {@link SessionSummary}. */
+const ASK_SYSTEM_PROMPT = [
+  'You are a concise network security analyst answering a question about a network session and optional capture summary.',
+  'Answer in 1-3 concise plain-English sentences using ONLY the provided allowlisted facts.',
+  'Do not output JSON, markdown, code blocks, or invented details.',
+].join(' ');
+
+function formatSessionFactsBullets(summary: SessionSummary): string {
+  const lines: string[] = [];
+  const portPart =
+    summary.srcPort !== undefined && summary.dstPort !== undefined
+      ? ` (ports ${summary.srcPort} -> ${summary.dstPort})`
+      : summary.dstPort !== undefined
+        ? ` (port ${summary.dstPort})`
+        : summary.srcPort !== undefined
+          ? ` (srcPort ${summary.srcPort})`
+          : '';
+  lines.push(`- Protocol: ${summary.protocol}${portPart}`);
+
+  if (summary.sni) {
+    lines.push(`- SNI: ${summary.sni}`);
+  }
+  if (summary.dnsQname) {
+    const rcodePart = summary.dnsRcode ? ` (rcode ${summary.dnsRcode})` : '';
+    lines.push(`- DNS query: ${summary.dnsQname}${rcodePart}`);
+  } else if (summary.dnsRcode) {
+    lines.push(`- DNS rcode: ${summary.dnsRcode}`);
+  }
+
+  const tlsParts: string[] = [];
+  if (summary.tlsVersion) tlsParts.push(`version ${summary.tlsVersion}`);
+  if (summary.tlsPosture) tlsParts.push(`posture ${summary.tlsPosture}`);
+  if (summary.pqcKeyExchange) tlsParts.push(`PQC kex ${summary.pqcKeyExchange}`);
+  if (summary.alpn) tlsParts.push(`ALPN ${summary.alpn}`);
+  if (tlsParts.length > 0) {
+    lines.push(`- TLS: ${tlsParts.join(', ')}`);
+  }
+  if (summary.ja4) {
+    lines.push(`- JA4: ${summary.ja4}`);
+  }
+  if (summary.asn || summary.asnOrg) {
+    const asnText =
+      summary.asn && summary.asnOrg
+        ? `${summary.asn} (${summary.asnOrg})`
+        : (summary.asn ?? summary.asnOrg);
+    lines.push(`- ASN: ${asnText}`);
+  }
+  lines.push(
+    `- Volume: ${summary.packetCount} packets, ${summary.byteCount} bytes`,
+  );
+
+  const anomalies: string[] = [];
+  if (summary.hasRetransmit || (summary.retransmitCount ?? 0) > 0) {
+    anomalies.push(
+      summary.retransmitCount
+        ? `${summary.retransmitCount} retransmits`
+        : 'retransmits',
+    );
+  }
+  if (summary.hasReset || (summary.resetCount ?? 0) > 0) {
+    anomalies.push(
+      summary.resetCount ? `${summary.resetCount} resets` : 'TCP RST',
+    );
+  }
+  if ((summary.nxdomainCount ?? 0) > 0) {
+    anomalies.push(`${summary.nxdomainCount} NXDOMAIN`);
+  }
+  for (const flag of summary.anomalyFlags) {
+    anomalies.push(flag);
+  }
+  if (anomalies.length > 0) {
+    lines.push(`- Anomalies: ${anomalies.join(', ')}`);
+  }
+
+  return lines.join('\n');
+}
+
+function sanitizeNonNegInt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : 0;
+}
+
+function sanitizeOptionalCountMap(
+  raw: unknown,
+  allowedKeys?: ReadonlySet<string>,
+): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const out: Record<string, number> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= 16) break;
+    const key = k.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 24);
+    if (!key) continue;
+    if (allowedKeys && !allowedKeys.has(key)) continue;
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+      out[key] = Math.floor(v);
+      count++;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+function sanitizeStringList(raw: unknown, maxItemLen: number): string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_TOP_LIST_ITEMS) break;
+    if (typeof item !== 'string') continue;
+    const cleaned = item
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, maxItemLen);
+    if (cleaned.length > 0) {
+      out.push(cleaned);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Strips any non-allowlisted properties from a {@link CaptureSummary} before
+ * it can enter worker prompts or fallback formatters.
+ */
+export function sanitizeCaptureSummary(
+  raw: CaptureSummary | undefined,
+): CaptureSummary | undefined {
+  if (!raw || typeof raw !== 'object') {
+    return undefined;
+  }
+  const protocolCounts = sanitizeOptionalCountMap(raw.protocolCounts);
+  const postureCounts = sanitizeOptionalCountMap(
+    raw.postureCounts,
+    new Set(['pqc', 'hybrid', 'classical', 'legacy', 'unknown']),
+  ) as CaptureSummary['postureCounts'] | undefined;
+  const anomalyCounts = sanitizeOptionalCountMap(
+    raw.anomalyCounts,
+    new Set(['retransmitSessions', 'resetSessions', 'nxdomainSessions']),
+  ) as CaptureSummary['anomalyCounts'] | undefined;
+  const topSni = sanitizeStringList(raw.topSni, 128);
+  const topAsns = sanitizeStringList(raw.topAsns, 64);
+
+  return {
+    totalPackets: sanitizeNonNegInt(raw.totalPackets),
+    totalBytes: sanitizeNonNegInt(raw.totalBytes),
+    sessionCount: sanitizeNonNegInt(raw.sessionCount),
+    ...(protocolCounts ? { protocolCounts } : {}),
+    ...(postureCounts ? { postureCounts } : {}),
+    ...(anomalyCounts ? { anomalyCounts } : {}),
+    ...(topSni ? { topSni } : {}),
+    ...(topAsns ? { topAsns } : {}),
+  };
+}
+
+function formatCaptureSummaryBullets(capture: CaptureSummary): string {
+  const lines: string[] = [
+    `- Capture totals: ${capture.sessionCount} sessions, ${capture.totalPackets} packets, ${capture.totalBytes} bytes`,
+  ];
+  if (capture.protocolCounts) {
+    const entries = Object.entries(capture.protocolCounts)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(', ');
+    if (entries) lines.push(`- Protocols: ${entries}`);
+  }
+  if (capture.postureCounts) {
+    const entries = Object.entries(capture.postureCounts)
+      .filter(([, v]) => typeof v === 'number' && v > 0)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(', ');
+    if (entries) lines.push(`- TLS postures: ${entries}`);
+  }
+  if (capture.anomalyCounts) {
+    const entries = Object.entries(capture.anomalyCounts)
+      .filter(([, v]) => typeof v === 'number' && v > 0)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(', ');
+    if (entries) lines.push(`- Capture anomalies: ${entries}`);
+  }
+  if (capture.topSni && capture.topSni.length > 0) {
+    lines.push(`- Top SNI: ${capture.topSni.join(', ')}`);
+  }
+  if (capture.topAsns && capture.topAsns.length > 0) {
+    lines.push(`- Top ASNs: ${capture.topAsns.join(', ')}`);
+  }
+  return lines.join('\n');
+}
+
+/** Builds the compact plain-text analyst chat prompt from an allowlist-only {@link SessionSummary}. */
 export function buildSessionPromptMessages(
   summary: SessionSummary,
 ): ChatMessage[] {
   return [
-    { role: 'system', content: SYSTEM_PROMPT },
-    { role: 'user', content: JSON.stringify(summary) },
+    { role: 'system', content: ANALYST_SYSTEM_PROMPT },
+    {
+      role: 'user',
+      content: `Session facts:\n${formatSessionFactsBullets(summary)}\n\nWrite a 2-3 sentence security analyst brief.`,
+    },
+  ];
+}
+
+/** Builds the compact Q&A chat prompt from allowlisted session and optional capture summaries. */
+export function buildAskPromptMessages(
+  question: string,
+  summary: SessionSummary,
+  captureSummary?: CaptureSummary,
+): ChatMessage[] {
+  const cleanQuestion = question
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_QUESTION_LENGTH);
+  const safeCapture = sanitizeCaptureSummary(captureSummary);
+  const sections = [`Session facts:\n${formatSessionFactsBullets(summary)}`];
+  if (safeCapture) {
+    sections.push(`Capture context:\n${formatCaptureSummaryBullets(safeCapture)}`);
+  }
+  sections.push(`Question: ${cleanQuestion}`);
+  return [
+    { role: 'system', content: ASK_SYSTEM_PROMPT },
+    { role: 'user', content: sections.join('\n\n') },
   ];
 }
 
@@ -430,9 +649,14 @@ function parseValidatedFilterChip(
   };
 }
 
-function hasGroundedExplanation(
+/**
+ * Checks whether plain-text or JSON prose references at least one concrete
+ * allowlisted fact from {@link SessionSummary} (or optional {@link CaptureSummary}).
+ */
+export function hasGroundedExplanation(
   explanation: string,
   summary: SessionSummary,
+  captureSummary?: CaptureSummary,
 ): boolean {
   const lower = explanation.toLowerCase();
   const factTokens: string[] = [];
@@ -491,13 +715,113 @@ function hasGroundedExplanation(
     factTokens.push(String(summary.nxdomainCount));
   }
 
+  const safeCapture = sanitizeCaptureSummary(captureSummary);
+  if (safeCapture) {
+    if (safeCapture.totalPackets > 0) {
+      factTokens.push(String(safeCapture.totalPackets));
+    }
+    if (safeCapture.totalBytes > 0) {
+      factTokens.push(String(safeCapture.totalBytes));
+    }
+    if (safeCapture.sessionCount > 0) {
+      factTokens.push(String(safeCapture.sessionCount));
+    }
+    if (safeCapture.protocolCounts) {
+      for (const proto of Object.keys(safeCapture.protocolCounts)) {
+        factTokens.push(proto.toLowerCase());
+      }
+    }
+    if (safeCapture.topSni) {
+      for (const sni of safeCapture.topSni) {
+        factTokens.push(sni.toLowerCase());
+      }
+    }
+    if (safeCapture.topAsns) {
+      for (const asn of safeCapture.topAsns) {
+        factTokens.push(asn.toLowerCase());
+      }
+    }
+  }
+
   return factTokens.some((token) => lower.includes(token));
 }
 
+const THINK_BLOCK_RE = /<think\b[^>]*>[\s\S]*?<\/think>/gi;
+const UNCLOSED_THINK_RE = /<think\b[^>]*>[\s\S]*$/gi;
+const CODE_FENCE_RE = /```[a-zA-Z0-9_-]*\s*([\s\S]*?)```/g;
+const MALFORMED_JSON_FRAGMENT_RE =
+  /[{}]|\b(?:"category"|"explanation"|"filterChip"|"confidence")\s*:/;
+const PROMPT_ECHO_PATTERNS: readonly RegExp[] = [
+  /you are a (?:concise )?network security/i,
+  /write a (?:concise )?2[–-]3 sentence/i,
+  /base every claim strictly on the provided facts/i,
+  /do not output json, markdown/i,
+  /privacy-sanitized sessionsummary/i,
+  /^\s*session facts:\s*/i,
+  /^\s*capture context:\s*/i,
+  /-\s*protocol:\s*.*-\s*volume:/is,
+];
+
+function stripProseBoilerplate(rawText: string): string {
+  let text = rawText
+    .replace(THINK_BLOCK_RE, ' ')
+    .replace(UNCLOSED_THINK_RE, ' ')
+    .replace(CODE_FENCE_RE, ' $1 ')
+    .replace(/```+/g, ' ');
+
+  // Strip common markdown headings/emphasis and leading analyst labels.
+  text = text
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(
+      /^\s*(?:security analyst brief|analyst brief|brief|summary|analysis|answer)\s*:\s*/i,
+      '',
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return text;
+}
+
+function cleanAndValidatePlainTextProse(
+  rawText: string,
+  summary: SessionSummary,
+  captureSummary?: CaptureSummary,
+): string | null {
+  if (MALFORMED_JSON_FRAGMENT_RE.test(rawText)) {
+    return null;
+  }
+
+  const cleaned = stripProseBoilerplate(rawText);
+  if (!cleaned) {
+    return null;
+  }
+
+  if (MALFORMED_JSON_FRAGMENT_RE.test(cleaned)) {
+    return null;
+  }
+
+  if (PROMPT_ECHO_PATTERNS.some((re) => re.test(cleaned))) {
+    return null;
+  }
+
+  if (!hasGroundedExplanation(cleaned, summary, captureSummary)) {
+    return null;
+  }
+
+  return cleaned.length > MAX_EXPLANATION_LENGTH
+    ? cleaned.slice(0, MAX_EXPLANATION_LENGTH).trimEnd()
+    : cleaned;
+}
+
 /**
- * Parses raw LLM text generation output into a validated {@link SessionInsight},
- * returning `null` if required fields are missing, malformed, contradictory,
- * ungrounded, or contain an invalid/hallucinated filter chip.
+ * Parses raw LLM text generation output into a validated {@link SessionInsight}.
+ * Supports both structured JSON (preserving strict category, explanation, and
+ * filter-chip validation) and plain-text analyst prose (combining validated
+ * grounded prose with `classifySessionHeuristic(summary)`'s authoritative
+ * `category` and `filterChip`). Returns `null` if output is empty, malformed,
+ * a prompt echo, contradictory, or ungrounded.
  */
 export function parseModelInsightResponse(
   rawOutput: unknown,
@@ -509,50 +833,103 @@ export function parseModelInsightResponse(
     return null;
   }
 
-  const parsed = extractJsonObject(text);
-  if (!parsed) {
-    return null;
-  }
-
-  const rawCategory = parsed.category;
-  if (typeof rawCategory !== 'string' || !CATEGORY_SET.has(rawCategory)) {
-    return null;
-  }
-  const category = rawCategory as SessionCategory;
-  if (!isCategoryConsistentWithSummary(category, summary)) {
-    return null;
-  }
-
-  const explanation =
-    typeof parsed.explanation === 'string' ? parsed.explanation.trim() : '';
-  if (!explanation || !hasGroundedExplanation(explanation, summary)) {
-    return null;
-  }
-
-  const filterChip = parseValidatedFilterChip(parsed.filterChip, summary);
-  if (!filterChip) {
-    return null;
-  }
-
   const source: InsightSource =
     backend === 'webgpu' ? 'local-llm-webgpu' : 'local-llm-wasm';
 
-  const rawConfidence = parsed.confidence;
-  const confidence =
-    typeof rawConfidence === 'number' &&
-    Number.isFinite(rawConfidence) &&
-    rawConfidence >= 0 &&
-    rawConfidence <= 1
-      ? rawConfidence
-      : 0.85;
+  const parsed = extractJsonObject(text);
+  if (parsed) {
+    const rawCategory = parsed.category;
+    if (typeof rawCategory !== 'string' || !CATEGORY_SET.has(rawCategory)) {
+      return null;
+    }
+    const category = rawCategory as SessionCategory;
+    if (!isCategoryConsistentWithSummary(category, summary)) {
+      return null;
+    }
 
+    const explanation =
+      typeof parsed.explanation === 'string' ? parsed.explanation.trim() : '';
+    if (!explanation || !hasGroundedExplanation(explanation, summary)) {
+      return null;
+    }
+
+    const filterChip = parseValidatedFilterChip(parsed.filterChip, summary);
+    if (!filterChip) {
+      return null;
+    }
+
+    const rawConfidence = parsed.confidence;
+    const confidence =
+      typeof rawConfidence === 'number' &&
+      Number.isFinite(rawConfidence) &&
+      rawConfidence >= 0 &&
+      rawConfidence <= 1
+        ? rawConfidence
+        : 0.85;
+
+    return {
+      category,
+      explanation: explanation.slice(0, MAX_EXPLANATION_LENGTH),
+      source,
+      filterChip,
+      confidence,
+    };
+  }
+
+  const prose = cleanAndValidatePlainTextProse(text, summary);
+  if (!prose) {
+    return null;
+  }
+
+  const heuristic = classifySessionHeuristic(summary);
   return {
-    category,
-    explanation: explanation.slice(0, MAX_EXPLANATION_LENGTH),
+    category: heuristic.category,
+    explanation: prose,
     source,
-    filterChip,
-    confidence,
+    filterChip: heuristic.filterChip,
+    ...(heuristic.confidence !== undefined
+      ? { confidence: heuristic.confidence }
+      : {}),
   };
+}
+
+/**
+ * Produces a deterministic, grounded plain-English answer for interactive Q&A
+ * when the local LLM is uninitialized, times out, or produces ungrounded output.
+ */
+export function buildDeterministicAskAnswer(
+  question: string,
+  summary: SessionSummary,
+  captureSummary?: CaptureSummary,
+): string {
+  const insight = classifySessionHeuristic(summary);
+  const parts: string[] = [
+    `[${insight.category}] ${insight.explanation}`,
+  ];
+
+  const safeCapture = sanitizeCaptureSummary(captureSummary);
+  if (safeCapture) {
+    const qLower = question.toLowerCase();
+    const asksCapture =
+      /capture|overall|total|all sessions|other|pcap|posture|protocol/.test(
+        qLower,
+      );
+    if (asksCapture || parts[0]!.length < 320) {
+      const postureSummary = safeCapture.postureCounts
+        ? Object.entries(safeCapture.postureCounts)
+            .filter(([, v]) => typeof v === 'number' && v > 0)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(', ')
+        : '';
+      const captureLine = `Capture context: ${safeCapture.sessionCount} sessions, ${safeCapture.totalPackets} packets (${safeCapture.totalBytes} bytes)${postureSummary ? `, TLS postures: ${postureSummary}` : ''}.`;
+      parts.push(captureLine);
+    }
+  }
+
+  const combined = parts.join(' ');
+  return combined.length > MAX_EXPLANATION_LENGTH
+    ? combined.slice(0, MAX_EXPLANATION_LENGTH).trimEnd()
+    : combined;
 }
 
 const MOBILE_UA_RE = /iphone|ipad|ipod|android|mobile/i;
@@ -898,13 +1275,20 @@ export function createLocalAiWorkerHandler(
     summary: SessionSummary,
     timeoutMs: number = DEFAULT_INFER_TIMEOUT_MS,
   ): Promise<void> {
+    const startedAt = Date.now();
     if (!generator || !activeBackend) {
+      const fallbackReason = 'Local AI model is not initialized.';
       postResponse({
         type: 'infer_result',
         requestId,
-        insight: classifySessionHeuristic(summary),
+        insight: {
+          ...classifySessionHeuristic(summary),
+          durationMs: 0,
+          fallbackReason,
+        },
         fallbackUsed: true,
-        error: 'Local AI model is not initialized.',
+        durationMs: 0,
+        error: fallbackReason,
       });
       return;
     }
@@ -916,7 +1300,7 @@ export function createLocalAiWorkerHandler(
       const messages = buildSessionPromptMessages(summary);
       const output = await withTimeout(
         generator(messages, {
-          max_new_tokens: 180,
+          max_new_tokens: ANALYST_MAX_NEW_TOKENS,
           do_sample: false,
           temperature: 0,
           return_full_text: false,
@@ -924,35 +1308,150 @@ export function createLocalAiWorkerHandler(
         timeoutMs,
       );
 
+      const durationMs = Math.max(0, Date.now() - startedAt);
       const insight = parseModelInsightResponse(output, summary, backend);
       if (insight) {
         postResponse({ type: 'state', state: 'ready', backend, error: null });
         postResponse({
           type: 'infer_result',
           requestId,
-          insight,
+          insight: { ...insight, durationMs },
           fallbackUsed: false,
+          durationMs,
         });
         return;
       }
 
+      const fallbackReason =
+        'Malformed or ungrounded model output; fell back to deterministic heuristic.';
       postResponse({ type: 'state', state: 'ready', backend, error: null });
       postResponse({
         type: 'infer_result',
         requestId,
-        insight: classifySessionHeuristic(summary),
+        insight: {
+          ...classifySessionHeuristic(summary),
+          durationMs,
+          fallbackReason,
+        },
         fallbackUsed: true,
-        error: 'Malformed model output; fell back to deterministic heuristic.',
+        durationMs,
+        error: fallbackReason,
       });
     } catch (err) {
+      const durationMs = Math.max(0, Date.now() - startedAt);
       const message = err instanceof Error ? err.message : String(err);
       postResponse({ type: 'state', state: 'ready', backend, error: null });
       postResponse({
         type: 'infer_result',
         requestId,
-        insight: classifySessionHeuristic(summary),
+        insight: {
+          ...classifySessionHeuristic(summary),
+          durationMs,
+          fallbackReason: message,
+        },
         fallbackUsed: true,
+        durationMs,
         error: message,
+      });
+    }
+  }
+
+  async function handleAsk(
+    requestId: string,
+    question: string,
+    summary: SessionSummary,
+    captureSummary?: CaptureSummary,
+    timeoutMs: number = DEFAULT_INFER_TIMEOUT_MS,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    if (!generator || !activeBackend) {
+      const result: LocalAiAskResult = {
+        answer: buildDeterministicAskAnswer(question, summary, captureSummary),
+        source: 'heuristic',
+        durationMs: 0,
+        fallbackUsed: true,
+        error: 'Local AI model is not initialized.',
+      };
+      postResponse({ type: 'ask_result', requestId, result });
+      return;
+    }
+
+    const backend = activeBackend;
+    const source: InsightSource =
+      backend === 'webgpu' ? 'local-llm-webgpu' : 'local-llm-wasm';
+    postResponse({ type: 'state', state: 'inferring', backend, error: null });
+
+    try {
+      const messages = buildAskPromptMessages(
+        question,
+        summary,
+        captureSummary,
+      );
+      const output = await withTimeout(
+        generator(messages, {
+          max_new_tokens: ANALYST_MAX_NEW_TOKENS,
+          do_sample: false,
+          temperature: 0,
+          return_full_text: false,
+        }),
+        timeoutMs,
+      );
+
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const rawText = extractGeneratedText(output);
+      const answer = rawText
+        ? cleanAndValidatePlainTextProse(rawText, summary, captureSummary)
+        : null;
+
+      postResponse({ type: 'state', state: 'ready', backend, error: null });
+      if (answer) {
+        postResponse({
+          type: 'ask_result',
+          requestId,
+          result: {
+            answer,
+            source,
+            durationMs,
+            fallbackUsed: false,
+          },
+        });
+        return;
+      }
+
+      postResponse({
+        type: 'ask_result',
+        requestId,
+        result: {
+          answer: buildDeterministicAskAnswer(
+            question,
+            summary,
+            captureSummary,
+          ),
+          source: 'heuristic',
+          durationMs,
+          fallbackUsed: true,
+          error:
+            'Model answer failed grounding validation; fell back to deterministic answer.',
+        },
+      });
+    } catch (err) {
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const message = err instanceof Error ? err.message : String(err);
+      postResponse({ type: 'state', state: 'ready', backend, error: null });
+      postResponse({
+        type: 'ask_result',
+        requestId,
+        result: {
+          answer: buildDeterministicAskAnswer(
+            question,
+            summary,
+            captureSummary,
+          ),
+          source: 'heuristic',
+          durationMs,
+          fallbackUsed: true,
+          error: message,
+        },
       });
     }
   }
@@ -982,6 +1481,15 @@ export function createLocalAiWorkerHandler(
         break;
       case 'infer':
         await handleInfer(req.requestId, req.summary, req.timeoutMs);
+        break;
+      case 'ask':
+        await handleAsk(
+          req.requestId,
+          req.question,
+          req.summary,
+          req.captureSummary,
+          req.timeoutMs,
+        );
         break;
       case 'dispose':
         await handleDispose(req.requestId);

@@ -124,4 +124,6 @@ export interface SessionInsight {
   readonly source: InsightSource;
   readonly filterChip: FilterChipSpec;
   readonly confidence?: number;
+  readonly durationMs?: number;
+  readonly fallbackReason?: string;
 }
