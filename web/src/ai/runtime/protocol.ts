@@ -64,6 +64,7 @@ export interface DownloadProgress {
 export type LocalAiDiagnosticCode =
   | 'webgpu-unavailable-fallback-wasm'
   | 'webgpu-init-failed-fallback-wasm'
+  | 'onnx-backend-init-failed'
   | 'network-fetch-failed'
   | 'worker-error';
 
@@ -154,18 +155,36 @@ export function createInitialLocalAiStatus(): LocalAiStatus {
   };
 }
 
+const ONNX_BACKEND_ERROR_RE =
+  /no available backend found|ERR:\s*\[(?:webgpu|wasm)\]|ort-wasm/i;
+
 const NETWORK_ERROR_RE =
   /failed to fetch|networkerror|load failed|err_blocked_by_client|content[- ]security[- ]policy|\bcsp\b/i;
 
 /**
- * Translates opaque browser fetch/CSP errors into actionable diagnostic messages
- * referencing {@link LOCAL_AI_MODEL_MANIFEST.allowedHosts}.
+ * Translates opaque ONNX Runtime / browser fetch / CSP errors into actionable
+ * diagnostic messages. ONNX backend init errors are matched before generic
+ * network patterns so `TypeError: Load failed` inside `ERR: [webgpu]`/`ERR: [wasm]`
+ * is not misattributed to Hugging Face `connect-src`.
  */
 export function formatLocalAiError(err: unknown): {
   readonly message: string;
   readonly diagnostic: LocalAiDiagnostic;
 } {
   const rawMessage = err instanceof Error ? err.message : String(err);
+  if (ONNX_BACKEND_ERROR_RE.test(rawMessage)) {
+    const message = `ONNX Runtime backend initialization failed (${rawMessage}). Ensure same-origin /onnx/ WebAssembly assets are served and WebAssembly is enabled.`;
+    return {
+      message,
+      diagnostic: {
+        code: 'onnx-backend-init-failed',
+        severity: 'error',
+        message:
+          'ONNX Runtime WebAssembly/WebGPU backend failed to initialize. Verify same-origin /onnx/ runtime assets and WebAssembly support.',
+        detail: rawMessage,
+      },
+    };
+  }
   if (NETWORK_ERROR_RE.test(rawMessage)) {
     const hosts = LOCAL_AI_MODEL_MANIFEST.allowedHosts.join(', ');
     const message = `Model download failed (${rawMessage}). Verify network connectivity and ensure Content-Security-Policy connect-src allows ${hosts}.`;

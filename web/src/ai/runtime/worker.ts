@@ -44,12 +44,24 @@ export type TextGenerationRunner = ((
   dispose?: () => Promise<void> | void;
 };
 
+/** ONNX Runtime Web WASM backend environment settings exposed by `@huggingface/transformers`. */
+export interface OnnxWasmEnvLike {
+  wasmPaths?: string | Record<string, string>;
+  numThreads?: number;
+  proxy?: boolean;
+}
+
 /** Subset of `@huggingface/transformers` v3 used by the worker. */
 export interface TransformersModuleLike {
   readonly env?: {
     allowLocalModels?: boolean;
     allowRemoteModels?: boolean;
     useBrowserCache?: boolean;
+    backends?: {
+      onnx?: {
+        wasm?: OnnxWasmEnvLike;
+      };
+    };
   };
   readonly pipeline: (
     task: 'text-generation',
@@ -74,6 +86,8 @@ export interface WorkerRuntimeDeps {
   readonly loadTransformers?: () => Promise<TransformersModuleLike>;
   readonly getNavigator?: () => NavigatorGpuLike | undefined;
   readonly isWasmSupported?: () => boolean;
+  readonly getLocationHref?: () => string | undefined;
+  readonly isCrossOriginIsolated?: () => boolean;
 }
 
 const CATEGORY_SET: ReadonlySet<string> = new Set(SESSION_CATEGORIES);
@@ -536,6 +550,29 @@ export async function detectWebGpuSupport(
   }
 }
 
+/**
+ * Resolves the same-origin `/onnx/` base URL for self-hosted ONNX Runtime Web
+ * WASM assets, avoiding third-party CDN fallbacks blocked by strict CSP.
+ */
+export function resolveOnnxWasmBaseUrl(
+  locationHref: string | undefined = (
+    globalThis as { location?: { href?: string } }
+  ).location?.href,
+): string {
+  if (!locationHref) {
+    return '/onnx/';
+  }
+  try {
+    const parsed = new URL(locationHref);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return `${parsed.origin}/onnx/`;
+    }
+  } catch {
+    // Fall back to relative `/onnx/` when locationHref is not a valid URL.
+  }
+  return '/onnx/';
+}
+
 async function defaultLoadTransformers(): Promise<TransformersModuleLike> {
   const mod = await import('@huggingface/transformers');
   return mod as unknown as TransformersModuleLike;
@@ -573,6 +610,15 @@ export function createLocalAiWorkerHandler(
     deps.getNavigator ??
     (() => (globalThis as { navigator?: NavigatorGpuLike }).navigator);
   const isWasmSupported = deps.isWasmSupported ?? defaultIsWasmSupported;
+  const getLocationHref =
+    deps.getLocationHref ??
+    (() => (globalThis as { location?: { href?: string } }).location?.href);
+  const isCrossOriginIsolated =
+    deps.isCrossOriginIsolated ??
+    (() =>
+      Boolean(
+        (globalThis as { crossOriginIsolated?: unknown }).crossOriginIsolated,
+      ));
 
   let generator: TextGenerationRunner | null = null;
   let activeBackend: LocalAiBackend | null = null;
@@ -615,6 +661,14 @@ export function createLocalAiWorkerHandler(
         transformers.env.allowLocalModels = false;
         transformers.env.allowRemoteModels = true;
         transformers.env.useBrowserCache = true;
+        const backends = (transformers.env.backends ??= {});
+        const onnx = (backends.onnx ??= {});
+        const wasm = (onnx.wasm ??= {});
+        wasm.wasmPaths = resolveOnnxWasmBaseUrl(getLocationHref());
+        if (!isCrossOriginIsolated()) {
+          wasm.numThreads = 1;
+          wasm.proxy = false;
+        }
       }
 
       const progressCallback = (info: Record<string, unknown>) => {
