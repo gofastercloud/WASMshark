@@ -135,6 +135,9 @@ export function createPacketTable(
   root.className = 'inspector-packet-table';
   root.setAttribute('aria-label', 'Packet list');
 
+  const inner = doc.createElement('div');
+  inner.className = 'packet-table-inner';
+
   const header = doc.createElement('div');
   header.className = 'packet-table-header';
   header.setAttribute('role', 'row');
@@ -163,6 +166,7 @@ export function createPacketTable(
   viewport.setAttribute('aria-label', 'Packets');
   viewport.style.height = `${viewportHeight}px`;
   viewport.style.overflowY = 'auto';
+  viewport.style.overflowX = 'hidden';
   viewport.style.position = 'relative';
 
   const spacer = doc.createElement('div');
@@ -179,7 +183,8 @@ export function createPacketTable(
 
   spacer.append(rowsLayer);
   viewport.append(spacer);
-  root.append(header, viewport);
+  inner.append(header, viewport);
+  root.append(inner);
   container.append(root);
 
   const createRowElement = (row: PacketRow, rowIndex: number): HTMLElement => {

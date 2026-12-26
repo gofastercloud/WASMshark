@@ -97,6 +97,67 @@ describe('dark-room CSS & CSP-safe favicon regression', () => {
     expect(rowBlock).not.toMatch(/(?:^|;)\s*transform\s*:/);
   });
 
+  it('synchronises PacketTable horizontal scroll via .inspector-packet-table and .packet-table-inner', () => {
+    const tableBlock = extractRuleBlock(stylesCss, '.inspector-packet-table');
+    expect(tableBlock).toMatch(/min-width\s*:\s*0\s*;/);
+    expect(tableBlock).toMatch(/overflow-x\s*:\s*auto\s*;/);
+    expect(tableBlock).toMatch(/overflow-y\s*:\s*hidden\s*;/);
+
+    const innerBlock = extractRuleBlock(stylesCss, '.packet-table-inner');
+    expect(innerBlock).toMatch(/width\s*:\s*100%\s*;/);
+    expect(innerBlock).toMatch(/min-width\s*:\s*1094px\s*;/);
+    expect(innerBlock).toMatch(/display\s*:\s*flex\s*;/);
+    expect(innerBlock).toMatch(/flex-direction\s*:\s*column\s*;/);
+
+    const viewportBlock = extractRuleBlock(stylesCss, '.packet-table-viewport');
+    expect(viewportBlock).toMatch(/overflow-y\s*:\s*auto\s*;/);
+    expect(viewportBlock).toMatch(/overflow-x\s*:\s*hidden\s*;/);
+  });
+
+  it('defines responsive .workspace-detail-grid breakpoints and min-width: 0 containment', () => {
+    const gridBlock = extractRuleBlock(stylesCss, '.workspace-detail-grid');
+    expect(gridBlock).toMatch(/grid-template-columns\s*:\s*minmax\(0,\s*1fr\)\s*;/);
+
+    const childBlock = extractRuleBlock(stylesCss, '.workspace-detail-grid > *');
+    expect(childBlock).toMatch(/min-width\s*:\s*0\s*;/);
+
+    const bp900 = stylesCss.match(
+      /@media\s*\(min-width:\s*900px\)\s*\{([\s\S]*?\}\s*)\}/,
+    );
+    expect(bp900, 'Expected @media (min-width: 900px) block').not.toBeNull();
+    expect(bp900?.[1]).toMatch(
+      /\.workspace-detail-grid\s*\{[^}]*grid-template-columns\s*:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)\s*;/,
+    );
+
+    const bp1400 = stylesCss.match(
+      /@media\s*\(min-width:\s*1400px\)\s*\{([\s\S]*?\}\s*)\}/,
+    );
+    expect(bp1400, 'Expected @media (min-width: 1400px) block').not.toBeNull();
+    expect(bp1400?.[1]).toMatch(
+      /\.workspace-detail-grid\s*\{[^}]*grid-template-columns\s*:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)\s*;/,
+    );
+  });
+
+  it('contains DissectionTree and HexViewer overflow without clipping', () => {
+    const treeBlock = extractRuleBlock(stylesCss, '.inspector-dissection-tree');
+    expect(treeBlock).toMatch(/min-width\s*:\s*0\s*;/);
+    expect(treeBlock).toMatch(/overflow-x\s*:\s*auto\s*;/);
+
+    const hexBlock = extractRuleBlock(stylesCss, '.inspector-hex-viewer');
+    expect(hexBlock).toMatch(/min-width\s*:\s*0\s*;/);
+    expect(hexBlock).toMatch(/overflow-x\s*:\s*auto\s*;/);
+
+    const hexRowBlock = extractRuleBlock(stylesCss, '.hex-row');
+    expect(hexRowBlock).toMatch(/white-space\s*:\s*nowrap\s*;/);
+    expect(hexRowBlock).toMatch(/width\s*:\s*max-content\s*;/);
+    expect(hexRowBlock).toMatch(/min-width\s*:\s*100%\s*;/);
+
+    for (const colSelector of ['.hex-offset', '.hex-bytes', '.hex-ascii']) {
+      expect(stylesCss).toContain(colSelector);
+    }
+    expect(stylesCss).toContain('.hex-viewer-viewport');
+  });
+
   it('includes a CSP-safe data:image/svg+xml favicon without weakening CSP', () => {
     expect(indexHtml).toMatch(
       /<link[^>]*rel=["']icon["'][^>]*type=["']image\/svg\+xml["'][^>]*href=["']data:image\/svg\+xml,/is,
