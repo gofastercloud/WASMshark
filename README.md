@@ -12,4 +12,10 @@ WASMshark brings high-throughput packet inspection directly to the browser with 
 
 ## Status
 
-Early repository bootstrap. Toolchain, capture parser, dissector pipeline, and browser visualiser are not yet implemented.
+Active development. The Blood-to-WASM32 capture parser/dissector (`src/`) and browser UI (`web/`) are implemented; see [CONTRIBUTING.md](CONTRIBUTING.md) for local build and test instructions.
+
+## Contributing & Governance
+
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, local development workflow, coding standards, and pre-push verification.
+- **Security:** See [SECURITY.md](SECURITY.md) for our zero-upload browser security model and how to report vulnerabilities privately.
+- **Code of Conduct:** Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
