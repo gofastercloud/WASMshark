@@ -1,12 +1,10 @@
 /** Half-open byte range `[offset, offset + length)` within a packet buffer. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface ByteRange {
   readonly offset: number;
   readonly length: number;
 }
 
 /** Hierarchical L2-L7 protocol dissection tree node. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface DissectionNode {
   readonly id: string;
   readonly label: string;
@@ -18,7 +16,6 @@ export interface DissectionNode {
 }
 
 /** Configuration options for {@link createDissectionTree}. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface DissectionTreeOptions {
   readonly nodes: readonly DissectionNode[];
   readonly selectedId?: string | null;
@@ -29,7 +26,6 @@ export interface DissectionTreeOptions {
 }
 
 /** Imperative handle returned by {@link createDissectionTree}. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface DissectionTreeHandle {
   readonly root: HTMLElement;
   setNodes(nodes: readonly DissectionNode[]): void;
@@ -45,7 +41,6 @@ export interface DissectionTreeHandle {
  * Finds the deepest node in `nodes` whose `[offset, offset + length)` byte
  * range contains `byteOffset`.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export function findDeepestNodeAtOffset(
   nodes: readonly DissectionNode[],
   byteOffset: number,
@@ -87,7 +82,6 @@ function collectAllExpandableIds(
  * Creates a collapsible L2-L7 protocol dissection tree where every node
  * exposes its `[offset, length)` byte range and notifies `onSelect` on click.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export function createDissectionTree(
   container: HTMLElement,
   options: DissectionTreeOptions,

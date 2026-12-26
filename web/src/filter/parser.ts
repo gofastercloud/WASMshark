@@ -547,7 +547,6 @@ class FilterParser {
  * Parses a Wireshark-style display-filter string into a typed AST and
  * non-throwing syntax/semantic diagnostics.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export function parseFilter(input: string): ParseFilterResult {
   if (input.trim().length === 0) {
     return { ast: null, diagnostics: [] };

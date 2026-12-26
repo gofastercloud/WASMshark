@@ -6,7 +6,6 @@ import {
 } from '../../filter/index.ts';
 
 /** Current validation and suggestion state of the display-filter bar. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface FilterBarState {
   readonly value: string;
   readonly ok: boolean;
@@ -16,7 +15,6 @@ export interface FilterBarState {
 }
 
 /** Configuration options for {@link createFilterBar}. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface FilterBarOptions {
   readonly value?: string;
   readonly placeholder?: string;
@@ -27,7 +25,6 @@ export interface FilterBarOptions {
 }
 
 /** Imperative handle returned by {@link createFilterBar}. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface FilterBarHandle {
   readonly root: HTMLElement;
   getState(): FilterBarState;
@@ -73,7 +70,6 @@ function formatDiagnostic(diag: FilterDiagnostic): string {
  * Splices an autocomplete suggestion into the current filter expression and
  * returns the resulting string and updated caret position.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export function applyFilterSuggestionText(
   currentValue: string,
   suggestion: FilterSuggestion,
@@ -97,7 +93,6 @@ export function applyFilterSuggestionText(
  * with live syntax validation, inline error span messaging, and clickable
  * autocomplete suggestion chips.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export function createFilterBar(
   container: HTMLElement,
   options: FilterBarOptions = {},

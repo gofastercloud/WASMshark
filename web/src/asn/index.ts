@@ -38,7 +38,6 @@ export {
  * Unified offline ASN resolver facade backed by the built-in static prefix
  * table and optional in-memory CSV/TSV overlays.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export class AsnResolver {
   private trie: AsnTrie;
 

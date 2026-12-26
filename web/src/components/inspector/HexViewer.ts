@@ -6,14 +6,12 @@ import {
 import { computeVisibleWindow, type VirtualWindow } from './PacketTable.ts';
 
 /** Clamped half-open byte range `[start, end)` guaranteed within `[0, bufferLength]`. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface ClampedByteRange {
   readonly start: number;
   readonly end: number;
 }
 
 /** Configuration options for {@link createHexViewer}. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface HexViewerOptions {
   readonly bytes: Uint8Array;
   readonly highlightRange?: ByteRange | null;
@@ -30,7 +28,6 @@ export interface HexViewerOptions {
 }
 
 /** Imperative handle returned by {@link createHexViewer}. */
-//bsq:future-use gofastercloud/wasmshark#4
 export interface HexViewerHandle {
   readonly root: HTMLElement;
   setBytes(bytes: Uint8Array): void;
@@ -50,7 +47,6 @@ const DEFAULT_OVERSCAN = 4;
  * Safely clamps a `[offset, offset + length)` byte range to `[0, bufferLength]`.
  * Returns `null` when the range is empty, invalid, or completely outside bounds.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export function clampByteRange(
   range: ByteRange | null | undefined,
   bufferLength: number,
@@ -95,7 +91,6 @@ function toAsciiChar(value: number): string {
  * to selected dissection byte ranges and resolves byte clicks to the deepest
  * matching dissection field when `dissectionNodes` are provided.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export function createHexViewer(
   container: HTMLElement,
   options: HexViewerOptions,

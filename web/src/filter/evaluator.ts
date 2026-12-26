@@ -364,7 +364,6 @@ function compileNode(node: FilterExpr, resolver: AsnResolver): RecordPredicate {
  * Empty or whitespace-only expressions compile to an always-true predicate.
  * Invalid expressions fail closed with `ok: false` and diagnostics.
  */
-//bsq:future-use gofastercloud/wasmshark#4
 export function compileFilter(
   input: string,
   options: CompileFilterOptions = {},
