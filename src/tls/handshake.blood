@@ -1,0 +1,457 @@
+namespace wasmshark.tls
+
+/// RFC 8446 Section 4.1.3 HelloRetryRequest sentinel random (SHA-256("HelloRetryRequest")).
+priv const HRR_SENTINEL_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+    0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+    0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+]
+
+/// Context codes for `TlsParseError.InvalidLength`.
+priv const CTX_SESSION_ID: u8 = 1
+priv const CTX_CIPHER_SUITES: u8 = 2
+priv const CTX_COMPRESSION: u8 = 3
+priv const CTX_SUPPORTED_GROUPS: u8 = 4
+priv const CTX_SIGNATURE_ALGS: u8 = 5
+priv const CTX_SUPPORTED_VERSIONS: u8 = 6
+
+/// Copies a borrowed `[u8]` slice into an owned `Vec<u8>` via `std.bytes.Bytes`.
+priv fn copy_bytes(slice: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(slice)
+    b.into_vec()
+}
+
+priv fn read_u8_checked(mut r: std.bytes.Reader) -> u8 fails { TlsParseError } {
+    let avail = r.remaining()
+    let .Some(v) = r.u8() else {
+        fail .Truncated { needed: 1, available: avail }
+    }
+    v
+}
+
+priv fn read_u16_checked(mut r: std.bytes.Reader) -> u16 fails { TlsParseError } {
+    let avail = r.remaining()
+    let .Some(v) = r.u16_be() else {
+        fail .Truncated { needed: 2, available: avail }
+    }
+    v
+}
+
+priv fn read_u24_checked(mut r: std.bytes.Reader) -> u32 fails { TlsParseError } {
+    let avail = r.remaining()
+    if avail < 3 {
+        fail .Truncated { needed: 3, available: avail }
+    }
+    let b0 = read_u8_checked(mut r)?
+    let lo = read_u16_checked(mut r)?
+    (b0.to_u32() << 16) | lo.to_u32()
+}
+
+priv fn read_slice_checked(mut r: std.bytes.Reader, len: u64) -> [u8] fails { TlsParseError } {
+    let avail = r.remaining()
+    if avail < len {
+        fail .Truncated { needed: len, available: avail }
+    }
+    let .Some(slice) = r.take(len) else {
+        fail .Truncated { needed: len, available: avail }
+    }
+    slice
+}
+
+priv fn read_bytes_vec(mut r: std.bytes.Reader, len: u64) -> Vec<u8> fails { TlsParseError } {
+    let slice = read_slice_checked(mut r, len)?
+    copy_bytes(slice)
+}
+
+/// Reads `byte_len` bytes as big-endian `u16` values, failing if `byte_len` is odd.
+priv fn read_u16_list(mut r: std.bytes.Reader, byte_len: u64, context: u8) -> Vec<u16> fails { TlsParseError } {
+    if (byte_len & 1) != 0 {
+        fail .InvalidLength { context, length: byte_len }
+    }
+    let slice = read_slice_checked(mut r, byte_len)?
+    let lr = std.bytes.Reader.new(slice)
+    let count = byte_len / 2
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for _i in 0..count {
+        let v = read_u16_checked(mut lr)?
+        out.push(v)
+    }
+    out
+}
+
+/// Returns `true` when `random` matches the RFC 8446 HelloRetryRequest sentinel.
+pub fn is_hello_retry_request_random(random: [u8]) -> bool {
+    if random.len() != 32 {
+        return false
+    }
+    std.bytes.cmp(random, HRR_SENTINEL_RANDOM) == .Equal
+}
+
+priv fn parse_ext_sni(mut er: std.bytes.Reader, mut out: TlsExtensions) fails { TlsParseError } {
+    if er.is_empty() {
+        return
+    }
+    let list_len = read_u16_checked(mut er)?
+    let list_slice = read_slice_checked(mut er, list_len.to_u64())?
+    let lr = std.bytes.Reader.new(list_slice)
+    while !lr.is_empty() {
+        let name_type = read_u8_checked(mut lr)?
+        let name_len = read_u16_checked(mut lr)?
+        let name_bytes = read_slice_checked(mut lr, name_len.to_u64())?
+        if name_type == 0 {
+            out.sni.push(std.text.from_utf8_lossy(name_bytes))
+        }
+    }
+    if !er.is_empty() {
+        fail .MalformedExtension { ext_type: EXT_SERVER_NAME }
+    }
+}
+
+priv fn parse_ext_supported_groups(mut er: std.bytes.Reader, mut out: TlsExtensions) fails { TlsParseError } {
+    let list_len = read_u16_checked(mut er)?
+    let groups = read_u16_list(mut er, list_len.to_u64(), CTX_SUPPORTED_GROUPS)?
+    if !er.is_empty() {
+        fail .MalformedExtension { ext_type: EXT_SUPPORTED_GROUPS }
+    }
+    for g in groups {
+        out.supported_groups.push(g)
+    }
+}
+
+priv fn parse_ext_signature_algorithms(mut er: std.bytes.Reader, mut out: TlsExtensions) fails { TlsParseError } {
+    let list_len = read_u16_checked(mut er)?
+    let algs = read_u16_list(mut er, list_len.to_u64(), CTX_SIGNATURE_ALGS)?
+    if !er.is_empty() {
+        fail .MalformedExtension { ext_type: EXT_SIGNATURE_ALGORITHMS }
+    }
+    for alg in algs {
+        out.signature_algorithms.push(alg)
+    }
+}
+
+priv fn parse_ext_alpn(mut er: std.bytes.Reader, mut out: TlsExtensions) fails { TlsParseError } {
+    let list_len = read_u16_checked(mut er)?
+    let list_slice = read_slice_checked(mut er, list_len.to_u64())?
+    let lr = std.bytes.Reader.new(list_slice)
+    while !lr.is_empty() {
+        let proto_len = read_u8_checked(mut lr)?
+        if proto_len == 0 {
+            fail .MalformedExtension { ext_type: EXT_ALPN }
+        }
+        let proto_bytes = read_slice_checked(mut lr, proto_len.to_u64())?
+        out.alpn.push(std.text.from_utf8_lossy(proto_bytes))
+    }
+    if !er.is_empty() {
+        fail .MalformedExtension { ext_type: EXT_ALPN }
+    }
+}
+
+priv fn parse_ext_supported_versions(mut er: std.bytes.Reader, is_server: bool, mut out: TlsExtensions) fails { TlsParseError } {
+    if is_server {
+        if er.remaining() != 2 {
+            fail .MalformedExtension { ext_type: EXT_SUPPORTED_VERSIONS }
+        }
+        let ver = read_u16_checked(mut er)?
+        out.supported_versions.push(ver)
+        return
+    }
+    let list_len = read_u8_checked(mut er)?
+    let vers = read_u16_list(mut er, list_len.to_u64(), CTX_SUPPORTED_VERSIONS)?
+    if !er.is_empty() {
+        fail .MalformedExtension { ext_type: EXT_SUPPORTED_VERSIONS }
+    }
+    for v in vers {
+        out.supported_versions.push(v)
+    }
+}
+
+priv fn read_key_share_entry(mut r: std.bytes.Reader) -> KeyShareEntry fails { TlsParseError } {
+    let group = read_u16_checked(mut r)?
+    let key_exchange_len = read_u16_checked(mut r)?
+    let ke_slice = read_slice_checked(mut r, key_exchange_len.to_u64())?
+    KeyShareEntry {
+        group,
+        key_exchange_len,
+        key_exchange: copy_bytes(ke_slice),
+    }
+}
+
+priv fn parse_ext_key_share(mut er: std.bytes.Reader, is_server: bool, is_hrr: bool, mut out: TlsExtensions) fails { TlsParseError } {
+    if is_hrr {
+        if er.remaining() != 2 {
+            fail .MalformedExtension { ext_type: EXT_KEY_SHARE }
+        }
+        let group = read_u16_checked(mut er)?
+        out.key_shares.push(KeyShareEntry {
+            group,
+            key_exchange_len: 0,
+            key_exchange: [],
+        })
+        return
+    }
+    if is_server {
+        let entry = read_key_share_entry(mut er)?
+        if !er.is_empty() {
+            fail .MalformedExtension { ext_type: EXT_KEY_SHARE }
+        }
+        out.key_shares.push(move entry)
+        return
+    }
+    let shares_len = read_u16_checked(mut er)?
+    let shares_slice = read_slice_checked(mut er, shares_len.to_u64())?
+    let sr = std.bytes.Reader.new(shares_slice)
+    while !sr.is_empty() {
+        let entry = read_key_share_entry(mut sr)?
+        out.key_shares.push(move entry)
+    }
+    if !er.is_empty() {
+        fail .MalformedExtension { ext_type: EXT_KEY_SHARE }
+    }
+}
+
+priv fn parse_ext_psk(mut er: std.bytes.Reader, is_server: bool, mut out: TlsExtensions) fails { TlsParseError } {
+    out.has_psk = true
+    if is_server {
+        if er.remaining() != 2 {
+            fail .MalformedExtension { ext_type: EXT_PRE_SHARED_KEY }
+        }
+        let selected = read_u16_checked(mut er)?
+        out.psk_selected_identity = .Some(selected)
+        return
+    }
+    let ids_len = read_u16_checked(mut er)?
+    let ids_slice = read_slice_checked(mut er, ids_len.to_u64())?
+    let ir = std.bytes.Reader.new(ids_slice)
+    let count: u16 = 0
+    while !ir.is_empty() {
+        let id_len = read_u16_checked(mut ir)?
+        let _ = read_slice_checked(mut ir, id_len.to_u64())?
+        let _ = read_slice_checked(mut ir, 4)?
+        count += 1
+    }
+    let binders_len = read_u16_checked(mut er)?
+    let _ = read_slice_checked(mut er, binders_len.to_u64())?
+    if !er.is_empty() {
+        fail .MalformedExtension { ext_type: EXT_PRE_SHARED_KEY }
+    }
+    out.psk_identities_count = count
+}
+
+priv fn parse_ext_psk_modes(mut er: std.bytes.Reader, mut out: TlsExtensions) fails { TlsParseError } {
+    out.has_psk = true
+    let modes_len = read_u8_checked(mut er)?
+    let modes_slice = read_slice_checked(mut er, modes_len.to_u64())?
+    for i in 0..modes_slice.len() {
+        out.psk_modes.push(modes_slice[i])
+    }
+    if !er.is_empty() {
+        fail .MalformedExtension { ext_type: EXT_PSK_KEY_EXCHANGE_MODES }
+    }
+}
+
+priv fn parse_ext_ech(mut er: std.bytes.Reader, mut out: TlsExtensions) {
+    out.has_ech = true
+    if !er.is_empty() {
+        if er.u8() is .Some(t) {
+            out.ech_client_hello_type = .Some(t)
+        }
+    }
+}
+
+/// Context distinguishing wire layouts of TLS extensions across handshake messages.
+@derive(Copy, Eq, Show)
+pub enum ExtensionContext {
+    ClientHello
+    ServerHello
+    HelloRetryRequest
+}
+
+/// Parses a TLS extensions block (without the outer 2-byte total length prefix).
+pub fn parse_extensions(data: [u8], ctx: ExtensionContext) -> TlsExtensions fails { TlsParseError } {
+    let is_server = match ctx {
+        .ClientHello => false,
+        .ServerHello => true,
+        .HelloRetryRequest => true,
+    }
+    let is_hrr = match ctx {
+        .HelloRetryRequest => true,
+        .ClientHello => false,
+        .ServerHello => false,
+    }
+    let r = std.bytes.Reader.new(data)
+    let out = TlsExtensions.empty()
+    while !r.is_empty() {
+        if out.raw_extension_ids.len() >= MAX_TLS_EXTENSIONS {
+            fail .TooManyExtensions { max: MAX_TLS_EXTENSIONS }
+        }
+        let ext_type = read_u16_checked(mut r)?
+        let ext_len = read_u16_checked(mut r)?
+        let ext_slice = read_slice_checked(mut r, ext_len.to_u64())?
+        out.raw_extension_ids.push(ext_type)
+
+        let er = std.bytes.Reader.new(ext_slice)
+        if ext_type == EXT_SERVER_NAME {
+            parse_ext_sni(mut er, mut out)?
+        } else if ext_type == EXT_SUPPORTED_GROUPS {
+            parse_ext_supported_groups(mut er, mut out)?
+        } else if ext_type == EXT_SIGNATURE_ALGORITHMS {
+            parse_ext_signature_algorithms(mut er, mut out)?
+        } else if ext_type == EXT_ALPN {
+            parse_ext_alpn(mut er, mut out)?
+        } else if ext_type == EXT_SUPPORTED_VERSIONS {
+            parse_ext_supported_versions(mut er, is_server, mut out)?
+        } else if ext_type == EXT_KEY_SHARE {
+            parse_ext_key_share(mut er, is_server, is_hrr, mut out)?
+        } else if ext_type == EXT_PRE_SHARED_KEY {
+            parse_ext_psk(mut er, is_server, mut out)?
+        } else if ext_type == EXT_PSK_KEY_EXCHANGE_MODES {
+            parse_ext_psk_modes(mut er, mut out)?
+        } else if ext_type == EXT_ENCRYPTED_CLIENT_HELLO {
+            parse_ext_ech(mut er, mut out)
+        }
+    }
+    out
+}
+
+/// Parses a length-prefixed extensions block (`u16` length + extension bytes) and rejects trailing bytes.
+priv fn read_extensions_block(mut r: std.bytes.Reader, ctx: ExtensionContext) -> TlsExtensions fails { TlsParseError } {
+    let ext_total_len = read_u16_checked(mut r)?
+    let ext_slice = read_slice_checked(mut r, ext_total_len.to_u64())?
+    let extensions = parse_extensions(ext_slice, ctx)?
+    if !r.is_empty() {
+        fail .TrailingBytes { remaining: r.remaining() }
+    }
+    extensions
+}
+
+/// Parses optional trailing extensions (`u16` length + extension bytes) from a handshake reader.
+priv fn read_optional_extensions(mut r: std.bytes.Reader, ctx: ExtensionContext) -> TlsExtensions fails { TlsParseError } {
+    if r.is_empty() {
+        return TlsExtensions.empty()
+    }
+    read_extensions_block(mut r, ctx)?
+}
+
+/// Parses a `ClientHello` (`0x01`) handshake body (after the 4-byte handshake header).
+pub fn parse_client_hello(body: [u8]) -> ClientHello fails { TlsParseError } {
+    let r = std.bytes.Reader.new(body)
+    let legacy_version_raw = read_u16_checked(mut r)?
+    let random = read_bytes_vec(mut r, 32)?
+    let sid_len = read_u8_checked(mut r)?
+    if sid_len > 32 {
+        fail .InvalidLength { context: CTX_SESSION_ID, length: sid_len.to_u64() }
+    }
+    let legacy_session_id = read_bytes_vec(mut r, sid_len.to_u64())?
+    let cs_len = read_u16_checked(mut r)?
+    if cs_len < 2 {
+        fail .InvalidLength { context: CTX_CIPHER_SUITES, length: cs_len.to_u64() }
+    }
+    let cipher_suites = read_u16_list(mut r, cs_len.to_u64(), CTX_CIPHER_SUITES)?
+    let comp_len = read_u8_checked(mut r)?
+    if comp_len == 0 {
+        fail .InvalidLength { context: CTX_COMPRESSION, length: 0 }
+    }
+    let legacy_compression_methods = read_bytes_vec(mut r, comp_len.to_u64())?
+    let extensions = read_optional_extensions(mut r, .ClientHello)?
+    ClientHello {
+        legacy_version: TlsVersion.from_u16(legacy_version_raw),
+        legacy_version_raw,
+        random,
+        legacy_session_id,
+        cipher_suites,
+        legacy_compression_methods,
+        extensions,
+    }
+}
+
+/// Parses a `ServerHello` or `HelloRetryRequest` (`0x02`) handshake body.
+pub fn parse_server_hello_or_hrr(body: [u8]) -> TlsHandshake fails { TlsParseError } {
+    let r = std.bytes.Reader.new(body)
+    let legacy_version_raw = read_u16_checked(mut r)?
+    let random = read_bytes_vec(mut r, 32)?
+    let is_hrr = is_hello_retry_request_random(random)
+    let sid_len = read_u8_checked(mut r)?
+    if sid_len > 32 {
+        fail .InvalidLength { context: CTX_SESSION_ID, length: sid_len.to_u64() }
+    }
+    let legacy_session_id_echo = read_bytes_vec(mut r, sid_len.to_u64())?
+    let cipher_suite = read_u16_checked(mut r)?
+    let legacy_compression_method = read_u8_checked(mut r)?
+    let ext_ctx: ExtensionContext = if is_hrr { .HelloRetryRequest } else { .ServerHello }
+    let extensions = read_optional_extensions(mut r, ext_ctx)?
+    let legacy_version = TlsVersion.from_u16(legacy_version_raw)
+    if is_hrr {
+        return .HelloRetryRequest(HelloRetryRequest {
+            legacy_version,
+            legacy_version_raw,
+            random,
+            legacy_session_id_echo,
+            cipher_suite,
+            legacy_compression_method,
+            extensions,
+        })
+    }
+    .ServerHello(ServerHello {
+        legacy_version,
+        legacy_version_raw,
+        random,
+        legacy_session_id_echo,
+        cipher_suite,
+        legacy_compression_method,
+        extensions,
+    })
+}
+
+/// Parses an `EncryptedExtensions` (`0x08`) handshake body.
+pub fn parse_encrypted_extensions(body: [u8]) -> EncryptedExtensions fails { TlsParseError } {
+    let r = std.bytes.Reader.new(body)
+    let extensions = read_extensions_block(mut r, .ServerHello)?
+    EncryptedExtensions { extensions }
+}
+
+/// Reads a single TLS handshake message from `r` and advances the cursor.
+pub fn read_handshake(mut r: std.bytes.Reader) -> TlsHandshake fails { TlsParseError } {
+    let msg_type = read_u8_checked(mut r)?
+    let length = read_u24_checked(mut r)?
+    let body = read_slice_checked(mut r, length.to_u64())?
+    if msg_type == HANDSHAKE_CLIENT_HELLO {
+        return .ClientHello(parse_client_hello(body)?)
+    }
+    if msg_type == HANDSHAKE_SERVER_HELLO {
+        return parse_server_hello_or_hrr(body)?
+    }
+    if msg_type == HANDSHAKE_ENCRYPTED_EXTENSIONS {
+        return .EncryptedExtensions(parse_encrypted_extensions(body)?)
+    }
+    .Other {
+        msg_type,
+        length,
+        raw: copy_bytes(body),
+    }
+}
+
+/// Parses a single TLS handshake message from `data`, rejecting trailing bytes.
+pub fn parse_handshake(data: [u8]) -> TlsHandshake fails { TlsParseError } {
+    let r = std.bytes.Reader.new(data)
+    let hs = read_handshake(mut r)?
+    if !r.is_empty() {
+        fail .TrailingBytes { remaining: r.remaining() }
+    }
+    hs
+}
+
+/// Parses a sequence of TLS handshake messages from `data`.
+pub fn parse_handshakes(data: [u8]) -> Vec<TlsHandshake> fails { TlsParseError } {
+    let r = std.bytes.Reader.new(data)
+    let out: Vec<TlsHandshake> = []
+    while !r.is_empty() {
+        if out.len() >= MAX_TLS_HANDSHAKES {
+            fail .TooManyHandshakes { max: MAX_TLS_HANDSHAKES }
+        }
+        let hs = read_handshake(mut r)?
+        out.push(move hs)
+    }
+    out
+}
