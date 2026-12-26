@@ -1,4 +1,3 @@
-//bsq:future-use gofastercloud/wasmshark#6
 export { buildSessionSummary } from './summary.ts';
 export { classifySessionHeuristic } from './heuristic.ts';
 export {

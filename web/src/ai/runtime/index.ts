@@ -1,4 +1,3 @@
-//bsq:future-use gofastercloud/wasmshark#6
 export {
   clearModelCache,
   getModelCacheStatus,
