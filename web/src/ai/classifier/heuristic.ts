@@ -48,6 +48,8 @@ const DNS_ANOMALY_FLAGS: ReadonlySet<string> = new Set([
   'nxdomain',
 ]);
 
+const SAFE_DNS_RCODE_RE = /^[A-Za-z0-9_-]+$/;
+
 function hasAnyFlag(
   flags: readonly string[],
   candidates: ReadonlySet<string>,
@@ -235,7 +237,7 @@ export function classifySessionHeuristic(
           filterExpr: `dns.qname == "${escapeFilterString(summary.dnsQname)}"`,
           description: 'Filter sessions querying this domain name',
         }
-      : summary.dnsRcode
+      : summary.dnsRcode && SAFE_DNS_RCODE_RE.test(summary.dnsRcode)
         ? {
             label: `Isolate DNS ${summary.dnsRcode}`,
             filterExpr: `dns.rcode == ${summary.dnsRcode}`,

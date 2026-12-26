@@ -60,11 +60,26 @@ function parsePortFromEndpoint(endpoint: unknown): number | undefined {
     return undefined;
   }
   const trimmed = endpoint.trim();
-  const lastColon = trimmed.lastIndexOf(':');
-  if (lastColon === -1 || lastColon === trimmed.length - 1) {
+  if (trimmed.length === 0) {
     return undefined;
   }
-  const portStr = trimmed.slice(lastColon + 1);
+
+  let portStr: string;
+  if (trimmed.startsWith('[')) {
+    const closeBracket = trimmed.indexOf(']');
+    if (closeBracket <= 1 || trimmed[closeBracket + 1] !== ':') {
+      return undefined;
+    }
+    portStr = trimmed.slice(closeBracket + 2);
+  } else {
+    const firstColon = trimmed.indexOf(':');
+    // Reject bare IPv6 addresses (multiple colons) and empty hosts.
+    if (firstColon <= 0 || firstColon !== trimmed.lastIndexOf(':')) {
+      return undefined;
+    }
+    portStr = trimmed.slice(firstColon + 1);
+  }
+
   if (!/^\d{1,5}$/.test(portStr)) {
     return undefined;
   }

@@ -98,9 +98,11 @@ describe('buildSessionSummary', () => {
     expect(Object.keys(summary)).not.toContain('ipSrc');
     expect(Object.keys(summary)).not.toContain('ipDst');
     expect(Object.keys(summary)).not.toContain('extraSecret');
-    expect(json).not.toContain('deadbeef');
+    expect(json).not.toContain('00000000  de ad be ef  |....|');
+    expect(json).not.toContain('de ad be ef');
     expect(json).not.toContain('sensitive-bearer-value');
     expect(json).not.toContain('10.0.0.5');
+    expect(json).not.toContain('93.184.216.34');
     expect(JSON.parse(json)).toEqual(summary);
   });
 
@@ -286,5 +288,78 @@ describe('classifySessionHeuristic', () => {
     expect(insight.category).toBe('Unclassified Flow');
     expect(insight.source).toBe('heuristic');
     expect(countSentences(insight.explanation)).toBe(2);
+  });
+
+  it('does not parse unbracketed IPv6 addresses as ports or misclassify them', () => {
+    const bareIpv6 = buildSessionSummary({
+      sessionId: 's-bare-ipv6',
+      protocol: 'tcp',
+      clientEndpoint: '::1',
+      serverEndpoint: '2001:db8::443',
+      packetCount: 4,
+      byteCount: 256,
+    });
+    expect(bareIpv6.srcPort).toBeUndefined();
+    expect(bareIpv6.dstPort).toBeUndefined();
+    expect(classifySessionHeuristic(bareIpv6).category).toBe('Unclassified Flow');
+
+    const bareMdnsLike = buildSessionSummary({
+      sessionId: 's-bare-ipv6-5353',
+      protocol: 'udp',
+      clientEndpoint: 'fe80::1',
+      serverEndpoint: 'ff02::5353',
+      packetCount: 2,
+      byteCount: 128,
+    });
+    expect(bareMdnsLike.srcPort).toBeUndefined();
+    expect(bareMdnsLike.dstPort).toBeUndefined();
+    expect(classifySessionHeuristic(bareMdnsLike).category).toBe('Unclassified Flow');
+
+    const bracketed = buildSessionSummary({
+      sessionId: 's-bracketed-ipv6',
+      protocol: 'tcp',
+      clientEndpoint: '[::1]:8080',
+      serverEndpoint: '[2001:db8::443]:443',
+    });
+    expect(bracketed.srcPort).toBe(8080);
+    expect(bracketed.dstPort).toBe(443);
+
+    const malformed = buildSessionSummary({
+      sessionId: 's-malformed-endpoint',
+      protocol: 'tcp',
+      clientEndpoint: '[2001:db8::1]',
+      serverEndpoint: ':443',
+    });
+    expect(malformed.srcPort).toBeUndefined();
+    expect(malformed.dstPort).toBeUndefined();
+  });
+
+  it('falls back to a safe DNS filter when dnsRcode contains non-token characters', () => {
+    const unsafeSummary = buildSessionSummary({
+      sessionId: 's-dns-unsafe-rcode',
+      protocol: 'dns',
+      dstPort: 53,
+      dnsRcode: 'NXDOMAIN || proto == tcp',
+      anomalyFlags: ['dns_tunneling'],
+      packetCount: 3,
+      byteCount: 300,
+    });
+    const unsafeInsight = classifySessionHeuristic(unsafeSummary);
+    expect(unsafeInsight.category).toBe('Suspicious DNS / High Entropy');
+    expect(unsafeInsight.filterChip.filterExpr).toBe('proto == dns');
+    expect(parseFilter(unsafeInsight.filterChip.filterExpr).diagnostics).toEqual([]);
+
+    const validSummary = buildSessionSummary({
+      sessionId: 's-dns-valid-rcode',
+      protocol: 'dns',
+      dstPort: 53,
+      dnsRcode: 'SERVFAIL',
+      packetCount: 2,
+      byteCount: 160,
+    });
+    const validInsight = classifySessionHeuristic(validSummary);
+    expect(validInsight.category).toBe('Suspicious DNS / High Entropy');
+    expect(validInsight.filterChip.filterExpr).toBe('dns.rcode == SERVFAIL');
+    expect(parseFilter(validInsight.filterChip.filterExpr).diagnostics).toEqual([]);
   });
 });
