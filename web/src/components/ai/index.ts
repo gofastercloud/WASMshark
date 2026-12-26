@@ -1,4 +1,3 @@
-//bsq:future-use gofastercloud/wasmshark#6
 export {
   createAiOptInControls,
   type AiOptInControlsHandle,
