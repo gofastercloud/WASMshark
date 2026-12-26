@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   buildSessionSummary,
   classifySessionHeuristic,
@@ -6,17 +6,13 @@ import {
 } from '../classifier/index.ts';
 import {
   buildSessionPromptMessages,
-  createLocalAiWorkerHandler,
   hasGroundedExplanation,
   hasRepetitionLoop,
   LocalAiClient,
   parseModelInsightResponse,
   type CaptureSummary,
-  type LocalAiWorkerLike,
-  type LocalAiWorkerRequest,
-  type LocalAiWorkerResponse,
-  type TransformersModuleLike,
 } from './index.ts';
+import { createReadyWorker } from './test_helpers.ts';
 
 function makeCleanPqcSummary(
   overrides: Partial<SessionSummary> = {},
@@ -47,70 +43,6 @@ function makeCleanPqcSummary(
   };
 }
 
-class MockWorker implements LocalAiWorkerLike {
-  onmessage: ((event: MessageEvent<LocalAiWorkerResponse>) => void) | null = null;
-  onerror: ((event: ErrorEvent) => void) | null = null;
-  readonly posted: LocalAiWorkerRequest[] = [];
-  terminated = false;
-
-  private readonly handler: (
-    event: Pick<MessageEvent<LocalAiWorkerRequest>, 'data'>,
-  ) => Promise<void>;
-
-  constructor(
-    handler: (
-      event: Pick<MessageEvent<LocalAiWorkerRequest>, 'data'>,
-    ) => Promise<void>,
-  ) {
-    this.handler = handler;
-  }
-
-  postMessage(message: LocalAiWorkerRequest): void {
-    this.posted.push(message);
-    void this.handler({ data: message });
-  }
-
-  terminate(): void {
-    this.terminated = true;
-  }
-}
-
-function createReadyWorker(
-  generateFn: (
-    messages: unknown,
-    opts?: {
-      max_new_tokens?: number;
-      repetition_penalty?: number;
-      no_repeat_ngram_size?: number;
-    },
-  ) => Promise<unknown>,
-): MockWorker {
-  const handler = createLocalAiWorkerHandler(
-    (msg) => {
-      worker.onmessage?.({
-        data: msg,
-      } as MessageEvent<LocalAiWorkerResponse>);
-    },
-    {
-      loadTransformers: async () =>
-        ({
-          pipeline: async () => generateFn,
-        }) as unknown as TransformersModuleLike,
-      getNavigator: () => ({
-        gpu: {
-          requestAdapter: async () => ({
-            features: new Set(['shader-f16']),
-            requestDevice: async () => ({ destroy: vi.fn() }),
-          }),
-        },
-      }),
-      isWasmSupported: () => true,
-    },
-  );
-  const worker = new MockWorker(handler);
-  return worker;
-}
-
 describe('SmolLM2-135M anti-loop decoding & repetition guard', () => {
   it('passes repetition_penalty: 1.25 and no_repeat_ngram_size: 3 in both handleInfer and handleAsk', async () => {
     const summary = makeCleanPqcSummary();
@@ -119,7 +51,7 @@ describe('SmolLM2-135M anti-loop decoding & repetition guard', () => {
       no_repeat_ngram_size?: number;
     }> = [];
 
-    const worker = createReadyWorker(async (_msgs, opts) => {
+    const { worker } = createReadyWorker(async (_msgs, opts) => {
       seenOpts.push({
         repetition_penalty: opts?.repetition_penalty,
         no_repeat_ngram_size: opts?.no_repeat_ngram_size,
@@ -227,7 +159,7 @@ describe('Anti-hallucination grounding & clean-session prompt framing', () => {
     ).toBe(true);
 
     // Verify handleAsk falls back cleanly when model hallucinates compromise on clean PQC session.
-    const worker = createReadyWorker(async () => [
+    const { worker } = createReadyWorker(async () => [
       {
         generated_text:
           'This pqc.example.com session is compromised and shows malicious traffic.',
