@@ -40,6 +40,7 @@ flowchart LR
 2. **Blood WASM32 Worker:** The compiled `wasmshark.wasm` module (`src/` → `web/public/wasm/wasmshark.wasm`) dissects frames in linear memory inside a dedicated Web Worker (`web/src/worker/`), keeping the UI thread responsive.
 3. **Indexed Store:** Dissected packet summaries, flows, ASN attributions, and TLS/PQC metadata are indexed in browser memory for instant filtering, stream reassembly, and 3D rendering.
 4. **Visualisation & Optional Local AI:** The store feeds the Three.js 3D Constellation/Waterfall views, the virtualised packet/hex inspector, and—only when explicitly enabled—the local WebGPU/WASM AI pipeline (`web/src/ai/`).
+5. **Blood-Sonar Obsidian Design System:** The UI is styled via [`web/src/styles.css`](web/src/styles.css) using a five-layer CSS cascade (`@layer tokens, base, layout, components, utilities`), perceptual `oklch()` / `color-mix(in oklab, ...)` tokens, compositor-only `prefers-reduced-motion: no-preference` animations, `forced-colors: active` fallbacks, and zero external style/font dependencies—documented in [`web/DESIGN_SYSTEM.md`](web/DESIGN_SYSTEM.md).
 
 ---
 
