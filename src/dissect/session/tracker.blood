@@ -1,0 +1,394 @@
+namespace wasmshark.dissect.session
+
+/// IP address union supporting both IPv4 and IPv6 endpoints.
+@derive(Copy, Eq, Show)
+pub enum IpAddr {
+    V4(wasmshark.dissect.l2l3.Ipv4Addr)
+    V6(wasmshark.dissect.l2l3.Ipv6Addr)
+}
+
+/// Packet direction relative to the session's first observed packet (initiator).
+@derive(Copy, Eq, Show)
+pub enum FlowDirection {
+    InitiatorToResponder
+    ResponderToInitiator
+}
+
+/// Canonical 5-tuple key normalized so forward and reverse packets produce identical keys.
+@derive(Copy, Eq, Show)
+pub struct FlowKey {
+    pub ip_a: IpAddr,
+    pub port_a: u16,
+    pub ip_b: IpAddr,
+    pub port_b: u16,
+    pub proto: u8,
+}
+
+priv fn push_ip_bytes(mut buf: std.bytes.Bytes, ip: IpAddr) {
+    match ip {
+        .V4(v4) => {
+            buf.push_byte(0x04)
+            buf.push_byte(v4.b0)
+            buf.push_byte(v4.b1)
+            buf.push_byte(v4.b2)
+            buf.push_byte(v4.b3)
+        }
+        .V6(v6) => {
+            buf.push_byte(0x06)
+            buf.push_u64_be(v6.hi)
+            buf.push_u64_be(v6.lo)
+        }
+    }
+}
+
+impl std.SipHash for FlowKey {
+    fn sip_hash(x: FlowKey, key: std.crypto.SipKey) -> u64 {
+        let buf = std.bytes.Bytes.with_capacity(39)
+        push_ip_bytes(mut buf, x.ip_a)
+        buf.push_u16_be(x.port_a)
+        push_ip_bytes(mut buf, x.ip_b)
+        buf.push_u16_be(x.port_b)
+        buf.push_byte(x.proto)
+        key.hash13(buf.view_of())
+    }
+}
+
+priv fn compare_u8(a: u8, b: u8) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn compare_u16(a: u16, b: u16) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn compare_u64(a: u64, b: u64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn compare_ip(a: IpAddr, b: IpAddr) -> Ordering {
+    match (a, b) {
+        (.V4(va), .V4(vb)) => {
+            let c0 = compare_u8(va.b0, vb.b0)
+            if c0 != .Equal { return c0 }
+            let c1 = compare_u8(va.b1, vb.b1)
+            if c1 != .Equal { return c1 }
+            let c2 = compare_u8(va.b2, vb.b2)
+            if c2 != .Equal { return c2 }
+            compare_u8(va.b3, vb.b3)
+        }
+        (.V6(va), .V6(vb)) => {
+            let chi = compare_u64(va.hi, vb.hi)
+            if chi != .Equal { return chi }
+            compare_u64(va.lo, vb.lo)
+        }
+        (.V4(_), .V6(_)) => .Less,
+        (.V6(_), .V4(_)) => .Greater,
+    }
+}
+
+priv fn compare_endpoint(ip_a: IpAddr, port_a: u16, ip_b: IpAddr, port_b: u16) -> Ordering {
+    let cip = compare_ip(ip_a, ip_b)
+    if cip != .Equal {
+        return cip
+    }
+    compare_u16(port_a, port_b)
+}
+
+/// Normalizes `(src_ip, dst_ip, proto, src_port, dst_port)` into a canonical `FlowKey`.
+pub fn canonical_flow_key(
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    proto: u8,
+    src_port: u16,
+    dst_port: u16,
+) -> FlowKey {
+    let ord = compare_endpoint(src_ip, src_port, dst_ip, dst_port)
+    if ord != .Greater {
+        FlowKey {
+            ip_a: src_ip,
+            port_a: src_port,
+            ip_b: dst_ip,
+            port_b: dst_port,
+            proto,
+        }
+    } else {
+        FlowKey {
+            ip_a: dst_ip,
+            port_a: dst_port,
+            ip_b: src_ip,
+            port_b: src_port,
+            proto,
+        }
+    }
+}
+
+/// Computes a deterministic keyed session ID for `key` using `sip_key`.
+pub fn session_id_for_key(key: FlowKey, sip_key: std.crypto.SipKey) -> u64 {
+    std.SipHash.sip_hash(key, sip_key)
+}
+
+/// TCP anomaly flags detected across a session's lifetime.
+@derive(Copy, Eq, Show)
+pub struct TcpAnomalies {
+    pub retransmission: bool,
+    pub out_of_order: bool,
+    pub rst_abort: bool,
+    pub syn_only_scan: bool,
+}
+
+/// Returns an empty `TcpAnomalies` struct with all flags cleared.
+pub fn TcpAnomalies.empty() -> TcpAnomalies {
+    TcpAnomalies {
+        retransmission: false,
+        out_of_order: false,
+        rst_abort: false,
+        syn_only_scan: false,
+    }
+}
+
+/// Per-direction TCP sequence tracking state.
+@derive(Copy, Eq, Show)
+pub struct TcpDirState {
+    pub initialized: bool,
+    pub max_next_seq: u32,
+    pub seen_syn: bool,
+    pub seen_ack: bool,
+    pub seen_fin: bool,
+    pub seen_rst: bool,
+}
+
+/// Returns an uninitialized `TcpDirState`.
+pub fn TcpDirState.empty() -> TcpDirState {
+    TcpDirState {
+        initialized: false,
+        max_next_seq: 0,
+        seen_syn: false,
+        seen_ack: false,
+        seen_fin: false,
+        seen_rst: false,
+    }
+}
+
+/// Optional TCP metadata supplied when observing a packet.
+@derive(Copy, Eq, Show)
+pub struct TcpObservation {
+    pub seq: u32,
+    pub ack: u32,
+    pub payload_len: u32,
+    pub flags: wasmshark.dissect.l4.TcpFlags,
+}
+
+/// Input metadata for a single observed packet.
+@derive(Eq, Show)
+pub struct PacketObservation {
+    pub src_ip: IpAddr,
+    pub dst_ip: IpAddr,
+    pub proto: u8,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub byte_len: u64,
+    pub timestamp_ns: u64,
+    pub tcp: Option<TcpObservation>,
+}
+
+/// Aggregated session state for a canonical 5-tuple flow.
+@derive(Eq, Show)
+pub struct Session {
+    pub key: FlowKey,
+    pub initiator_ip: IpAddr,
+    pub initiator_port: u16,
+    pub responder_ip: IpAddr,
+    pub responder_port: u16,
+    pub packet_count: u64,
+    pub byte_count: u64,
+    pub fwd_packets: u64,
+    pub fwd_bytes: u64,
+    pub rev_packets: u64,
+    pub rev_bytes: u64,
+    pub start_ts_ns: u64,
+    pub end_ts_ns: u64,
+    pub fwd_tcp: TcpDirState,
+    pub rev_tcp: TcpDirState,
+    pub anomalies: TcpAnomalies,
+}
+
+/// Returns the elapsed session duration in nanoseconds.
+pub fn Session.duration_ns(s: Session) -> u64 {
+    s.end_ts_ns - s.start_ts_ns
+}
+
+/// Wrapping 32-bit sequence comparison: `true` if `a` precedes `b` in modular space.
+@overflow(wrap)
+pub fn seq_lt(a: u32, b: u32) -> bool {
+    let diff = b - a
+    diff > 0 && diff < 0x8000_0000
+}
+
+/// Wrapping 32-bit sequence comparison: `true` if `a` follows `b` in modular space.
+pub fn seq_gt(a: u32, b: u32) -> bool {
+    seq_lt(b, a)
+}
+
+@overflow(wrap)
+priv fn wrapping_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+priv fn update_tcp_dir(
+    mut dir: TcpDirState,
+    obs: TcpObservation,
+    mut anomalies: TcpAnomalies,
+) {
+    if obs.flags.syn { dir.seen_syn = true }
+    if obs.flags.ack { dir.seen_ack = true }
+    if obs.flags.fin { dir.seen_fin = true }
+    if obs.flags.rst { dir.seen_rst = true }
+
+    let syn_len: u32 = if obs.flags.syn { 1 } else { 0 }
+    let fin_len: u32 = if obs.flags.fin { 1 } else { 0 }
+    let seg_len = wrapping_add_u32(obs.payload_len, syn_len + fin_len)
+
+    if seg_len > 0 {
+        let next_seq = wrapping_add_u32(obs.seq, seg_len)
+        if !dir.initialized {
+            dir.initialized = true
+            dir.max_next_seq = next_seq
+        } else if seq_gt(obs.seq, dir.max_next_seq) {
+            anomalies.out_of_order = true
+            dir.max_next_seq = next_seq
+        } else if seq_lt(obs.seq, dir.max_next_seq) {
+            anomalies.retransmission = true
+            if seq_gt(next_seq, dir.max_next_seq) {
+                dir.max_next_seq = next_seq
+            }
+        } else {
+            dir.max_next_seq = next_seq
+        }
+    }
+}
+
+priv fn apply_tcp_observation(mut session: Session, dir: FlowDirection, obs: TcpObservation) {
+    let anomalies = session.anomalies
+    match dir {
+        .InitiatorToResponder => {
+            let d = session.fwd_tcp
+            update_tcp_dir(mut d, obs, mut anomalies)
+            session.fwd_tcp = d
+        }
+        .ResponderToInitiator => {
+            let d = session.rev_tcp
+            update_tcp_dir(mut d, obs, mut anomalies)
+            session.rev_tcp = d
+        }
+    }
+
+    if obs.flags.rst && !(session.fwd_tcp.seen_fin && session.rev_tcp.seen_fin) {
+        anomalies.rst_abort = true
+    }
+
+    anomalies.syn_only_scan =
+        session.fwd_tcp.seen_syn &&
+        !session.fwd_tcp.seen_ack &&
+        !session.rev_tcp.seen_syn
+
+    session.anomalies = anomalies
+}
+
+/// HashDoS-safe 5-tuple session tracker backed by `std.SecureMap`.
+pub struct SessionTracker {
+    priv sessions: std.SecureMap<FlowKey, Session>,
+}
+
+/// Creates a new `SessionTracker` with an OS-randomized SipHash key.
+pub fn SessionTracker.new() -> SessionTracker needs { std.sys.Random } fails { std.sys.IoError } {
+    let sessions = std.SecureMap.new<FlowKey, Session>()?
+    SessionTracker { sessions }
+}
+
+/// Creates a new `SessionTracker` with an explicit `SipKey` (for deterministic tests or `wasm32`).
+pub fn SessionTracker.with_key(key: std.crypto.SipKey) -> SessionTracker {
+    let sessions = std.SecureMap.with_key<FlowKey, Session>(key)
+    SessionTracker { sessions }
+}
+
+/// Returns the number of tracked sessions.
+pub fn SessionTracker.len(t: SessionTracker) -> u64 {
+    t.sessions.len()
+}
+
+/// Looks up a cloned `Session` by canonical `FlowKey`.
+pub fn SessionTracker.get(t: SessionTracker, key: FlowKey) -> Option<Session> {
+    t.sessions.get_cloned(key)
+}
+
+/// Observes a packet, updating or creating its session and returning `(FlowKey, FlowDirection)`.
+pub fn SessionTracker.observe(
+    mut t: SessionTracker,
+    pkt: PacketObservation,
+) -> (FlowKey, FlowDirection) {
+    let key = canonical_flow_key(pkt.src_ip, pkt.dst_ip, pkt.proto, pkt.src_port, pkt.dst_port)
+    let .Some(session) = t.sessions.get_cloned(key) else {
+        let session = Session {
+            key,
+            initiator_ip: pkt.src_ip,
+            initiator_port: pkt.src_port,
+            responder_ip: pkt.dst_ip,
+            responder_port: pkt.dst_port,
+            packet_count: 1,
+            byte_count: pkt.byte_len,
+            fwd_packets: 1,
+            fwd_bytes: pkt.byte_len,
+            rev_packets: 0,
+            rev_bytes: 0,
+            start_ts_ns: pkt.timestamp_ns,
+            end_ts_ns: pkt.timestamp_ns,
+            fwd_tcp: TcpDirState.empty(),
+            rev_tcp: TcpDirState.empty(),
+            anomalies: TcpAnomalies.empty(),
+        }
+        if pkt.tcp is .Some(obs) {
+            apply_tcp_observation(mut session, .InitiatorToResponder, obs)
+        }
+        t.sessions.insert(key, move session)
+        return (key, .InitiatorToResponder)
+    }
+
+    let dir: FlowDirection = if pkt.src_ip == session.initiator_ip && pkt.src_port == session.initiator_port {
+        .InitiatorToResponder
+    } else {
+        .ResponderToInitiator
+    }
+
+    session.packet_count += 1
+    session.byte_count += pkt.byte_len
+    match dir {
+        .InitiatorToResponder => {
+            session.fwd_packets += 1
+            session.fwd_bytes += pkt.byte_len
+        }
+        .ResponderToInitiator => {
+            session.rev_packets += 1
+            session.rev_bytes += pkt.byte_len
+        }
+    }
+
+    if pkt.timestamp_ns < session.start_ts_ns {
+        session.start_ts_ns = pkt.timestamp_ns
+    }
+    if pkt.timestamp_ns > session.end_ts_ns {
+        session.end_ts_ns = pkt.timestamp_ns
+    }
+
+    if pkt.tcp is .Some(obs) {
+        apply_tcp_observation(mut session, dir, obs)
+    }
+
+    t.sessions.insert(key, move session)
+    (key, dir)
+}

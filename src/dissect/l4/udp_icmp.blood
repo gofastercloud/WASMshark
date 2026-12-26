@@ -1,0 +1,156 @@
+namespace wasmshark.dissect.l4
+
+/// Structured errors returned by UDP and ICMP/ICMPv6 dissectors.
+@derive(Copy, Eq, Show)
+pub enum UdpIcmpError {
+    Truncated { needed: u64, available: u64 }
+    InvalidUdpLength { length: u16, available: u64 }
+    MalformedHeader
+}
+
+/// Parsed UDP datagram header and bounded payload slice.
+@derive(Copy)
+pub struct UdpDatagram {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub length: u16,
+    pub checksum: u16,
+    pub payload: [u8],
+}
+
+/// ICMP protocol version.
+@derive(Copy, Eq, Show)
+pub enum IcmpVersion {
+    V4
+    V6
+}
+
+/// Echo Request / Echo Reply identifier and sequence number.
+@derive(Copy, Eq, Show)
+pub struct IcmpEcho {
+    pub identifier: u16,
+    pub sequence: u16,
+}
+
+/// Destination Unreachable metadata.
+@derive(Copy, Eq, Show)
+pub struct IcmpDestUnreach {
+    pub code: u8,
+    pub next_hop_mtu: u16,
+}
+
+/// Parsed ICMP or ICMPv6 message.
+@derive(Copy)
+pub struct IcmpPacket {
+    pub version: IcmpVersion,
+    pub icmp_type: u8,
+    pub code: u8,
+    pub checksum: u16,
+    pub rest_of_header: u32,
+    pub echo: Option<IcmpEcho>,
+    pub dest_unreach: Option<IcmpDestUnreach>,
+    pub payload: [u8],
+}
+
+priv fn udp_icmp_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> UdpIcmpError {
+    match err {
+        .Truncated { needed, available } => .Truncated { needed, available },
+        .Overflow => .MalformedHeader,
+        .InvalidOffset => .MalformedHeader,
+        .Malformed => .MalformedHeader,
+    }
+}
+
+/// Dissects a UDP datagram, validating the 8-byte header and declared length.
+pub fn parse_udp(data: [u8]) -> UdpDatagram fails { UdpIcmpError } {
+    let avail = data.len()
+    if avail < 8 {
+        fail .Truncated { needed: 8, available: avail }
+    }
+
+    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let src_port = r.read_u16_be() catch { e => fail udp_icmp_from_cursor_err(e) }
+    let dst_port = r.read_u16_be() catch { e => fail udp_icmp_from_cursor_err(e) }
+    let length = r.read_u16_be() catch { e => fail udp_icmp_from_cursor_err(e) }
+    let checksum = r.read_u16_be() catch { e => fail udp_icmp_from_cursor_err(e) }
+
+    let length_u64 = length.to_u64()
+    if length_u64 < 8 || length_u64 > avail {
+        fail .InvalidUdpLength { length, available: avail }
+    }
+
+    let payload_len = length_u64 - 8
+    let payload_start = r.pos()
+    let payload_end = payload_start + payload_len
+    let payload = data[payload_start..payload_end]
+
+    UdpDatagram {
+        src_port,
+        dst_port,
+        length,
+        checksum,
+        payload,
+    }
+}
+
+priv fn parse_icmp_common(version: IcmpVersion, data: [u8]) -> IcmpPacket fails { UdpIcmpError } {
+    let avail = data.len()
+    if avail < 8 {
+        fail .Truncated { needed: 8, available: avail }
+    }
+
+    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let icmp_type = r.read_u8() catch { e => fail udp_icmp_from_cursor_err(e) }
+    let code = r.read_u8() catch { e => fail udp_icmp_from_cursor_err(e) }
+    let checksum = r.read_u16_be() catch { e => fail udp_icmp_from_cursor_err(e) }
+    let rest_of_header = r.read_u32_be() catch { e => fail udp_icmp_from_cursor_err(e) }
+
+    let is_echo = match version {
+        .V4 => icmp_type == 0 || icmp_type == 8,
+        .V6 => icmp_type == 128 || icmp_type == 129,
+    }
+    let echo: Option<IcmpEcho> = if is_echo {
+        let identifier = ((rest_of_header >> 16) & 0xFFFF).to_u16()
+        let sequence = (rest_of_header & 0xFFFF).to_u16()
+        .Some(IcmpEcho { identifier, sequence })
+    } else {
+        .None
+    }
+
+    let is_dest_unreach = match version {
+        .V4 => icmp_type == 3,
+        .V6 => icmp_type == 1,
+    }
+    let dest_unreach: Option<IcmpDestUnreach> = if is_dest_unreach {
+        let next_hop_mtu = match version {
+            .V4 => (rest_of_header & 0xFFFF).to_u16(),
+            .V6 => 0,
+        }
+        .Some(IcmpDestUnreach { code, next_hop_mtu })
+    } else {
+        .None
+    }
+
+    let payload = data[r.pos()..avail]
+
+    IcmpPacket {
+        version,
+        icmp_type,
+        code,
+        checksum,
+        rest_of_header,
+        echo,
+        dest_unreach,
+        payload,
+    }
+}
+
+/// Dissects an ICMPv4 message.
+pub fn parse_icmp(data: [u8]) -> IcmpPacket fails { UdpIcmpError } {
+    parse_icmp_common(.V4, data)?
+}
+
+/// Dissects an ICMPv6 message.
+pub fn parse_icmpv6(data: [u8]) -> IcmpPacket fails { UdpIcmpError } {
+    parse_icmp_common(.V6, data)?
+}
