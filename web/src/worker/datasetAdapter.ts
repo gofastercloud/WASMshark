@@ -545,7 +545,6 @@ function resolveSessionProtocol(
  * {@link WorkspaceDataset} ready for `PacketTable`, `FilterBar`,
  * `DissectionTree`, `HexViewer`, `PqcPostureBar`, and `SessionStreamFollower`.
  */
-//bsq:future-use gofastercloud/wasmshark#67
 export function buildDatasetFromDissectedCapture(
   capture: DissectedCapture,
 ): WorkspaceDataset {
