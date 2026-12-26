@@ -1,0 +1,242 @@
+namespace wasmshark.pcap
+
+priv fn push_header(mut buf: std.bytes.Bytes, magic_le: u32, is_le: bool, link_type: u32) {
+    buf.push_u32_le(magic_le)
+    if is_le {
+        buf.push_u16_le(2)
+        buf.push_u16_le(4)
+        buf.push_u32_le(0)
+        buf.push_u32_le(0)
+        buf.push_u32_le(65535)
+        buf.push_u32_le(link_type)
+    } else {
+        buf.push_u16_be(2)
+        buf.push_u16_be(4)
+        buf.push_u32_be(0)
+        buf.push_u32_be(0)
+        buf.push_u32_be(65535)
+        buf.push_u32_be(link_type)
+    }
+}
+
+priv fn push_packet(
+    mut buf: std.bytes.Bytes,
+    is_le: bool,
+    ts_sec: u32,
+    ts_subsec: u32,
+    orig_len: u32,
+    payload: [u8]
+) {
+    let cap_len: u32 = payload.len().to_u32()
+    if is_le {
+        buf.push_u32_le(ts_sec)
+        buf.push_u32_le(ts_subsec)
+        buf.push_u32_le(cap_len)
+        buf.push_u32_le(orig_len)
+    } else {
+        buf.push_u32_be(ts_sec)
+        buf.push_u32_be(ts_subsec)
+        buf.push_u32_be(cap_len)
+        buf.push_u32_be(orig_len)
+    }
+    buf.push_bytes(payload)
+}
+
+test "byte readers LE and BE with bounds checks" {
+    let buf: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+    assert wasmshark.types.read_u16_le(buf, 0) == .Some(0x0201)
+    assert wasmshark.types.read_u16_be(buf, 0) == .Some(0x0102)
+    assert wasmshark.types.read_u32_le(buf, 0) == .Some(0x04030201)
+    assert wasmshark.types.read_u32_be(buf, 0) == .Some(0x01020304)
+    assert wasmshark.types.read_u64_le(buf, 0) == .Some(0x0807060504030201)
+    assert wasmshark.types.read_u64_be(buf, 0) == .Some(0x0102030405060708)
+
+    assert wasmshark.types.read_u16_le(buf, 7).is_none()
+    assert wasmshark.types.read_u32_le(buf, 5).is_none()
+    assert wasmshark.types.read_u64_le(buf, 1).is_none()
+    assert wasmshark.types.read_u64_be(buf, std.u64.MAX).is_none()
+}
+
+test "parse_pcap valid LE microsecond capture" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(mut buf, 0xa1b2c3d4, true, 1)
+    push_packet(mut buf, true, 1700000000, 123456, 64, b"\x00\x11\x22\x33")
+    push_packet(mut buf, true, 1700000001, 500, 128, b"\xaa\xbb")
+
+    let .Ok(idx) = parse_pcap(buf) else {
+        assert false
+        return
+    }
+    assert idx.format == .Pcap
+    assert idx.link_type == 1
+    assert !idx.truncated
+    assert idx.packets.len() == 2
+
+    let p0 = idx.packets[0]
+    assert p0.index == 0
+    assert p0.ts_sec == 1700000000
+    assert p0.ts_nsec == 123_456_000
+    assert p0.cap_len == 4
+    assert p0.orig_len == 64
+    assert p0.data_offset == 40
+    assert p0.link_type == 1
+    assert p0.interface_id == 0
+
+    let p1 = idx.packets[1]
+    assert p1.index == 1
+    assert p1.ts_sec == 1700000001
+    assert p1.ts_nsec == 500_000
+    assert p1.cap_len == 2
+    assert p1.orig_len == 128
+    assert p1.data_offset == 60
+}
+
+test "parse_pcap valid BE microsecond capture" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(mut buf, 0xd4c3b2a1, false, 101)
+    push_packet(mut buf, false, 42, 750, 10, b"\x01\x02\x03")
+
+    let .Ok(idx) = parse_pcap(buf) else {
+        assert false
+        return
+    }
+    assert idx.link_type == 101
+    assert !idx.truncated
+    assert idx.packets.len() == 1
+    assert idx.packets[0].ts_sec == 42
+    assert idx.packets[0].ts_nsec == 750_000
+    assert idx.packets[0].cap_len == 3
+    assert idx.packets[0].orig_len == 10
+    assert idx.packets[0].data_offset == 40
+}
+
+test "parse_pcap valid LE and BE nanosecond captures" {
+    let le_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(mut le_buf, 0xa1b23c4d, true, 1)
+    push_packet(mut le_buf, true, 10, 987_654_321, 5, b"\xde\xad")
+
+    let .Ok(le_idx) = parse_pcap(le_buf) else {
+        assert false
+        return
+    }
+    assert !le_idx.truncated
+    assert le_idx.packets.len() == 1
+    assert le_idx.packets[0].ts_nsec == 987_654_321
+
+    let be_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(mut be_buf, 0x4d3cb2a1, false, 12)
+    push_packet(mut be_buf, false, 20, 123_456_789, 8, b"\xca\xfe")
+
+    let .Ok(be_idx) = parse_pcap(be_buf) else {
+        assert false
+        return
+    }
+    assert be_idx.link_type == 12
+    assert !be_idx.truncated
+    assert be_idx.packets.len() == 1
+    assert be_idx.packets[0].ts_nsec == 123_456_789
+}
+
+test "parse_pcap zero-packet capture" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(mut buf, 0xa1b2c3d4, true, 1)
+
+    let .Ok(idx) = parse_pcap(buf) else {
+        assert false
+        return
+    }
+    assert idx.format == .Pcap
+    assert idx.link_type == 1
+    assert !idx.truncated
+    assert idx.packets.len() == 0
+}
+
+test "parse_pcap truncated global header and invalid magic" {
+    let empty: Vec<u8> = []
+    assert parse_pcap(empty) is .Err(.TooShort)
+
+    let short_hdr: [u8; 23] = [
+        0xd4, 0xc3, 0xb2, 0xa1, 0x02, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0x00, 0x00, 0x01, 0x00, 0x00
+    ]
+    assert parse_pcap(short_hdr) is .Err(.TooShort)
+
+    let bad_magic: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(mut bad_magic, 0x12345678, true, 1)
+    assert parse_pcap(bad_magic) is .Err(.InvalidMagic)
+}
+
+test "parse_pcap truncated packet header preserves prior packets" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(mut buf, 0xa1b2c3d4, true, 1)
+    push_packet(mut buf, true, 100, 0, 4, b"\x01\x02\x03\x04")
+    // Append 10 bytes of an incomplete 16-byte packet header.
+    buf.push_u32_le(101)
+    buf.push_u32_le(0)
+    buf.push_u16_le(4)
+
+    let .Ok(idx) = parse_pcap(buf) else {
+        assert false
+        return
+    }
+    assert idx.truncated
+    assert idx.packets.len() == 1
+    assert idx.packets[0].index == 0
+    assert idx.packets[0].ts_sec == 100
+}
+
+test "parse_pcap truncated payload and oversized incl_len" {
+    let trunc_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(mut trunc_payload, 0xa1b2c3d4, true, 1)
+    push_packet(mut trunc_payload, true, 1, 0, 2, b"\xaa\xbb")
+    trunc_payload.push_u32_le(2)
+    trunc_payload.push_u32_le(0)
+    trunc_payload.push_u32_le(20)
+    trunc_payload.push_u32_le(20)
+    trunc_payload.push_bytes(b"\x01\x02\x03\x04\x05")
+
+    let .Ok(idx1) = parse_pcap(trunc_payload) else {
+        assert false
+        return
+    }
+    assert idx1.truncated
+    assert idx1.packets.len() == 1
+
+    let oversized: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(mut oversized, 0xa1b2c3d4, true, 1)
+    oversized.push_u32_le(1)
+    oversized.push_u32_le(0)
+    oversized.push_u32_le(0xffff_ffff)
+    oversized.push_u32_le(0xffff_ffff)
+    oversized.push_bytes(b"\x01\x02")
+
+    let .Ok(idx2) = parse_pcap(oversized) else {
+        assert false
+        return
+    }
+    assert idx2.truncated
+    assert idx2.packets.len() == 0
+}
+
+test "parse_pcap clamps invalid sub-second values without overflow" {
+    let usec_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(mut usec_buf, 0xa1b2c3d4, true, 1)
+    push_packet(mut usec_buf, true, 5, 5_000_000, 1, b"\x00")
+
+    let .Ok(usec_idx) = parse_pcap(usec_buf) else {
+        assert false
+        return
+    }
+    assert usec_idx.packets[0].ts_nsec == 999_999_000
+
+    let nsec_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(mut nsec_buf, 0xa1b23c4d, true, 1)
+    push_packet(mut nsec_buf, true, 5, 2_000_000_000, 1, b"\x00")
+
+    let .Ok(nsec_idx) = parse_pcap(nsec_buf) else {
+        assert false
+        return
+    }
+    assert nsec_idx.packets[0].ts_nsec == 999_999_999
+}

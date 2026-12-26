@@ -1,0 +1,142 @@
+namespace wasmshark.pcap
+
+const PCAP_GLOBAL_HEADER_LEN: u64 = 24
+const PCAP_PACKET_HEADER_LEN: u64 = 16
+const MAX_U32_U64: u64 = 4_294_967_295
+
+const MAGIC_LE_USEC: u32 = 0xa1b2c3d4
+const MAGIC_BE_USEC: u32 = 0xd4c3b2a1
+const MAGIC_LE_NSEC: u32 = 0xa1b23c4d
+const MAGIC_BE_NSEC: u32 = 0x4d3cb2a1
+
+priv fn read_u16(data: [u8], offset: u64, is_le: bool) -> Option<u16> {
+    if is_le {
+        wasmshark.types.read_u16_le(data, offset)
+    } else {
+        wasmshark.types.read_u16_be(data, offset)
+    }
+}
+
+priv fn read_u32(data: [u8], offset: u64, is_le: bool) -> Option<u32> {
+    if is_le {
+        wasmshark.types.read_u32_le(data, offset)
+    } else {
+        wasmshark.types.read_u32_be(data, offset)
+    }
+}
+
+priv fn normalize_subsec(raw_subsec: u32, is_nsec: bool) -> u32 {
+    if is_nsec {
+        if raw_subsec >= 1_000_000_000 { 999_999_999 } else { raw_subsec }
+    } else {
+        let clamped_usec: u32 = if raw_subsec >= 1_000_000 { 999_999 } else { raw_subsec }
+        clamped_usec * 1000
+    }
+}
+
+/// Parses a classic `.pcap` byte buffer into a `CaptureIndex`.
+/// Supports LE/BE microsecond and nanosecond magic numbers and stops gracefully on truncation.
+pub fn parse_pcap(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshark.types.ParseError> {
+    if data.len() < PCAP_GLOBAL_HEADER_LEN {
+        return .Err(.TooShort)
+    }
+
+    let .Some(magic) = wasmshark.types.read_u32_le(data, 0) else {
+        return .Err(.TooShort)
+    }
+
+    let is_le: bool = if magic == MAGIC_LE_USEC || magic == MAGIC_LE_NSEC {
+        true
+    } else if magic == MAGIC_BE_USEC || magic == MAGIC_BE_NSEC {
+        false
+    } else {
+        return .Err(.InvalidMagic)
+    }
+
+    let is_nsec: bool = magic == MAGIC_LE_NSEC || magic == MAGIC_BE_NSEC
+
+    let .Some(version_major) = read_u16(data, 4, is_le) else {
+        return .Err(.TooShort)
+    }
+    let .Some(_version_minor) = read_u16(data, 6, is_le) else {
+        return .Err(.TooShort)
+    }
+    if version_major != 2 {
+        return .Err(.UnsupportedVersion)
+    }
+
+    let .Some(_snaplen) = read_u32(data, 16, is_le) else {
+        return .Err(.TooShort)
+    }
+    let .Some(link_type) = read_u32(data, 20, is_le) else {
+        return .Err(.TooShort)
+    }
+
+    let packets: Vec<wasmshark.types.PacketMeta> = []
+    let offset: u64 = PCAP_GLOBAL_HEADER_LEN
+    let index: u32 = 0
+    let truncated: bool = false
+
+    while offset < data.len() {
+        let rem: u64 = data.len() - offset
+        if rem < PCAP_PACKET_HEADER_LEN {
+            truncated = true
+            break
+        }
+
+        let .Some(ts_sec_u32) = read_u32(data, offset, is_le) else {
+            truncated = true
+            break
+        }
+        let .Some(ts_subsec) = read_u32(data, offset + 4, is_le) else {
+            truncated = true
+            break
+        }
+        let .Some(cap_len) = read_u32(data, offset + 8, is_le) else {
+            truncated = true
+            break
+        }
+        let .Some(orig_len) = read_u32(data, offset + 12, is_le) else {
+            truncated = true
+            break
+        }
+
+        let data_offset_u64: u64 = offset + PCAP_PACKET_HEADER_LEN
+        let cap_len_u64: u64 = cap_len.to_u64()
+        if cap_len_u64 > data.len() - data_offset_u64 {
+            truncated = true
+            break
+        }
+        if data_offset_u64 > MAX_U32_U64 {
+            truncated = true
+            break
+        }
+
+        packets.push(wasmshark.types.PacketMeta {
+            index: index,
+            ts_sec: ts_sec_u32.to_u64(),
+            ts_nsec: normalize_subsec(ts_subsec, is_nsec),
+            cap_len: cap_len,
+            orig_len: orig_len,
+            data_offset: data_offset_u64.to_u32(),
+            link_type: link_type,
+            interface_id: 0,
+        })
+
+        offset = data_offset_u64 + cap_len_u64
+        if index == 4_294_967_295 {
+            if offset < data.len() {
+                truncated = true
+            }
+            break
+        }
+        index += 1
+    }
+
+    .Ok(wasmshark.types.CaptureIndex {
+        format: .Pcap,
+        link_type: link_type,
+        packets: packets,
+        truncated: truncated,
+    })
+}
