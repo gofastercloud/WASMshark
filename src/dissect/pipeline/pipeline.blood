@@ -166,6 +166,7 @@ pub enum AppSummary {
 pub struct FlowInfo {
     pub key: wasmshark.dissect.session.FlowKey,
     pub direction: wasmshark.dissect.session.FlowDirection,
+    pub tcp_retransmission: bool,
 }
 
 /// Unified L2-L7 dissection summary for a single captured packet.
@@ -546,8 +547,12 @@ pub fn dissect_packet(
                 flags: tcp.flags,
             }),
         }
-        let (key, direction) = tracker.observe(obs)
-        flow = .Some(FlowInfo { key, direction })
+        let obs_flow = tracker.observe_flow(obs)
+        flow = .Some(FlowInfo {
+            key: obs_flow.key,
+            direction: obs_flow.direction,
+            tcp_retransmission: obs_flow.tcp_retransmission,
+        })
         app = dissect_tcp_app(tcp.src_port, tcp.dst_port, tcp.payload, mut diags)
     } else if proto == wasmshark.dissect.l2l3.IP_PROTO_UDP {
         let udp_res = try { wasmshark.dissect.l4.parse_udp(l4_slice)? }
@@ -575,8 +580,12 @@ pub fn dissect_packet(
             timestamp_ns,
             tcp: .None,
         }
-        let (key, direction) = tracker.observe(obs)
-        flow = .Some(FlowInfo { key, direction })
+        let obs_flow = tracker.observe_flow(obs)
+        flow = .Some(FlowInfo {
+            key: obs_flow.key,
+            direction: obs_flow.direction,
+            tcp_retransmission: obs_flow.tcp_retransmission,
+        })
         app = dissect_udp_app(udp.src_port, udp.dst_port, udp.payload, mut diags)
     } else if proto == wasmshark.dissect.l2l3.IP_PROTO_ICMP {
         let icmp_res = try { wasmshark.dissect.l4.parse_icmp(l4_slice)? }

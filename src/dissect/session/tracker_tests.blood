@@ -182,3 +182,47 @@ test "TCP anomaly states: retransmission, out_of_order, rst_abort, syn_only_scan
     assert s_ooo.anomalies.out_of_order
     assert s_ooo.anomalies.retransmission
 }
+
+test "observe_flow reports per-packet tcp_retransmission without sticking" {
+    let tracker = SessionTracker.with_key(test_sip_key())
+    let a = ip4(10, 0, 0, 1)
+    let b = ip4(10, 0, 0, 2)
+
+    let o0 = tracker.observe_flow(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 6, src_port: 50000, dst_port: 80,
+        byte_len: 100, timestamp_ns: 100,
+        tcp: .Some(TcpObservation { seq: 100, ack: 1, payload_len: 50, flags: tcp_flags(false, true, false, false) }),
+    })
+    assert o0.direction == .InitiatorToResponder
+    assert !o0.tcp_retransmission
+
+    let o1 = tracker.observe_flow(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 6, src_port: 50000, dst_port: 80,
+        byte_len: 100, timestamp_ns: 200,
+        tcp: .Some(TcpObservation { seq: 100, ack: 1, payload_len: 50, flags: tcp_flags(false, true, false, false) }),
+    })
+    assert o1.direction == .InitiatorToResponder
+    assert o1.tcp_retransmission
+
+    let o2 = tracker.observe_flow(PacketObservation {
+        src_ip: b, dst_ip: a, proto: 6, src_port: 80, dst_port: 50000,
+        byte_len: 100, timestamp_ns: 300,
+        tcp: .Some(TcpObservation { seq: 1, ack: 150, payload_len: 20, flags: tcp_flags(false, true, false, false) }),
+    })
+    assert o2.direction == .ResponderToInitiator
+    assert !o2.tcp_retransmission
+
+    let o3 = tracker.observe_flow(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 6, src_port: 50000, dst_port: 80,
+        byte_len: 100, timestamp_ns: 400,
+        tcp: .Some(TcpObservation { seq: 150, ack: 21, payload_len: 50, flags: tcp_flags(false, true, false, false) }),
+    })
+    assert o3.direction == .InitiatorToResponder
+    assert !o3.tcp_retransmission
+
+    let .Some(s) = tracker.get(o0.key) else {
+        assert false
+        return
+    }
+    assert s.anomalies.retransmission
+}
