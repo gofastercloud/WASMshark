@@ -1,0 +1,438 @@
+namespace wasmshark.dissect.dns
+
+/// Fixed size of an RFC 1035 DNS message header in bytes.
+pub const DNS_HEADER_LEN: u64 = 12
+
+/// Maximum wire length of an RFC 1035 domain name in octets.
+pub const MAX_DNS_NAME_LEN: u64 = 255
+
+/// Maximum length of a single RFC 1035 DNS label in octets.
+pub const MAX_LABEL_LEN: u64 = 63
+
+/// Maximum number of compression pointer hops permitted per name.
+pub const MAX_POINTER_HOPS: u8 = 16
+
+/// Maximum number of questions parsed per DNS message.
+pub const MAX_DNS_QUESTIONS: u16 = 64
+
+/// Maximum number of answer resource records parsed per DNS message.
+pub const MAX_DNS_ANSWERS: u16 = 128
+
+/// Minimum label length before high-entropy tunnelling heuristic triggers.
+pub const TUNNEL_MIN_LABEL_LEN: u64 = 20
+
+/// Shannon entropy threshold (scaled by 100, i.e. 350 = 3.50 bits/char).
+pub const TUNNEL_ENTROPY_THRESHOLD_X100: u32 = 350
+
+/// Common DNS record types.
+pub const DNS_TYPE_A: u16 = 1
+pub const DNS_TYPE_CNAME: u16 = 5
+pub const DNS_TYPE_TXT: u16 = 16
+pub const DNS_TYPE_AAAA: u16 = 28
+pub const DNS_TYPE_SVCB: u16 = 64
+pub const DNS_TYPE_HTTPS: u16 = 65
+
+/// Common DNS classes.
+pub const DNS_CLASS_IN: u16 = 1
+
+/// Common DNS response codes.
+pub const DNS_RCODE_NOERROR: u8 = 0
+pub const DNS_RCODE_NXDOMAIN: u8 = 3
+
+/// Structured errors returned by the DNS dissector.
+@derive(Copy, Eq, Show)
+pub enum DnsError {
+    Truncated { needed: u64, available: u64 }
+    InvalidLabelType { tag: u8 }
+    NameTooLong
+    PointerOutOfBounds { offset: u64, msg_len: u64 }
+    PointerLoop { hops: u8 }
+    MalformedRdlength { rtype: u16, rdlength: u16 }
+    MalformedRdata { rtype: u16 }
+    TooManyRecords { count: u16 }
+    MalformedHeader
+}
+
+/// Decoded 16-bit DNS header flags field.
+@derive(Copy, Eq, Show)
+pub struct DnsFlags {
+    pub qr: bool,
+    pub opcode: u8,
+    pub aa: bool,
+    pub tc: bool,
+    pub rd: bool,
+    pub ra: bool,
+    pub z: bool,
+    pub ad: bool,
+    pub cd: bool,
+    pub rcode: u8,
+    pub raw: u16,
+}
+
+/// Decodes a 16-bit DNS flags word.
+pub fn DnsFlags.from_u16(raw: u16) -> DnsFlags {
+    DnsFlags {
+        qr: (raw & 0x8000) != 0,
+        opcode: ((raw >> 11) & 0x0F).to_u8(),
+        aa: (raw & 0x0400) != 0,
+        tc: (raw & 0x0200) != 0,
+        rd: (raw & 0x0100) != 0,
+        ra: (raw & 0x0080) != 0,
+        z: (raw & 0x0040) != 0,
+        ad: (raw & 0x0020) != 0,
+        cd: (raw & 0x0010) != 0,
+        rcode: (raw & 0x000F).to_u8(),
+        raw,
+    }
+}
+
+/// Parsed 12-byte RFC 1035 DNS header.
+@derive(Copy, Eq, Show)
+pub struct DnsHeader {
+    pub id: u16,
+    pub flags: DnsFlags,
+    pub qdcount: u16,
+    pub ancount: u16,
+    pub nscount: u16,
+    pub arcount: u16,
+}
+
+/// Parsed DNS question entry.
+pub struct DnsQuestion {
+    pub qname: str,
+    pub qtype: u16,
+    pub qclass: u16,
+}
+
+/// Parsed RDATA for supported DNS resource record types.
+pub enum DnsRdata {
+    A(wasmshark.dissect.l2l3.Ipv4Addr)
+    AAAA(wasmshark.dissect.l2l3.Ipv6Addr)
+    CNAME(str)
+    TXT(str)
+    HTTPS { priority: u16, target: str, svc_params_len: u64, svc_params: Vec<u8> }
+    SVCB { priority: u16, target: str, svc_params_len: u64, svc_params: Vec<u8> }
+    Unknown { rtype: u16, data: Vec<u8> }
+}
+
+/// Parsed DNS answer resource record.
+pub struct DnsRecord {
+    pub name: str,
+    pub rtype: u16,
+    pub rclass: u16,
+    pub ttl: u32,
+    pub rdlength: u16,
+    pub rdata: DnsRdata,
+}
+
+/// Deterministic anomaly indicators extracted during DNS dissection.
+@derive(Copy, Eq, Show)
+pub struct DnsAnomalies {
+    pub nxdomain: bool,
+    pub tunnelling_suspected: bool,
+    pub max_label_len: u8,
+    pub max_label_entropy_x100: u32,
+}
+
+/// Parsed DNS message header, questions, answers, and anomaly flags.
+pub struct DnsMessage {
+    pub header: DnsHeader,
+    pub questions: Vec<DnsQuestion>,
+    pub answers: Vec<DnsRecord>,
+    pub anomalies: DnsAnomalies,
+}
+
+priv fn dns_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> DnsError {
+    match err {
+        .Truncated { needed, available } => .Truncated { needed, available },
+        .Overflow => .MalformedHeader,
+        .InvalidOffset => .MalformedHeader,
+        .Malformed => .MalformedHeader,
+    }
+}
+
+/// Deterministic integer fixed-point log2(n) * 1000 for n >= 1.
+priv fn log2_x1000(n: u64) -> u64 {
+    if n <= 1 {
+        return 0
+    }
+    let int_part: u64 = 0
+    let v: u64 = n
+    while v > 1 {
+        v = v >> 1
+        int_part += 1
+    }
+    // Scale n into [1024, 2048) in Q10 fixed-point.
+    let x: u64 = (n << 10) >> int_part
+    let frac: u64 = 0
+    for bit in 0..10 {
+        x = (x * x) >> 10
+        if x >= 2048 {
+            x = x >> 1
+            frac = frac | (1 << (9 - bit))
+        }
+    }
+    (int_part * 1000) + ((frac * 1000) >> 10)
+}
+
+/// Computes Shannon entropy * 100 (bits/char) for a bounded label (<= 63 bytes)
+/// using a fixed stack frequency table with zero heap allocations.
+priv fn label_entropy_x100(label: [u8]) -> u32 {
+    let n = label.len()
+    if n <= 1 || n > MAX_LABEL_LEN {
+        return 0
+    }
+    let counts: [u8; 256] = [0; 256]
+    for i in 0..n {
+        let idx = label[i].to_u64()
+        counts[idx] = counts[idx] + 1
+    }
+    let sum_c_log_c: u64 = 0
+    for i in 0..256 {
+        let c = counts[i].to_u64()
+        if c > 1 {
+            sum_c_log_c += c * log2_x1000(c)
+        }
+    }
+    let log_n = log2_x1000(n)
+    let avg_c_log_c = sum_c_log_c / n
+    if log_n <= avg_c_log_c {
+        return 0
+    }
+    ((log_n - avg_c_log_c) / 10).to_u32()
+}
+
+/// Updates deterministic tunnelling anomaly metrics for a single DNS label.
+priv fn inspect_label_anomalies(label: [u8], mut anomalies: DnsAnomalies) {
+    let len = label.len()
+    if len > MAX_LABEL_LEN {
+        return
+    }
+    let len_u8 = len.to_u8()
+    if len_u8 > anomalies.max_label_len {
+        anomalies.max_label_len = len_u8
+    }
+    if len >= TUNNEL_MIN_LABEL_LEN {
+        let ent = label_entropy_x100(label)
+        if ent > anomalies.max_label_entropy_x100 {
+            anomalies.max_label_entropy_x100 = ent
+        }
+        if ent >= TUNNEL_ENTROPY_THRESHOLD_X100 {
+            anomalies.tunnelling_suspected = true
+        }
+    }
+}
+
+/// Reads an RFC 1035 domain name from `r` (advancing `r` past the wire name in
+/// the current section) while following compression pointers in `msg` with strict
+/// hop, cycle, and 255-octet length guards.
+priv fn read_dns_name(
+    msg: [u8],
+    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut anomalies: DnsAnomalies,
+) -> str fails { DnsError } {
+    let out = std.bytes.Bytes.new()
+    let wire_len: u64 = 0
+    let hops: u8 = 0
+    let jumped: bool = false
+    let jump_r = wasmshark.dissect.cursor.ByteReader.new(msg)
+
+    loop {
+        let cur_pos = if jumped { jump_r.pos() } else { r.pos() }
+        let tag = if jumped {
+            jump_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+        } else {
+            r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+        }
+
+        if tag == 0 {
+            wire_len += 1
+            if wire_len > MAX_DNS_NAME_LEN {
+                fail .NameTooLong
+            }
+            break
+        }
+
+        let top_bits = tag & 0xC0
+        if top_bits == 0xC0 {
+            let b2 = if jumped {
+                jump_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+            } else {
+                r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+            }
+            let ptr_offset = (((tag & 0x3F).to_u64()) << 8) | b2.to_u64()
+            if ptr_offset >= msg.len() {
+                fail .PointerOutOfBounds { offset: ptr_offset, msg_len: msg.len() }
+            }
+            if ptr_offset == cur_pos {
+                fail .PointerLoop { hops: hops + 1 }
+            }
+            hops += 1
+            if hops > MAX_POINTER_HOPS {
+                fail .PointerLoop { hops }
+            }
+            jumped = true
+            jump_r.seek(ptr_offset) catch { e => fail dns_from_cursor_err(e) }
+            continue
+        }
+
+        if top_bits != 0 {
+            fail .InvalidLabelType { tag: top_bits }
+        }
+
+        let label_len = tag.to_u64()
+        if wire_len + 1 + label_len > MAX_DNS_NAME_LEN {
+            fail .NameTooLong
+        }
+        wire_len += 1 + label_len
+
+        let label_bytes = if jumped {
+            jump_r.read_bytes(label_len) catch { e => fail dns_from_cursor_err(e) }
+        } else {
+            r.read_bytes(label_len) catch { e => fail dns_from_cursor_err(e) }
+        }
+
+        inspect_label_anomalies(label_bytes, mut anomalies)
+        if !out.is_empty() {
+            out.push_byte(0x2E) // '.'
+        }
+        out.push_bytes(label_bytes)
+    }
+
+    if out.is_empty() {
+        return ""
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_rr_rdata(
+    msg: [u8],
+    mut r: wasmshark.dissect.cursor.ByteReader,
+    rtype: u16,
+    rdlength: u16,
+    mut anomalies: DnsAnomalies,
+) -> DnsRdata fails { DnsError } {
+    let rdlen = rdlength.to_u64()
+    if rdlen > r.remaining() {
+        fail .Truncated { needed: rdlen, available: r.remaining() }
+    }
+    let rdata_start = r.pos()
+
+    if rtype == DNS_TYPE_A {
+        if rdlen != 4 {
+            fail .MalformedRdlength { rtype, rdlength }
+        }
+        let b0 = r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+        let b1 = r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+        let b2 = r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+        let b3 = r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+        return .A(wasmshark.dissect.l2l3.Ipv4Addr { b0, b1, b2, b3 })
+    }
+
+    if rtype == DNS_TYPE_AAAA {
+        if rdlen != 16 {
+            fail .MalformedRdlength { rtype, rdlength }
+        }
+        let hi = r.read_u64_be() catch { e => fail dns_from_cursor_err(e) }
+        let lo = r.read_u64_be() catch { e => fail dns_from_cursor_err(e) }
+        return .AAAA(wasmshark.dissect.l2l3.Ipv6Addr { hi, lo })
+    }
+
+    if rtype == DNS_TYPE_CNAME {
+        let cname = read_dns_name(msg, mut r, mut anomalies)?
+        if r.pos() != rdata_start + rdlen {
+            fail .MalformedRdata { rtype }
+        }
+        return .CNAME(cname)
+    }
+
+    if rtype == DNS_TYPE_TXT {
+        let txt_buf = std.bytes.Bytes.new()
+        let rdata_end = rdata_start + rdlen
+        while r.pos() < rdata_end {
+            let chunk_len = (r.read_u8() catch { e => fail dns_from_cursor_err(e) }).to_u64()
+            if r.pos() + chunk_len > rdata_end {
+                fail .MalformedRdata { rtype: DNS_TYPE_TXT }
+            }
+            let chunk = r.read_bytes(chunk_len) catch { e => fail dns_from_cursor_err(e) }
+            txt_buf.push_bytes(chunk)
+        }
+        return .TXT(std.text.from_utf8_lossy(txt_buf.view_of()))
+    }
+
+    if rtype == DNS_TYPE_HTTPS || rtype == DNS_TYPE_SVCB {
+        if rdlen < 3 {
+            fail .MalformedRdlength { rtype, rdlength }
+        }
+        let priority = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+        let target = read_dns_name(msg, mut r, mut anomalies)?
+        let rdata_end = rdata_start + rdlen
+        if r.pos() > rdata_end {
+            fail .MalformedRdata { rtype }
+        }
+        let params_start = r.pos()
+        let params_len = rdata_end - params_start
+        r.skip(params_len) catch { e => fail dns_from_cursor_err(e) }
+        let svc_params = msg[params_start..rdata_end].to_vec()
+        if rtype == DNS_TYPE_HTTPS {
+            return .HTTPS { priority, target, svc_params_len: params_len, svc_params }
+        }
+        return .SVCB { priority, target, svc_params_len: params_len, svc_params }
+    }
+
+    r.skip(rdlen) catch { e => fail dns_from_cursor_err(e) }
+    let raw = msg[rdata_start..(rdata_start + rdlen)].to_vec()
+    .Unknown { rtype, data: raw }
+}
+
+/// Parses an RFC 1035 DNS message (header, questions, answer RRs, and anomalies).
+pub fn parse_dns(data: [u8]) -> DnsMessage fails { DnsError } {
+    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    if r.remaining() < DNS_HEADER_LEN {
+        fail .Truncated { needed: DNS_HEADER_LEN, available: r.remaining() }
+    }
+
+    let id = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+    let flags_raw = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+    let qdcount = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+    let ancount = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+    let nscount = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+    let arcount = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+
+    if qdcount > MAX_DNS_QUESTIONS {
+        fail .TooManyRecords { count: qdcount }
+    }
+    if ancount > MAX_DNS_ANSWERS {
+        fail .TooManyRecords { count: ancount }
+    }
+
+    let flags = DnsFlags.from_u16(flags_raw)
+    let header = DnsHeader { id, flags, qdcount, ancount, nscount, arcount }
+    let anomalies = DnsAnomalies {
+        nxdomain: flags.rcode == DNS_RCODE_NXDOMAIN,
+        tunnelling_suspected: false,
+        max_label_len: 0,
+        max_label_entropy_x100: 0,
+    }
+
+    let questions: Vec<DnsQuestion> = []
+    for _ in 0..qdcount {
+        let qname = read_dns_name(data, mut r, mut anomalies)?
+        let qtype = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+        let qclass = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+        questions.push(DnsQuestion { qname, qtype, qclass })
+    }
+
+    let answers: Vec<DnsRecord> = []
+    for _ in 0..ancount {
+        let name = read_dns_name(data, mut r, mut anomalies)?
+        let rtype = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+        let rclass = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+        let ttl = r.read_u32_be() catch { e => fail dns_from_cursor_err(e) }
+        let rdlength = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+        let rdata = parse_rr_rdata(data, mut r, rtype, rdlength, mut anomalies)?
+        answers.push(DnsRecord { name, rtype, rclass, ttl, rdlength, rdata })
+    }
+
+    DnsMessage { header, questions, answers, anomalies }
+}

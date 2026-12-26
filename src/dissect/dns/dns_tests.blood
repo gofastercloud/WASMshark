@@ -1,0 +1,271 @@
+namespace wasmshark.dissect.dns
+
+priv fn push_dns_header(
+    mut buf: std.bytes.Bytes,
+    id: u16,
+    flags: u16,
+    qd: u16,
+    an: u16,
+    ns: u16,
+    ar: u16,
+) {
+    buf.push_u16_be(id)
+    buf.push_u16_be(flags)
+    buf.push_u16_be(qd)
+    buf.push_u16_be(an)
+    buf.push_u16_be(ns)
+    buf.push_u16_be(ar)
+}
+
+priv fn push_dns_label(mut buf: std.bytes.Bytes, label: [u8]) {
+    buf.push_byte(label.len().to_u8())
+    buf.push_bytes(label)
+}
+
+test "parse_dns valid query header and qname" {
+    let buf = std.bytes.Bytes.new()
+    // id=0x1234, flags=0x0100 (RD=1), qd=1, an=0, ns=0, ar=0
+    push_dns_header(mut buf, 0x1234, 0x0100, 1, 0, 0, 0)
+    push_dns_label(mut buf, b"www")
+    push_dns_label(mut buf, b"example")
+    push_dns_label(mut buf, b"com")
+    buf.push_byte(0)
+    buf.push_u16_be(DNS_TYPE_A)
+    buf.push_u16_be(DNS_CLASS_IN)
+
+    let msg = parse_dns(buf.view_of())?
+    assert msg.header.id == 0x1234
+    assert !msg.header.flags.qr
+    assert msg.header.flags.rd
+    assert msg.header.flags.rcode == DNS_RCODE_NOERROR
+    assert msg.questions.len() == 1
+    assert msg.questions[0].qname == "www.example.com"
+    assert msg.questions[0].qtype == DNS_TYPE_A
+    assert msg.questions[0].qclass == DNS_CLASS_IN
+    assert msg.answers.is_empty()
+    assert !msg.anomalies.nxdomain
+    assert !msg.anomalies.tunnelling_suspected
+}
+
+test "parse_dns answers A, AAAA, CNAME, TXT, HTTPS, SVCB, and unknown RR" {
+    let buf = std.bytes.Bytes.new()
+    // id=0xABCD, flags=0x8180 (QR=1, RD=1, RA=1), qd=1, an=7
+    push_dns_header(mut buf, 0xABCD, 0x8180, 1, 7, 0, 0)
+    // Question at offset 12: www.example.com
+    push_dns_label(mut buf, b"www")
+    push_dns_label(mut buf, b"example")
+    push_dns_label(mut buf, b"com")
+    buf.push_byte(0)
+    buf.push_u16_be(DNS_TYPE_A)
+    buf.push_u16_be(DNS_CLASS_IN)
+
+    // Answer 1: A record using compression pointer to offset 12 (0xC00C)
+    buf.push_u16_be(0xC00C)
+    buf.push_u16_be(DNS_TYPE_A)
+    buf.push_u16_be(DNS_CLASS_IN)
+    buf.push_u32_be(300)
+    buf.push_u16_be(4)
+    buf.push_bytes(b"\x5D\xB8\xD8\x22") // 93.184.216.34
+
+    // Answer 2: AAAA record
+    buf.push_u16_be(0xC00C)
+    buf.push_u16_be(DNS_TYPE_AAAA)
+    buf.push_u16_be(DNS_CLASS_IN)
+    buf.push_u32_be(600)
+    buf.push_u16_be(16)
+    buf.push_u64_be(0x2606280002200001)
+    buf.push_u64_be(0x0248189325c81946)
+
+    // Answer 3: CNAME record pointing to "cdn" + pointer to example.com (offset 16)
+    buf.push_u16_be(0xC00C)
+    buf.push_u16_be(DNS_TYPE_CNAME)
+    buf.push_u16_be(DNS_CLASS_IN)
+    buf.push_u32_be(120)
+    buf.push_u16_be(6) // 1 + 3 ("cdn") + 2 (ptr)
+    push_dns_label(mut buf, b"cdn")
+    buf.push_u16_be(0xC010)
+
+    // Answer 4: TXT record with two character-strings
+    buf.push_u16_be(0xC00C)
+    buf.push_u16_be(DNS_TYPE_TXT)
+    buf.push_u16_be(DNS_CLASS_IN)
+    buf.push_u32_be(60)
+    buf.push_u16_be(11) // (1+5) + (1+4)
+    push_dns_label(mut buf, b"v=spf")
+    push_dns_label(mut buf, b"1 -a")
+
+    // Answer 5: HTTPS record (priority=1, target=root, 4 bytes params)
+    buf.push_u16_be(0xC00C)
+    buf.push_u16_be(DNS_TYPE_HTTPS)
+    buf.push_u16_be(DNS_CLASS_IN)
+    buf.push_u32_be(300)
+    buf.push_u16_be(7) // 2 (prio) + 1 (root) + 4 (params)
+    buf.push_u16_be(1)
+    buf.push_byte(0)
+    buf.push_bytes(b"\x00\x01\x00\x00")
+
+    // Answer 6: SVCB record (priority=2, target=svc.example.com)
+    buf.push_u16_be(0xC00C)
+    buf.push_u16_be(DNS_TYPE_SVCB)
+    buf.push_u16_be(DNS_CLASS_IN)
+    buf.push_u32_be(300)
+    buf.push_u16_be(8) // 2 (prio) + 1 + 3 ("svc") + 2 (ptr)
+    buf.push_u16_be(2)
+    push_dns_label(mut buf, b"svc")
+    buf.push_u16_be(0xC010)
+
+    // Answer 7: Unknown RR type 99 (gracefully skipped via RDLENGTH)
+    buf.push_u16_be(0xC00C)
+    buf.push_u16_be(99)
+    buf.push_u16_be(DNS_CLASS_IN)
+    buf.push_u32_be(30)
+    buf.push_u16_be(3)
+    buf.push_bytes(b"\xAA\xBB\xCC")
+
+    let msg = parse_dns(buf.view_of())?
+    assert msg.header.flags.qr
+    assert msg.answers.len() == 7
+    assert msg.answers[0].name == "www.example.com"
+    assert msg.answers[0].rdata is .A(ip4) && ip4.b0 == 93 && ip4.b3 == 34
+    assert msg.answers[1].rdata is .AAAA(ip6) && ip6.hi == 0x2606280002200001
+    assert msg.answers[2].rdata is .CNAME(cn) && cn == "cdn.example.com"
+    assert msg.answers[3].rdata is .TXT(txt) && txt == "v=spf1 -a"
+    assert msg.answers[4].rdata is .HTTPS { priority: 1, target: "", svc_params_len: 4, svc_params: _ }
+    assert msg.answers[5].rdata is .SVCB { priority: 2, target: "svc.example.com", svc_params_len: 0, svc_params: _ }
+    assert msg.answers[6].rdata is .Unknown { rtype: 99, data: raw } && raw.len() == 3
+}
+
+test "parse_dns anomalies nxdomain and high-entropy tunnelling heuristic" {
+    // NXDOMAIN + high-entropy 24-char label
+    let buf = std.bytes.Bytes.new()
+    push_dns_header(mut buf, 1, 0x8183, 1, 0, 0, 0) // rcode = 3 (NXDOMAIN)
+    push_dns_label(mut buf, b"a8f3k9m2p7q1z4x6w0v5b8n3")
+    push_dns_label(mut buf, b"evil")
+    push_dns_label(mut buf, b"com")
+    buf.push_byte(0)
+    buf.push_u16_be(DNS_TYPE_TXT)
+    buf.push_u16_be(DNS_CLASS_IN)
+
+    let msg = parse_dns(buf.view_of())?
+    assert msg.anomalies.nxdomain
+    assert msg.anomalies.tunnelling_suspected
+    assert msg.anomalies.max_label_len == 24
+    assert msg.anomalies.max_label_entropy_x100 >= TUNNEL_ENTROPY_THRESHOLD_X100
+
+    // Low-entropy long label should NOT trigger tunnelling_suspected
+    let low = std.bytes.Bytes.new()
+    push_dns_header(mut low, 2, 0x0100, 1, 0, 0, 0)
+    push_dns_label(mut low, b"aaaaaaaaaaaaaaaaaaaaaaaa")
+    push_dns_label(mut low, b"com")
+    low.push_byte(0)
+    low.push_u16_be(DNS_TYPE_A)
+    low.push_u16_be(DNS_CLASS_IN)
+
+    let low_msg = parse_dns(low.view_of())?
+    assert !low_msg.anomalies.nxdomain
+    assert !low_msg.anomalies.tunnelling_suspected
+    assert low_msg.anomalies.max_label_len == 24
+    assert low_msg.anomalies.max_label_entropy_x100 == 0
+}
+
+test "parse_dns pointer loops and out-of-bounds pointers" {
+    // Self-loop at offset 12 -> 0xC00C
+    let self_loop = std.bytes.Bytes.new()
+    push_dns_header(mut self_loop, 1, 0x0100, 1, 0, 0, 0)
+    self_loop.push_u16_be(0xC00C)
+    self_loop.push_u16_be(DNS_TYPE_A)
+    self_loop.push_u16_be(DNS_CLASS_IN)
+
+    let .Err(e_self) = try { parse_dns(self_loop.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_self is .PointerLoop { hops: _ }
+
+    // 2-node cycle: offset 12 -> 14, offset 14 -> 12
+    let cycle = std.bytes.Bytes.new()
+    push_dns_header(mut cycle, 1, 0x0100, 1, 0, 0, 0)
+    cycle.push_u16_be(0xC00E) // 14
+    cycle.push_u16_be(0xC00C) // 12
+    cycle.push_u16_be(DNS_TYPE_A)
+    cycle.push_u16_be(DNS_CLASS_IN)
+
+    let .Err(e_cycle) = try { parse_dns(cycle.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_cycle == .PointerLoop { hops: MAX_POINTER_HOPS + 1 }
+
+    // Out-of-bounds pointer: offset 12 -> 0xC0FF (255) in a 18-byte packet
+    let oob = std.bytes.Bytes.new()
+    push_dns_header(mut oob, 1, 0x0100, 1, 0, 0, 0)
+    oob.push_u16_be(0xC0FF)
+    oob.push_u16_be(DNS_TYPE_A)
+    oob.push_u16_be(DNS_CLASS_IN)
+
+    let .Err(e_oob) = try { parse_dns(oob.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_oob is .PointerOutOfBounds { offset: 255, msg_len: _ }
+}
+
+test "parse_dns truncated, malformed RRs, invalid label type, and lossy UTF-8" {
+    // Truncated header
+    let .Err(e_hdr) = try { parse_dns(b"\x12\x34\x01")? } else {
+        assert false
+        return
+    }
+    assert e_hdr == .Truncated { needed: 12, available: 3 }
+
+    // Invalid label type (0x40)
+    let bad_tag = std.bytes.Bytes.new()
+    push_dns_header(mut bad_tag, 1, 0x0100, 1, 0, 0, 0)
+    bad_tag.push_byte(0x41)
+    bad_tag.push_byte(0)
+    let .Err(e_tag) = try { parse_dns(bad_tag.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_tag == .InvalidLabelType { tag: 0x40 }
+
+    // Malformed A RDLENGTH (3 instead of 4)
+    let bad_a = std.bytes.Bytes.new()
+    push_dns_header(mut bad_a, 1, 0x8180, 0, 1, 0, 0)
+    bad_a.push_byte(0)
+    bad_a.push_u16_be(DNS_TYPE_A)
+    bad_a.push_u16_be(DNS_CLASS_IN)
+    bad_a.push_u32_be(60)
+    bad_a.push_u16_be(3)
+    bad_a.push_bytes(b"\x01\x02\x03")
+    let .Err(e_a) = try { parse_dns(bad_a.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_a == .MalformedRdlength { rtype: DNS_TYPE_A, rdlength: 3 }
+
+    // Truncated RDATA (claims 10 bytes, only 2 present)
+    let trunc_rr = std.bytes.Bytes.new()
+    push_dns_header(mut trunc_rr, 1, 0x8180, 0, 1, 0, 0)
+    trunc_rr.push_byte(0)
+    trunc_rr.push_u16_be(DNS_TYPE_TXT)
+    trunc_rr.push_u16_be(DNS_CLASS_IN)
+    trunc_rr.push_u32_be(60)
+    trunc_rr.push_u16_be(10)
+    trunc_rr.push_bytes(b"\x01a")
+    let .Err(e_rr) = try { parse_dns(trunc_rr.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_rr == .Truncated { needed: 10, available: 2 }
+
+    // Invalid UTF-8 bytes in QNAME must not trap
+    let bad_utf8 = std.bytes.Bytes.new()
+    push_dns_header(mut bad_utf8, 1, 0x0100, 1, 0, 0, 0)
+    push_dns_label(mut bad_utf8, b"\xFF\xFE\x61")
+    bad_utf8.push_byte(0)
+    bad_utf8.push_u16_be(DNS_TYPE_A)
+    bad_utf8.push_u16_be(DNS_CLASS_IN)
+    let utf8_msg = parse_dns(bad_utf8.view_of())?
+    assert !utf8_msg.questions[0].qname.is_empty()
+}

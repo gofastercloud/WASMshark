@@ -1,0 +1,151 @@
+namespace wasmshark.dissect.http
+
+test "parse_http1 valid request with headers and body" {
+    let raw = b"GET /api/v1/packets?limit=10 HTTP/1.1\r\nHost: localhost:8080\r\nUser-Agent:   wasmshark/1.0  \r\n\r\npayload"
+    let msg = parse_http1(raw)?
+    assert msg.kind == .Request
+    assert msg.method == .Some("GET")
+    assert msg.target == .Some("/api/v1/packets?limit=10")
+    assert msg.version == "HTTP/1.1"
+    assert msg.status_code == .None
+    assert msg.headers.len() == 2
+    assert msg.headers[0].name == "Host"
+    assert msg.headers[0].value == "localhost:8080"
+    assert msg.headers[1].name == "User-Agent"
+    assert msg.headers[1].value == "wasmshark/1.0"
+    assert msg.body.len() == 7
+}
+
+test "parse_http1 valid response with and without reason" {
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"
+    let msg = parse_http1(raw)?
+    assert msg.kind == .Response
+    assert msg.method == .None
+    assert msg.version == "HTTP/1.1"
+    assert msg.status_code == .Some(200)
+    assert msg.reason == .Some("OK")
+    assert msg.headers.len() == 2
+    assert msg.body.len() == 5
+
+    let no_reason = b"HTTP/1.0 204\n\n"
+    let msg2 = parse_http1(no_reason)?
+    assert msg2.kind == .Response
+    assert msg2.version == "HTTP/1.0"
+    assert msg2.status_code == .Some(204)
+    assert msg2.reason == .Some("")
+    assert msg2.headers.is_empty()
+}
+
+test "parse_http1 malformed lines, invalid status, and lossy UTF-8" {
+    // Empty input
+    let .Err(e_empty) = try { parse_http1(b"")? } else {
+        assert false
+        return
+    }
+    assert e_empty == .Truncated { needed: 1, available: 0 }
+
+    // Missing version in request line
+    let .Err(e_req) = try { parse_http1(b"GET /only-two-parts\r\n\r\n")? } else {
+        assert false
+        return
+    }
+    assert e_req == .MalformedStartLine
+
+    // Non-HTTP version
+    let .Err(e_ver) = try { parse_http1(b"GET / FTP/1.0\r\n\r\n")? } else {
+        assert false
+        return
+    }
+    assert e_ver == .MalformedStartLine
+
+    // Invalid status code
+    let .Err(e_code) = try { parse_http1(b"HTTP/1.1 999 Weird\r\n\r\n")? } else {
+        assert false
+        return
+    }
+    assert e_code == .InvalidStatusCode
+
+    // Header missing colon
+    let .Err(e_hdr) = try { parse_http1(b"GET / HTTP/1.1\r\nBadHeaderNoColon\r\n\r\n")? } else {
+        assert false
+        return
+    }
+    assert e_hdr == .MalformedHeader
+
+    // Invalid UTF-8 bytes in target & header value must not trap
+    let bad_utf8 = b"GET /\xFF\xFE HTTP/1.1\r\nX-Raw: \x80\x81ok\r\n\r\n"
+    let msg = parse_http1(bad_utf8)?
+    assert msg.kind == .Request
+    assert msg.headers.len() == 1
+}
+
+test "parse_http1 bounds: line length cap and header count cap" {
+    // Line exceeding MAX_HTTP_LINE_LEN (8192)
+    let long_line = std.bytes.Bytes.new()
+    long_line.push_bytes(b"GET /")
+    for _ in 0..MAX_HTTP_LINE_LEN {
+        long_line.push_byte(0x61)
+    }
+    long_line.push_bytes(b" HTTP/1.1\r\n\r\n")
+    let .Err(e_long) = try { parse_http1(long_line.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_long == .LineTooLong { max: MAX_HTTP_LINE_LEN }
+
+    // Header count exceeding MAX_HTTP_HEADERS (64)
+    let many_hdrs = std.bytes.Bytes.new()
+    many_hdrs.push_bytes(b"GET / HTTP/1.1\r\n")
+    for _ in 0..(MAX_HTTP_HEADERS + 1) {
+        many_hdrs.push_bytes(b"X-Test: 1\r\n")
+    }
+    many_hdrs.push_bytes(b"\r\n")
+    let .Err(e_many) = try { parse_http1(many_hdrs.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_many == .TooManyHeaders { max: MAX_HTTP_HEADERS }
+}
+
+test "http2 preface detection and 9-byte frame parsing" {
+    let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    assert is_http2_preface(preface)
+    assert !is_http2_preface(b"PRI * HTTP/2.0\r\n")
+    assert !is_http2_preface(b"GET / HTTP/1.1\r\n\r\nSM\r\n\r\n")
+
+    // Frame: length=5, type=DATA (0), flags=END_STREAM (1), stream_id=7 (with reserved bit set!)
+    let frame_buf = std.bytes.Bytes.new()
+    frame_buf.push_byte(0x00)
+    frame_buf.push_byte(0x00)
+    frame_buf.push_byte(0x05)
+    frame_buf.push_byte(HTTP2_FRAME_DATA)
+    frame_buf.push_byte(0x01)
+    frame_buf.push_u32_be(0x8000_0007) // reserved bit 31 must be masked off
+    frame_buf.push_bytes(b"hello")
+
+    let hdr = parse_http2_frame_header(frame_buf.view_of())?
+    assert hdr.length == 5
+    assert hdr.frame_type == HTTP2_FRAME_DATA
+    assert hdr.flags == 0x01
+    assert hdr.stream_id == 7
+
+    let frame = parse_http2_frame(frame_buf.view_of())?
+    assert frame.header == hdr
+    assert frame.payload.len() == 5
+    assert frame.payload[0] == 0x68
+
+    // Truncated frame header (< 9 bytes)
+    let .Err(e_hdr) = try { parse_http2_frame_header(b"\x00\x00\x05\x00")? } else {
+        assert false
+        return
+    }
+    assert e_hdr == .Truncated { needed: 9, available: 4 }
+
+    // Truncated frame payload (header declares 10 bytes, only 2 present)
+    let trunc_frame = b"\x00\x00\x0A\x01\x04\x00\x00\x00\x01\xAA\xBB"
+    let .Err(e_pay) = try { parse_http2_frame(trunc_frame)? } else {
+        assert false
+        return
+    }
+    assert e_pay == .Truncated { needed: 10, available: 2 }
+}
