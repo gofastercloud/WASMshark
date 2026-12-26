@@ -1,0 +1,240 @@
+namespace wasmshark.dissect.quic
+
+test "read_varint 1, 2, 4, and 8 byte RFC 9000 encodings" {
+    // 1-byte: 0x25 -> 37
+    let r1 = wasmshark.dissect.cursor.ByteReader.new(b"\x25")
+    let .Ok(v1) = try { read_varint(mut r1)? } else {
+        assert false
+        return
+    }
+    assert v1 == 37
+    assert r1.pos() == 1
+
+    // 2-byte: 0x7B 0xBD -> 15293
+    let r2 = wasmshark.dissect.cursor.ByteReader.new(b"\x7B\xBD")
+    let .Ok(v2) = try { read_varint(mut r2)? } else {
+        assert false
+        return
+    }
+    assert v2 == 15293
+    assert r2.pos() == 2
+
+    // 4-byte: 0x9D 0x7F 0x3E 0x7D -> 494878333
+    let r4 = wasmshark.dissect.cursor.ByteReader.new(b"\x9D\x7F\x3E\x7D")
+    let .Ok(v4) = try { read_varint(mut r4)? } else {
+        assert false
+        return
+    }
+    assert v4 == 494878333
+    assert r4.pos() == 4
+
+    // 8-byte: 0xC2 0x19 0x7C 0x5E 0xFF 0x14 0xE8 0x8C -> 151288809941952652
+    let r8 = wasmshark.dissect.cursor.ByteReader.new(b"\xC2\x19\x7C\x5E\xFF\x14\xE8\x8C")
+    let .Ok(v8) = try { read_varint(mut r8)? } else {
+        assert false
+        return
+    }
+    assert v8 == 151288809941952652
+    assert r8.pos() == 8
+}
+
+test "read_varint rejects empty and truncated encodings" {
+    let r_empty = wasmshark.dissect.cursor.ByteReader.new(b"")
+    let .Err(e_empty) = try { read_varint(mut r_empty)? } else {
+        assert false
+        return
+    }
+    assert e_empty == .Truncated { needed: 1, available: 0 }
+
+    // 8-byte prefix (0xC0) with only 4 bytes available
+    let r_trunc = wasmshark.dissect.cursor.ByteReader.new(b"\xC0\x01\x02\x03")
+    let .Err(e_trunc) = try { read_varint(mut r_trunc)? } else {
+        assert false
+        return
+    }
+    assert e_trunc == .Truncated { needed: 8, available: 4 }
+}
+
+test "parse_quic_long_header Initial with token and payload" {
+    let pkt = std.bytes.Bytes.new()
+    // Long header (0x80) | Fixed bit (0x40) | Initial (0x00) | Reserved/PN len (0x03)
+    pkt.push_byte(0xC3)
+    pkt.push_u32_be(QUIC_VERSION_1)
+    // DCID len = 8
+    pkt.push_byte(8)
+    pkt.push_bytes(b"\x83\x94\xC8\xF0\x3E\x51\x57\x08")
+    // SCID len = 4
+    pkt.push_byte(4)
+    pkt.push_bytes(b"\x01\x02\x03\x04")
+    // Token len = 3 (varint)
+    pkt.push_byte(3)
+    pkt.push_bytes(b"\xAA\xBB\xCC")
+    // Payload len = 6 (varint)
+    pkt.push_byte(6)
+    // Protected/unprotected payload (e.g. 2-byte PN + 4-byte body)
+    pkt.push_bytes(b"\x00\x01\x11\x22\x33\x44")
+    // Trailing coalesced byte
+    pkt.push_byte(0xFF)
+
+    let .Ok(hdr) = try { parse_quic_long_header(pkt.view_of())? } else {
+        assert false
+        return
+    }
+    assert hdr.fixed_bit
+    assert hdr.packet_type == .Initial
+    assert hdr.version == QUIC_VERSION_1
+    assert hdr.dcid.len() == 8
+    assert hdr.dcid[0] == 0x83
+    assert hdr.scid.len() == 4
+    assert hdr.scid[3] == 0x04
+    assert hdr.token.len() == 3
+    assert hdr.token[0] == 0xAA
+    assert hdr.payload_len == 6
+    assert hdr.pn_offset == 24
+    assert hdr.packet_len == 30
+    assert hdr.payload.len() == 6
+    assert hdr.payload[0] == 0x00
+    assert hdr.payload[5] == 0x44
+}
+
+test "parse_quic_long_header Handshake packet" {
+    let pkt = std.bytes.Bytes.new()
+    // Long header (0x80) | Fixed bit (0x40) | Handshake (0x20)
+    pkt.push_byte(0xE0)
+    pkt.push_u32_be(QUIC_VERSION_1)
+    pkt.push_byte(2)
+    pkt.push_bytes(b"\xDE\xAD")
+    pkt.push_byte(0)
+    // Payload len = 4
+    pkt.push_byte(4)
+    pkt.push_bytes(b"\x10\x20\x30\x40")
+
+    let .Ok(hdr) = try { parse_quic_long_header(pkt.view_of())? } else {
+        assert false
+        return
+    }
+    assert hdr.packet_type == .Handshake
+    assert hdr.dcid.len() == 2
+    assert hdr.scid.len() == 0
+    assert hdr.token.len() == 0
+    assert hdr.payload_len == 4
+    assert hdr.payload.len() == 4
+}
+
+test "parse_quic_long_header rejects short header, bad CID len, and truncated payload" {
+    // Short header (bit 7 == 0)
+    let .Err(e_short) = try { parse_quic_long_header(b"\x40\x00\x00\x00\x01\x00\x00")? } else {
+        assert false
+        return
+    }
+    assert e_short == .NotLongHeader
+
+    // DCID len > 20
+    let .Err(e_cid) = try { parse_quic_long_header(b"\xC0\x00\x00\x00\x01\x15\x00")? } else {
+        assert false
+        return
+    }
+    assert e_cid == .InvalidCidLength { len: 21 }
+
+    // Payload len exceeds remaining bytes
+    let trunc = std.bytes.Bytes.new()
+    trunc.push_byte(0xC0)
+    trunc.push_u32_be(QUIC_VERSION_1)
+    trunc.push_byte(0) // dcid len
+    trunc.push_byte(0) // scid len
+    trunc.push_byte(0) // token len
+    trunc.push_byte(10) // payload len = 10
+    trunc.push_bytes(b"\x01\x02\x03") // only 3 bytes
+    let .Err(e_trunc) = try { parse_quic_long_header(trunc.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_trunc == .Truncated { needed: 10, available: 3 }
+}
+
+test "parse_crypto_frames extracts CRYPTO frames across PADDING, PING, and ACK" {
+    let payload = std.bytes.Bytes.new()
+    // PADDING x2
+    payload.push_byte(0x00)
+    payload.push_byte(0x00)
+    // CRYPTO frame: type=0x06, offset=0, length=5, data="hello"
+    payload.push_byte(0x06)
+    payload.push_byte(0x00)
+    payload.push_byte(0x05)
+    payload.push_bytes(b"hello")
+    // PING
+    payload.push_byte(0x01)
+    // ACK (type=0x02): largest=10, delay=2, range_count=1, first_range=1, gap=0, ack_range=2
+    payload.push_byte(0x02)
+    payload.push_byte(10)
+    payload.push_byte(2)
+    payload.push_byte(1)
+    payload.push_byte(1)
+    payload.push_byte(0)
+    payload.push_byte(2)
+    // Second CRYPTO frame: type=0x06, offset=5, length=3, data="tls"
+    payload.push_byte(0x06)
+    payload.push_byte(0x05)
+    payload.push_byte(0x03)
+    payload.push_bytes(b"tls")
+    // Trailing PADDING
+    payload.push_byte(0x00)
+
+    let .Ok(frames) = try { parse_crypto_frames(payload.view_of())? } else {
+        assert false
+        return
+    }
+    assert frames.len() == 2
+    assert frames[0].offset == 0
+    assert frames[0].length == 5
+    assert frames[0].data[0] == 0x68
+    assert frames[1].offset == 5
+    assert frames[1].length == 3
+    assert frames[1].data[0] == 0x74
+}
+
+test "parse_crypto_frames rejects truncated CRYPTO data and offset overflow" {
+    // CRYPTO frame claiming 10 bytes with 2 available
+    let .Err(e_trunc) = try { parse_crypto_frames(b"\x06\x00\x0A\x01\x02")? } else {
+        assert false
+        return
+    }
+    assert e_trunc == .Truncated { needed: 10, available: 2 }
+
+    // CRYPTO frame with offset = MAX_VARINT (0xFF...) and length = 1 -> IntegerOverflow
+    let ovf = std.bytes.Bytes.new()
+    ovf.push_byte(0x06)
+    // 8-byte varint MAX_VARINT: 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF
+    for _i in 0..8 {
+        ovf.push_byte(0xFF)
+    }
+    ovf.push_byte(0x01)
+    ovf.push_byte(0xAA)
+    let .Err(e_ovf) = try { parse_crypto_frames(ovf.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_ovf == .IntegerOverflow
+}
+
+test "parse_quic_packet_with_frames combines header and CRYPTO handoff" {
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_byte(0xC0)
+    pkt.push_u32_be(QUIC_VERSION_1)
+    pkt.push_byte(1)
+    pkt.push_byte(0xAA)
+    pkt.push_byte(0)
+    pkt.push_byte(0) // token len
+    pkt.push_byte(4) // payload len
+    pkt.push_bytes(b"\x00\x01\x02\x03")
+
+    let decrypted = b"\x06\x00\x03\x16\x03\x01"
+    let .Ok(qp) = try { parse_quic_packet_with_frames(pkt.view_of(), decrypted)? } else {
+        assert false
+        return
+    }
+    assert qp.header.packet_type == .Initial
+    assert qp.crypto_frames.len() == 1
+    assert qp.crypto_frames[0].offset == 0
+    assert qp.crypto_frames[0].data[0] == 0x16
+}
