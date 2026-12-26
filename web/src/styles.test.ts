@@ -281,11 +281,12 @@ describe('dark-room CSS & CSP-safe favicon regression', () => {
     expect(stylesCss).toContain('.intake-hero');
     expect(stylesCss).toContain('translateY(-2px)');
     expect(stylesCss).toMatch(/min-height:\s*44px;/);
+    expect(stylesCss).toMatch(/@layer utilities\s*\{[\s\S]*@media\s*\(max-width:\s*600px\)\s*\{[\s\S]*\.file-picker-label[\s\S]*min-height:\s*44px;/);
   });
 
   it('gates micro-interactions inside @media (prefers-reduced-motion: no-preference) and defines forced-colors overrides', () => {
     const reducedMotionMatch = stylesCss.match(
-      /@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{([\s\S]*)\n\}\n\n\/\*\s*High-contrast/,
+      /@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{([\s\S]*?)\n\}\s*(?:\/\*[\s\S]*?\*\/\s*)*@media\s*\(forced-colors:\s*active\)/,
     );
     expect(reducedMotionMatch, 'Expected @media (prefers-reduced-motion: no-preference) block').not.toBeNull();
     const motionBlock = reducedMotionMatch?.[1] ?? '';

@@ -234,26 +234,6 @@ body {
 .app-subtitle {
   display: none;
 }
-
-.file-picker-label,
-.sample-button,
-.viz3d-btn,
-.filter-clear-button,
-.dismiss-button,
-.cockpit-action-btn,
-.stream-mode-btn,
-.stream-follow-btn,
-.asn-reset-button,
-.asn-file-label {
-  min-height: 44px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.sample-button {
-  align-items: flex-start;
-}
 }
 }
 
@@ -1891,6 +1871,28 @@ dialog.shortcuts-dialog::backdrop {
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 600px) {
+.file-picker-label,
+.sample-button,
+.viz3d-btn,
+.filter-clear-button,
+.dismiss-button,
+.cockpit-action-btn,
+.stream-mode-btn,
+.stream-follow-btn,
+.asn-reset-button,
+.asn-file-label {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sample-button {
+  align-items: flex-start;
+}
 }
 
 /* Motion opt-in: compositor-only micro-interactions, discrete top-layer, sonar shimmer & view-transitions */
