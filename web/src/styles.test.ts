@@ -306,5 +306,25 @@ describe('dark-room CSS & CSP-safe favicon regression', () => {
     for (const sysColor of ['Canvas', 'CanvasText', 'Highlight', 'HighlightText', 'ButtonFace', 'ButtonText']) {
       expect(forcedBlock).toContain(sysColor);
     }
+    expect(forcedBlock).toContain('.sample-pill');
+  });
+
+  it('styles .sample-meta as a wrapping flex row with gap and .sample-pill variants with bordered chip tokens', () => {
+    const sampleMetaBlock = extractRuleBlock(stylesCss, '.sample-meta');
+    expect(sampleMetaBlock).toMatch(/display\s*:\s*flex\s*;/);
+    expect(sampleMetaBlock).toMatch(/flex-wrap\s*:\s*wrap\s*;/);
+    expect(sampleMetaBlock).toMatch(/gap\s*:/);
+
+    const samplePillBlock = extractRuleBlock(stylesCss, '.sample-pill');
+    expect(samplePillBlock).toMatch(/border\s*:\s*1px\s+solid\s+/);
+    expect(samplePillBlock).toMatch(/border-radius\s*:\s*var\(--radius-pill\)\s*;/);
+    expect(samplePillBlock).toMatch(/padding\s*:/);
+
+    for (const modifier of ['.sample-pill--format', '.sample-pill--count', '.sample-pill--highlight']) {
+      const modBlock = extractRuleBlock(stylesCss, modifier);
+      expect(modBlock).toMatch(/border-color\s*:/);
+      expect(modBlock).toMatch(/background\s*:/);
+      expect(modBlock).toMatch(/color\s*:/);
+    }
   });
 });

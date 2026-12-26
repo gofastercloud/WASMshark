@@ -40,6 +40,7 @@ export {
   detectWebGpuCapabilities,
   detectWebGpuSupport,
   hasGroundedExplanation,
+  hasRepetitionLoop,
   parseModelInsightResponse,
   resolveOnnxWasmBaseUrl,
   sanitizeCaptureSummary,
