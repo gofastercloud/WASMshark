@@ -1,0 +1,531 @@
+namespace wasmshark.tls
+
+/// Post-Quantum KEM named-group wire codepoints (IANA TLS Supported Groups).
+pub const KEM_ML_KEM_512: u16 = 0x0200
+pub const KEM_ML_KEM_768: u16 = 0x0201
+pub const KEM_ML_KEM_1024: u16 = 0x0202
+pub const KEM_SECP256R1_MLKEM768: u16 = 0x11EB
+pub const KEM_X25519_MLKEM768: u16 = 0x11EC
+pub const KEM_SECP384R1_MLKEM1024: u16 = 0x11ED
+pub const KEM_X25519_KYBER768_DRAFT00: u16 = 0x6399
+
+/// Post-Quantum TLS `signature_algorithms` wire codepoints (IANA / IETF drafts).
+pub const SIG_MLDSA44: u16 = 0x0904
+pub const SIG_MLDSA65: u16 = 0x0905
+pub const SIG_MLDSA87: u16 = 0x0906
+pub const SIG_SLHDSA_SHA2_128S: u16 = 0x0911
+pub const SIG_SLHDSA_SHA2_128F: u16 = 0x0912
+pub const SIG_SLHDSA_SHA2_192S: u16 = 0x0913
+pub const SIG_SLHDSA_SHA2_192F: u16 = 0x0914
+pub const SIG_SLHDSA_SHA2_256S: u16 = 0x0915
+pub const SIG_SLHDSA_SHA2_256F: u16 = 0x0916
+pub const SIG_SLHDSA_SHAKE_128S: u16 = 0x0917
+pub const SIG_SLHDSA_SHAKE_128F: u16 = 0x0918
+pub const SIG_SLHDSA_SHAKE_192S: u16 = 0x0919
+pub const SIG_SLHDSA_SHAKE_192F: u16 = 0x091A
+pub const SIG_SLHDSA_SHAKE_256S: u16 = 0x091B
+pub const SIG_SLHDSA_SHAKE_256F: u16 = 0x091C
+
+/// Recognized Post-Quantum and hybrid KEM named groups.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PqcKemGroup {
+    X25519MLKEM768
+    SecP256r1MLKEM768
+    SecP384r1MLKEM1024
+    MlKem512
+    MlKem768
+    MlKem1024
+    X25519Kyber768Draft00
+}
+
+/// Decodes a TLS `NamedGroup` wire codepoint into a `PqcKemGroup`, if recognized.
+pub fn PqcKemGroup.from_u16(codepoint: u16) -> Option<PqcKemGroup> {
+    match codepoint {
+        0x11EC => .Some(.X25519MLKEM768),
+        0x11EB => .Some(.SecP256r1MLKEM768),
+        0x11ED => .Some(.SecP384r1MLKEM1024),
+        0x0200 => .Some(.MlKem512),
+        0x0201 => .Some(.MlKem768),
+        0x0202 => .Some(.MlKem1024),
+        0x6399 => .Some(.X25519Kyber768Draft00),
+        _ => .None,
+    }
+}
+
+/// Encodes a `PqcKemGroup` back to its 16-bit TLS `NamedGroup` wire codepoint.
+pub fn PqcKemGroup.to_u16(group: PqcKemGroup) -> u16 {
+    match group {
+        .X25519MLKEM768 => KEM_X25519_MLKEM768,
+        .SecP256r1MLKEM768 => KEM_SECP256R1_MLKEM768,
+        .SecP384r1MLKEM1024 => KEM_SECP384R1_MLKEM1024,
+        .MlKem512 => KEM_ML_KEM_512,
+        .MlKem768 => KEM_ML_KEM_768,
+        .MlKem1024 => KEM_ML_KEM_1024,
+        .X25519Kyber768Draft00 => KEM_X25519_KYBER768_DRAFT00,
+    }
+}
+
+/// Returns `true` when the KEM combines a classical ECDH group with a PQC KEM.
+pub fn PqcKemGroup.is_hybrid(group: PqcKemGroup) -> bool {
+    match group {
+        .X25519MLKEM768 => true,
+        .SecP256r1MLKEM768 => true,
+        .SecP384r1MLKEM1024 => true,
+        .X25519Kyber768Draft00 => true,
+        .MlKem512 => false,
+        .MlKem768 => false,
+        .MlKem1024 => false,
+    }
+}
+
+/// Returns `true` when the KEM is a pre-standardization draft group.
+pub fn PqcKemGroup.is_draft(group: PqcKemGroup) -> bool {
+    group == .X25519Kyber768Draft00
+}
+
+/// Returns the canonical human-readable name for a `PqcKemGroup`.
+pub fn PqcKemGroup.name(group: PqcKemGroup) -> str {
+    match group {
+        .X25519MLKEM768 => "X25519MLKEM768",
+        .SecP256r1MLKEM768 => "SecP256r1MLKEM768",
+        .SecP384r1MLKEM1024 => "SecP384r1MLKEM1024",
+        .MlKem512 => "ML-KEM-512",
+        .MlKem768 => "ML-KEM-768",
+        .MlKem1024 => "ML-KEM-1024",
+        .X25519Kyber768Draft00 => "X25519Kyber768Draft00",
+    }
+}
+
+/// Returns `true` if `codepoint` is a recognized PQC or hybrid KEM named group.
+pub fn is_pqc_kem_group(codepoint: u16) -> bool {
+    PqcKemGroup.from_u16(codepoint).is_some()
+}
+
+/// Extracts all unique PQC KEM groups from a list of `supported_groups` codepoints.
+pub fn detect_pqc_kem_groups(groups: [u16]) -> Vec<PqcKemGroup> {
+    let out: Vec<PqcKemGroup> = []
+    for g in groups {
+        if PqcKemGroup.from_u16(g) is .Some(kem) {
+            if !out.contains(kem) {
+                out.push(kem)
+            }
+        }
+    }
+    out
+}
+
+/// Extracts all unique PQC KEM groups present in a list of `key_share` entries.
+pub fn detect_pqc_key_share_groups(key_shares: [KeyShareEntry]) -> Vec<PqcKemGroup> {
+    let out: Vec<PqcKemGroup> = []
+    for ks in key_shares {
+        if PqcKemGroup.from_u16(ks.group) is .Some(kem) {
+            if !out.contains(kem) {
+                out.push(kem)
+            }
+        }
+    }
+    out
+}
+
+/// Recognized Post-Quantum signature algorithms across TLS extensions and X.509.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PqcSigAlg {
+    MlDsa44
+    MlDsa65
+    MlDsa87
+    SlhDsa
+}
+
+/// Decodes a TLS `SignatureScheme` codepoint into a `PqcSigAlg`, if recognized.
+pub fn PqcSigAlg.from_tls_codepoint(codepoint: u16) -> Option<PqcSigAlg> {
+    if codepoint == SIG_MLDSA44 { return .Some(.MlDsa44) }
+    if codepoint == SIG_MLDSA65 { return .Some(.MlDsa65) }
+    if codepoint == SIG_MLDSA87 { return .Some(.MlDsa87) }
+    if codepoint >= SIG_SLHDSA_SHA2_128S && codepoint <= SIG_SLHDSA_SHAKE_256F {
+        return .Some(.SlhDsa)
+    }
+    .None
+}
+
+/// Maps an X.509 `SignatureAlgorithm` to a `PqcSigAlg`, if post-quantum.
+pub fn PqcSigAlg.from_x509_sig(alg: SignatureAlgorithm) -> Option<PqcSigAlg> {
+    match alg {
+        .MlDsa44 => .Some(.MlDsa44),
+        .MlDsa65 => .Some(.MlDsa65),
+        .MlDsa87 => .Some(.MlDsa87),
+        .SlhDsa => .Some(.SlhDsa),
+        _ => .None,
+    }
+}
+
+/// Maps an X.509 `PublicKeyType` to a `PqcSigAlg`, if post-quantum.
+pub fn PqcSigAlg.from_x509_pubkey(pk: PublicKeyType) -> Option<PqcSigAlg> {
+    match pk {
+        .MlDsa44 => .Some(.MlDsa44),
+        .MlDsa65 => .Some(.MlDsa65),
+        .MlDsa87 => .Some(.MlDsa87),
+        .SlhDsa => .Some(.SlhDsa),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical human-readable name for a `PqcSigAlg`.
+pub fn PqcSigAlg.name(alg: PqcSigAlg) -> str {
+    match alg {
+        .MlDsa44 => "ML-DSA-44",
+        .MlDsa65 => "ML-DSA-65",
+        .MlDsa87 => "ML-DSA-87",
+        .SlhDsa => "SLH-DSA",
+    }
+}
+
+/// Returns `true` if `codepoint` is a recognized PQC TLS `SignatureScheme`.
+pub fn is_pqc_sig_codepoint(codepoint: u16) -> bool {
+    PqcSigAlg.from_tls_codepoint(codepoint).is_some()
+}
+
+/// Extracts all unique PQC signature algorithms from a TLS `signature_algorithms` list.
+pub fn detect_pqc_sig_algorithms(sig_algs: [u16]) -> Vec<PqcSigAlg> {
+    let out: Vec<PqcSigAlg> = []
+    for code in sig_algs {
+        if PqcSigAlg.from_tls_codepoint(code) is .Some(alg) {
+            if !out.contains(alg) {
+                out.push(alg)
+            }
+        }
+    }
+    out
+}
+
+/// Extracts all unique PQC signature/key algorithms from parsed X.509 certificates.
+pub fn detect_cert_pqc_signatures(certs: [X509Certificate]) -> Vec<PqcSigAlg> {
+    let out: Vec<PqcSigAlg> = []
+    for cert in certs {
+        if PqcSigAlg.from_x509_sig(cert.signature_algorithm) is .Some(alg) {
+            if !out.contains(alg) {
+                out.push(alg)
+            }
+        }
+        if PqcSigAlg.from_x509_pubkey(cert.public_key_type) is .Some(pk_alg) {
+            if !out.contains(pk_alg) {
+                out.push(pk_alg)
+            }
+        }
+    }
+    out
+}
+
+/// Harvest-Now-Decrypt-Later (HNDL) quantum posture classification.
+@derive(Copy, Eq, Show, std.Json)
+pub enum QuantumPosture {
+    PQC_PROTECTED
+    PQC_OFFERED_CLASSICAL_SELECTED
+    CLASSICAL_HNDL_EXPOSED
+    WEAK_OR_DEPRECATED
+}
+
+/// Specific reason a session was flagged as `WEAK_OR_DEPRECATED`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WeakReason {
+    TlsVersionBelow12
+    RsaKeyExchangeNoPfs
+    WeakCipherRc4
+    WeakCipher3Des
+    WeakCipherSha1
+    WeakCipherOther
+    ExpiredCertificate
+}
+
+/// Input bundle for `classify_quantum_posture` using parsed TLS/QUIC/X.509 types.
+@derive(Eq, Show, std.Json)
+pub struct SessionInput {
+    pub client_hello: Option<ClientHello>,
+    pub server_hello: Option<ServerHello>,
+    pub certificates: Vec<X509Certificate>,
+    pub is_quic: bool,
+    pub now_unix_seconds: i64,
+}
+
+/// Structured quantum posture report for a TLS or QUIC session.
+@derive(Eq, Show, std.Json)
+pub struct PostureReport {
+    pub posture: QuantumPosture,
+    pub is_quic: bool,
+    pub negotiated_version: Option<TlsVersion>,
+    pub selected_cipher_suite: Option<u16>,
+    pub client_offered_kems: Vec<PqcKemGroup>,
+    pub server_selected_kem: Option<PqcKemGroup>,
+    pub client_offered_sigs: Vec<PqcSigAlg>,
+    pub cert_pqc_sigs: Vec<PqcSigAlg>,
+    pub has_pqc_kem_negotiated: bool,
+    pub has_pqc_signature: bool,
+    pub is_hybrid_kem: bool,
+    pub is_draft_kem: bool,
+    pub weak_reasons: Vec<WeakReason>,
+}
+
+priv fn push_weak_reason(mut reasons: Vec<WeakReason>, reason: WeakReason) {
+    if !reasons.contains(reason) {
+        reasons.push(reason)
+    }
+}
+
+priv fn resolve_negotiated_version(input: SessionInput) -> Option<TlsVersion> {
+    if input.server_hello is .Some(sh) {
+        for v in sh.extensions.supported_versions {
+            if v == TLS_VERSION_1_3 {
+                return .Some(.Tls13)
+            }
+        }
+        return .Some(sh.legacy_version)
+    }
+    if input.is_quic {
+        return .Some(.Tls13)
+    }
+    if input.client_hello is .Some(ch) {
+        if !ch.extensions.supported_versions.is_empty() {
+            let best: u16 = 0
+            for v in ch.extensions.supported_versions {
+                if v > best {
+                    best = v
+                }
+            }
+            return .Some(TlsVersion.from_u16(best))
+        }
+        return .Some(ch.legacy_version)
+    }
+    .None
+}
+
+priv fn is_tls_below_12(ver: Option<TlsVersion>) -> bool {
+    let .Some(v) = ver else { return false }
+    let raw = TlsVersion.to_u16(v)
+    raw < TLS_VERSION_1_2
+}
+
+priv fn is_rsa_kex_cipher(suite: u16) -> bool {
+    match suite {
+        0x0001 => true,
+        0x0002 => true,
+        0x0004 => true,
+        0x0005 => true,
+        0x000A => true,
+        0x002F => true,
+        0x0035 => true,
+        0x003B => true,
+        0x003C => true,
+        0x003D => true,
+        0x0041 => true,
+        0x0084 => true,
+        0x009C => true,
+        0x009D => true,
+        0x00BA => true,
+        0x00C0 => true,
+        0xC09C => true,
+        0xC09D => true,
+        0xC0A0 => true,
+        0xC0A1 => true,
+        _ => false,
+    }
+}
+
+priv fn is_rc4_cipher(suite: u16) -> bool {
+    match suite {
+        0x0004 => true,
+        0x0005 => true,
+        0x0018 => true,
+        0x0024 => true,
+        0x002B => true,
+        0x008A => true,
+        0x008E => true,
+        0x0092 => true,
+        0xC002 => true,
+        0xC007 => true,
+        0xC00C => true,
+        0xC011 => true,
+        0xC016 => true,
+        0xC033 => true,
+        _ => false,
+    }
+}
+
+priv fn is_3des_cipher(suite: u16) -> bool {
+    match suite {
+        0x000A => true,
+        0x000D => true,
+        0x0010 => true,
+        0x0013 => true,
+        0x0016 => true,
+        0x001B => true,
+        0x008B => true,
+        0x008F => true,
+        0x0093 => true,
+        0xC003 => true,
+        0xC008 => true,
+        0xC00D => true,
+        0xC012 => true,
+        0xC017 => true,
+        0xC034 => true,
+        _ => false,
+    }
+}
+
+priv fn is_sha1_cipher(suite: u16) -> bool {
+    match suite {
+        0x0002 => true,
+        0x0005 => true,
+        0x000A => true,
+        0x000D => true,
+        0x0010 => true,
+        0x0013 => true,
+        0x0016 => true,
+        0x001B => true,
+        0x002F => true,
+        0x0032 => true,
+        0x0033 => true,
+        0x0035 => true,
+        0x0038 => true,
+        0x0039 => true,
+        0x0041 => true,
+        0x0084 => true,
+        0x008A => true,
+        0x008B => true,
+        0x008C => true,
+        0x008D => true,
+        0x008E => true,
+        0x008F => true,
+        0x0090 => true,
+        0x0091 => true,
+        0x0092 => true,
+        0x0093 => true,
+        0xC002 => true,
+        0xC003 => true,
+        0xC004 => true,
+        0xC005 => true,
+        0xC007 => true,
+        0xC008 => true,
+        0xC009 => true,
+        0xC00A => true,
+        0xC00C => true,
+        0xC00D => true,
+        0xC00E => true,
+        0xC00F => true,
+        0xC011 => true,
+        0xC012 => true,
+        0xC013 => true,
+        0xC014 => true,
+        0xC016 => true,
+        0xC017 => true,
+        0xC018 => true,
+        0xC019 => true,
+        0xC033 => true,
+        0xC034 => true,
+        0xC035 => true,
+        0xC036 => true,
+        _ => false,
+    }
+}
+
+priv fn collect_cipher_weak_reasons(suite: u16, mut reasons: Vec<WeakReason>) {
+    if is_rsa_kex_cipher(suite) {
+        push_weak_reason(mut reasons, .RsaKeyExchangeNoPfs)
+    }
+    if is_rc4_cipher(suite) {
+        push_weak_reason(mut reasons, .WeakCipherRc4)
+    }
+    if is_3des_cipher(suite) {
+        push_weak_reason(mut reasons, .WeakCipher3Des)
+    }
+    if is_sha1_cipher(suite) {
+        push_weak_reason(mut reasons, .WeakCipherSha1)
+    }
+    if suite == 0x0000 || suite == 0x0001 || suite == 0x0003 || suite == 0x0006 || suite == 0x0018 {
+        push_weak_reason(mut reasons, .WeakCipherOther)
+    }
+}
+
+priv fn collect_client_offered_kems(ch: ClientHello) -> Vec<PqcKemGroup> {
+    let out = detect_pqc_kem_groups(ch.extensions.supported_groups)
+    for ks_kem in detect_pqc_key_share_groups(ch.extensions.key_shares) {
+        if !out.contains(ks_kem) {
+            out.push(ks_kem)
+        }
+    }
+    out
+}
+
+/// Classifies the Harvest-Now-Decrypt-Later (HNDL) quantum posture of a TLS or QUIC session.
+///
+/// Pure and deterministic: certificate expiration is evaluated against `input.now_unix_seconds`.
+pub fn classify_quantum_posture(input: SessionInput) -> PostureReport {
+    let negotiated_version = resolve_negotiated_version(input)
+    let weak_reasons: Vec<WeakReason> = []
+
+    if is_tls_below_12(negotiated_version) {
+        push_weak_reason(mut weak_reasons, .TlsVersionBelow12)
+    }
+
+    let selected_cipher_suite: Option<u16> = .None
+    if input.server_hello is .Some(sh) {
+        selected_cipher_suite = .Some(sh.cipher_suite)
+        collect_cipher_weak_reasons(sh.cipher_suite, mut weak_reasons)
+    }
+
+    for cert in input.certificates {
+        if X509Certificate.is_expired_at(cert, input.now_unix_seconds) {
+            push_weak_reason(mut weak_reasons, .ExpiredCertificate)
+        }
+    }
+
+    let client_offered_kems: Vec<PqcKemGroup> = []
+    let client_offered_sigs: Vec<PqcSigAlg> = []
+    if input.client_hello is .Some(ch) {
+        client_offered_kems = collect_client_offered_kems(ch)
+        client_offered_sigs = detect_pqc_sig_algorithms(ch.extensions.signature_algorithms)
+    }
+
+    let server_selected_kem: Option<PqcKemGroup> = .None
+    if input.server_hello is .Some(sh) {
+        let server_kems = detect_pqc_key_share_groups(sh.extensions.key_shares)
+        if !server_kems.is_empty() {
+            server_selected_kem = .Some(server_kems[0])
+        }
+    }
+
+    let cert_pqc_sigs = detect_cert_pqc_signatures(input.certificates)
+    let has_pqc_kem_negotiated = server_selected_kem.is_some()
+    let has_pqc_signature = !client_offered_sigs.is_empty() || !cert_pqc_sigs.is_empty()
+
+    let is_hybrid_kem = false
+    let is_draft_kem = false
+    if server_selected_kem is .Some(kem) {
+        is_hybrid_kem = PqcKemGroup.is_hybrid(kem)
+        is_draft_kem = PqcKemGroup.is_draft(kem)
+    }
+
+    let posture = if !weak_reasons.is_empty() {
+        QuantumPosture.WEAK_OR_DEPRECATED
+    } else if has_pqc_kem_negotiated {
+        QuantumPosture.PQC_PROTECTED
+    } else if !client_offered_kems.is_empty() {
+        QuantumPosture.PQC_OFFERED_CLASSICAL_SELECTED
+    } else {
+        QuantumPosture.CLASSICAL_HNDL_EXPOSED
+    }
+
+    PostureReport {
+        posture,
+        is_quic: input.is_quic,
+        negotiated_version,
+        selected_cipher_suite,
+        client_offered_kems,
+        server_selected_kem,
+        client_offered_sigs,
+        cert_pqc_sigs,
+        has_pqc_kem_negotiated,
+        has_pqc_signature,
+        is_hybrid_kem,
+        is_draft_kem,
+        weak_reasons,
+    }
+}

@@ -1,0 +1,344 @@
+namespace wasmshark.tls
+
+priv fn make_test_client_hello(
+    legacy_ver: u16,
+    supported_vers: Vec<u16>,
+    groups: Vec<u16>,
+    sig_algs: Vec<u16>,
+    key_share_groups: Vec<u16>,
+) -> ClientHello {
+    let exts = TlsExtensions.empty()
+    exts.supported_versions = supported_vers.clone()
+    exts.supported_groups = groups.clone()
+    exts.signature_algorithms = sig_algs.clone()
+    for g in key_share_groups {
+        exts.key_shares.push(KeyShareEntry {
+            group: g,
+            key_exchange_len: 4,
+            key_exchange: [0x01, 0x02, 0x03, 0x04],
+        })
+    }
+    ClientHello {
+        legacy_version: TlsVersion.from_u16(legacy_ver),
+        legacy_version_raw: legacy_ver,
+        random: [],
+        legacy_session_id: [],
+        cipher_suites: [0x1301, 0xC02F],
+        legacy_compression_methods: [0x00],
+        extensions: exts,
+    }
+}
+
+priv fn make_test_server_hello(
+    legacy_ver: u16,
+    cipher_suite: u16,
+    supported_vers: Vec<u16>,
+    key_share_group: Option<u16>,
+) -> ServerHello {
+    let exts = TlsExtensions.empty()
+    exts.supported_versions = supported_vers.clone()
+    if key_share_group is .Some(g) {
+        exts.key_shares.push(KeyShareEntry {
+            group: g,
+            key_exchange_len: 4,
+            key_exchange: [0xAA, 0xBB, 0xCC, 0xDD],
+        })
+    }
+    ServerHello {
+        legacy_version: TlsVersion.from_u16(legacy_ver),
+        legacy_version_raw: legacy_ver,
+        random: [],
+        legacy_session_id_echo: [],
+        cipher_suite,
+        legacy_compression_method: 0,
+        extensions: exts,
+    }
+}
+
+priv fn make_test_cert(
+    not_before: i64,
+    not_after: i64,
+    pk: PublicKeyType,
+    sig: SignatureAlgorithm,
+) -> X509Certificate {
+    X509Certificate {
+        subject: "CN=test.example",
+        issuer: "CN=Test CA",
+        san: [],
+        not_before: X509Timestamp { unix_seconds: not_before, raw: "250101000000Z" },
+        not_after: X509Timestamp { unix_seconds: not_after, raw: "260101000000Z" },
+        public_key_type: pk.clone(),
+        public_key_oid: "1.2.3",
+        signature_algorithm: sig.clone(),
+        signature_algorithm_oid: "1.2.3",
+    }
+}
+
+test "PQC KEM codepoints and properties" {
+    let cases: Vec<(u16, PqcKemGroup, bool, bool)> = [
+        (0x11EC, .X25519MLKEM768, true, false),
+        (0x11EB, .SecP256r1MLKEM768, true, false),
+        (0x11ED, .SecP384r1MLKEM1024, true, false),
+        (0x0200, .MlKem512, false, false),
+        (0x0201, .MlKem768, false, false),
+        (0x0202, .MlKem1024, false, false),
+        (0x6399, .X25519Kyber768Draft00, true, true),
+    ]
+
+    for c in cases {
+        let code = c.0
+        let expected = c.1
+        let hybrid = c.2
+        let draft = c.3
+        assert is_pqc_kem_group(code)
+        assert PqcKemGroup.from_u16(code) == .Some(expected)
+        assert PqcKemGroup.to_u16(expected) == code
+        assert PqcKemGroup.is_hybrid(expected) == hybrid
+        assert PqcKemGroup.is_draft(expected) == draft
+        assert !PqcKemGroup.name(expected).is_empty()
+    }
+
+    assert !is_pqc_kem_group(0x001D)
+    assert !is_pqc_kem_group(0x0017)
+    assert PqcKemGroup.from_u16(0x001D) == .None
+
+    let detected = detect_pqc_kem_groups([0x001D, 0x11EC, 0x0017, 0x11EC, 0x0201, 0x6399])
+    assert detected.len() == 3
+    assert detected[0] == .X25519MLKEM768
+    assert detected[1] == .MlKem768
+    assert detected[2] == .X25519Kyber768Draft00
+}
+
+test "PQC signature detection across TLS extensions and X.509 metadata" {
+    assert PqcSigAlg.from_tls_codepoint(0x0904) == .Some(.MlDsa44)
+    assert PqcSigAlg.from_tls_codepoint(0x0905) == .Some(.MlDsa65)
+    assert PqcSigAlg.from_tls_codepoint(0x0906) == .Some(.MlDsa87)
+    assert PqcSigAlg.from_tls_codepoint(0x0911) == .Some(.SlhDsa)
+    assert PqcSigAlg.from_tls_codepoint(0x091C) == .Some(.SlhDsa)
+    assert PqcSigAlg.from_tls_codepoint(0x0403) == .None
+    assert !is_pqc_sig_codepoint(0x0804)
+
+    let tls_sigs = detect_pqc_sig_algorithms([0x0403, 0x0904, 0x0905, 0x0906, 0x0911, 0x0918, 0x0904])
+    assert tls_sigs.len() == 4
+    assert tls_sigs[0] == .MlDsa44
+    assert tls_sigs[1] == .MlDsa65
+    assert tls_sigs[2] == .MlDsa87
+    assert tls_sigs[3] == .SlhDsa
+
+    let certs = [
+        make_test_cert(100, 2000, .MlDsa44, .EcdsaSha256),
+        make_test_cert(100, 2000, .Rsa, .MlDsa65),
+        make_test_cert(100, 2000, .MlDsa87, .MlDsa87),
+        make_test_cert(100, 2000, .SlhDsa, .SlhDsa),
+    ]
+    let cert_sigs = detect_cert_pqc_signatures(certs)
+    assert cert_sigs.len() == 4
+    assert cert_sigs[0] == .MlDsa44
+    assert cert_sigs[1] == .MlDsa65
+    assert cert_sigs[2] == .MlDsa87
+    assert cert_sigs[3] == .SlhDsa
+}
+
+test "PQC_PROTECTED posture for TLS and QUIC sessions" {
+    let ch = make_test_client_hello(
+        TLS_VERSION_1_2,
+        [TLS_VERSION_1_3],
+        [0x11EC, 0x001D],
+        [0x0905, 0x0403],
+        [0x11EC],
+    )
+    let sh = make_test_server_hello(
+        TLS_VERSION_1_2,
+        0x1302,
+        [TLS_VERSION_1_3],
+        .Some(0x11EC),
+    )
+    let cert = make_test_cert(1700000000, 1800000000, .MlDsa65, .MlDsa65)
+
+    let report = classify_quantum_posture(SessionInput {
+        client_hello: .Some(ch),
+        server_hello: .Some(sh),
+        certificates: [cert],
+        is_quic: true,
+        now_unix_seconds: 1750000000,
+    })
+
+    assert report.posture == .PQC_PROTECTED
+    assert report.is_quic
+    assert report.negotiated_version == .Some(.Tls13)
+    assert report.has_pqc_kem_negotiated
+    assert report.server_selected_kem == .Some(.X25519MLKEM768)
+    assert report.is_hybrid_kem
+    assert !report.is_draft_kem
+    assert report.has_pqc_signature
+    assert report.weak_reasons.is_empty()
+
+    // Pure ML-KEM-768 without hybrid and with draft Kyber check
+    let sh_pure = make_test_server_hello(TLS_VERSION_1_2, 0x1301, [TLS_VERSION_1_3], .Some(0x0201))
+    let ch_pure = make_test_client_hello(TLS_VERSION_1_2, [TLS_VERSION_1_3], [0x0201], [], [0x0201])
+    let pure_report = classify_quantum_posture(SessionInput {
+        client_hello: .Some(ch_pure),
+        server_hello: .Some(sh_pure),
+        certificates: [],
+        is_quic: false,
+        now_unix_seconds: 1750000000,
+    })
+    assert pure_report.posture == .PQC_PROTECTED
+    assert !pure_report.is_hybrid_kem
+    assert !pure_report.is_draft_kem
+}
+
+test "PQC_OFFERED_CLASSICAL_SELECTED downgrade posture" {
+    let ch = make_test_client_hello(
+        TLS_VERSION_1_2,
+        [TLS_VERSION_1_3],
+        [0x11EC, 0x001D],
+        [0x0403],
+        [0x11EC, 0x001D],
+    )
+    let sh_classical = make_test_server_hello(
+        TLS_VERSION_1_2,
+        0x1301,
+        [TLS_VERSION_1_3],
+        .Some(0x001D),
+    )
+
+    let report = classify_quantum_posture(SessionInput {
+        client_hello: .Some(ch),
+        server_hello: .Some(sh_classical),
+        certificates: [],
+        is_quic: false,
+        now_unix_seconds: 1750000000,
+    })
+
+    assert report.posture == .PQC_OFFERED_CLASSICAL_SELECTED
+    assert !report.has_pqc_kem_negotiated
+    assert report.server_selected_kem == .None
+    assert report.client_offered_kems.len() == 1
+    assert report.client_offered_kems[0] == .X25519MLKEM768
+}
+
+test "CLASSICAL_HNDL_EXPOSED posture and JSON round-trip" {
+    let ch = make_test_client_hello(
+        TLS_VERSION_1_2,
+        [TLS_VERSION_1_3],
+        [0x001D, 0x0017],
+        [0x0403, 0x0804],
+        [0x001D],
+    )
+    let sh = make_test_server_hello(
+        TLS_VERSION_1_2,
+        0x1301,
+        [TLS_VERSION_1_3],
+        .Some(0x001D),
+    )
+    let cert = make_test_cert(1700000000, 1800000000, .Ecdsa, .EcdsaSha256)
+
+    let report = classify_quantum_posture(SessionInput {
+        client_hello: .Some(ch),
+        server_hello: .Some(sh),
+        certificates: [cert],
+        is_quic: false,
+        now_unix_seconds: 1750000000,
+    })
+
+    assert report.posture == .CLASSICAL_HNDL_EXPOSED
+    assert !report.has_pqc_kem_negotiated
+    assert !report.has_pqc_signature
+    assert report.weak_reasons.is_empty()
+
+    // JSON round-trip check
+    let json = std.json.encode(report)
+    let decoded = std.json.decode<PostureReport>(json) catch {
+        std.json.Bad { .. } => {
+            assert false
+            report
+        }
+    }
+    assert decoded.posture == .CLASSICAL_HNDL_EXPOSED
+    assert decoded.selected_cipher_suite == .Some(0x1301)
+}
+
+test "WEAK_OR_DEPRECATED precedence over classical HNDL" {
+    // 1. TLS < 1.2 (TLS 1.1)
+    let sh_tls11 = make_test_server_hello(TLS_VERSION_1_1, 0xC02F, [], .None)
+    let r_tls11 = classify_quantum_posture(SessionInput {
+        client_hello: .None,
+        server_hello: .Some(sh_tls11),
+        certificates: [],
+        is_quic: false,
+        now_unix_seconds: 1750000000,
+    })
+    assert r_tls11.posture == .WEAK_OR_DEPRECATED
+    assert r_tls11.weak_reasons.contains(.TlsVersionBelow12)
+
+    // 2. RSA key exchange without PFS (TLS 1.2 + TLS_RSA_WITH_AES_128_GCM_SHA256)
+    let sh_rsa = make_test_server_hello(TLS_VERSION_1_2, 0x009C, [], .None)
+    let r_rsa = classify_quantum_posture(SessionInput {
+        client_hello: .None,
+        server_hello: .Some(sh_rsa),
+        certificates: [],
+        is_quic: false,
+        now_unix_seconds: 1750000000,
+    })
+    assert r_rsa.posture == .WEAK_OR_DEPRECATED
+    assert r_rsa.weak_reasons.contains(.RsaKeyExchangeNoPfs)
+
+    // 3. RC4, 3DES, and SHA1 cipher suites
+    let sh_rc4 = make_test_server_hello(TLS_VERSION_1_2, 0xC011, [], .None)
+    let r_rc4 = classify_quantum_posture(SessionInput {
+        client_hello: .None,
+        server_hello: .Some(sh_rc4),
+        certificates: [],
+        is_quic: false,
+        now_unix_seconds: 1750000000,
+    })
+    assert r_rc4.posture == .WEAK_OR_DEPRECATED
+    assert r_rc4.weak_reasons.contains(.WeakCipherRc4)
+
+    let sh_3des = make_test_server_hello(TLS_VERSION_1_2, 0xC012, [], .None)
+    let r_3des = classify_quantum_posture(SessionInput {
+        client_hello: .None,
+        server_hello: .Some(sh_3des),
+        certificates: [],
+        is_quic: false,
+        now_unix_seconds: 1750000000,
+    })
+    assert r_3des.posture == .WEAK_OR_DEPRECATED
+    assert r_3des.weak_reasons.contains(.WeakCipher3Des)
+
+    let sh_sha1 = make_test_server_hello(TLS_VERSION_1_2, 0xC013, [], .None)
+    let r_sha1 = classify_quantum_posture(SessionInput {
+        client_hello: .None,
+        server_hello: .Some(sh_sha1),
+        certificates: [],
+        is_quic: false,
+        now_unix_seconds: 1750000000,
+    })
+    assert r_sha1.posture == .WEAK_OR_DEPRECATED
+    assert r_sha1.weak_reasons.contains(.WeakCipherSha1)
+
+    // 4. Expired X.509 certificate evaluated deterministically against reference timestamp
+    let ch = make_test_client_hello(TLS_VERSION_1_2, [TLS_VERSION_1_3], [0x001D], [0x0403], [0x001D])
+    let sh_ok = make_test_server_hello(TLS_VERSION_1_2, 0x1301, [TLS_VERSION_1_3], .Some(0x001D))
+    let cert = make_test_cert(1700000000, 1750000000, .Ecdsa, .EcdsaSha256)
+
+    let r_valid = classify_quantum_posture(SessionInput {
+        client_hello: .Some(ch.clone()),
+        server_hello: .Some(sh_ok.clone()),
+        certificates: [cert.clone()],
+        is_quic: false,
+        now_unix_seconds: 1750000000,
+    })
+    assert r_valid.posture == .CLASSICAL_HNDL_EXPOSED
+
+    let r_expired = classify_quantum_posture(SessionInput {
+        client_hello: .Some(ch),
+        server_hello: .Some(sh_ok),
+        certificates: [cert],
+        is_quic: false,
+        now_unix_seconds: 1750000001,
+    })
+    assert r_expired.posture == .WEAK_OR_DEPRECATED
+    assert r_expired.weak_reasons.contains(.ExpiredCertificate)
+}
