@@ -32,6 +32,7 @@ export interface ModelManifest {
   readonly approxMinSizeMb: number;
   readonly approxMaxSizeMb: number;
   readonly approxSizeLabel: string;
+  readonly allowedHosts: readonly string[];
   readonly description: string;
 }
 
@@ -45,6 +46,7 @@ export const LOCAL_AI_MODEL_MANIFEST: ModelManifest = {
   approxMinSizeMb: 200,
   approxMaxSizeMb: 350,
   approxSizeLabel: '~200-350 MB',
+  allowedHosts: ['huggingface.co', '*.hf.co', 'cas-bridge.xethub.hf.co'],
   description:
     'Optional on-device 360M parameter model cached locally in browser Cache Storage. No packet data leaves your device.',
 };
@@ -58,12 +60,28 @@ export interface DownloadProgress {
   readonly total?: number;
 }
 
+/** Structured diagnostic notice surfaced on {@link LocalAiStatus}. */
+export type LocalAiDiagnosticCode =
+  | 'webgpu-unavailable-fallback-wasm'
+  | 'webgpu-init-failed-fallback-wasm'
+  | 'network-fetch-failed'
+  | 'worker-error';
+
+/** Structured diagnostic notice describing runtime fallbacks or network/CSP failures. */
+export interface LocalAiDiagnostic {
+  readonly code: LocalAiDiagnosticCode;
+  readonly severity: 'info' | 'warning' | 'error';
+  readonly message: string;
+  readonly detail?: string;
+}
+
 /** Observable status snapshot exposed by {@link LocalAiClient}. */
 export interface LocalAiStatus {
   readonly state: LocalAiState;
   readonly backend: LocalAiBackend | null;
   readonly progress: DownloadProgress | null;
   readonly error: string | null;
+  readonly diagnostic: LocalAiDiagnostic | null;
   readonly model: ModelManifest;
 }
 
@@ -91,6 +109,7 @@ export type LocalAiWorkerResponse =
       readonly state: LocalAiState;
       readonly backend?: LocalAiBackend | null;
       readonly error?: string | null;
+      readonly diagnostic?: LocalAiDiagnostic | null;
     }
   | {
       readonly type: 'progress';
@@ -101,6 +120,7 @@ export type LocalAiWorkerResponse =
       readonly requestId: string;
       readonly ok: true;
       readonly backend: LocalAiBackend;
+      readonly diagnostic?: LocalAiDiagnostic | null;
     }
   | {
       readonly type: 'init_result';
@@ -108,6 +128,7 @@ export type LocalAiWorkerResponse =
       readonly ok: false;
       readonly unsupported?: boolean;
       readonly error: string;
+      readonly diagnostic?: LocalAiDiagnostic | null;
     }
   | {
       readonly type: 'infer_result';
@@ -128,6 +149,42 @@ export function createInitialLocalAiStatus(): LocalAiStatus {
     backend: null,
     progress: null,
     error: null,
+    diagnostic: null,
     model: LOCAL_AI_MODEL_MANIFEST,
+  };
+}
+
+const NETWORK_ERROR_RE =
+  /failed to fetch|networkerror|load failed|err_blocked_by_client|content[- ]security[- ]policy|\bcsp\b/i;
+
+/**
+ * Translates opaque browser fetch/CSP errors into actionable diagnostic messages
+ * referencing {@link LOCAL_AI_MODEL_MANIFEST.allowedHosts}.
+ */
+export function formatLocalAiError(err: unknown): {
+  readonly message: string;
+  readonly diagnostic: LocalAiDiagnostic;
+} {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  if (NETWORK_ERROR_RE.test(rawMessage)) {
+    const hosts = LOCAL_AI_MODEL_MANIFEST.allowedHosts.join(', ');
+    const message = `Model download failed (${rawMessage}). Verify network connectivity and ensure Content-Security-Policy connect-src allows ${hosts}.`;
+    return {
+      message,
+      diagnostic: {
+        code: 'network-fetch-failed',
+        severity: 'error',
+        message: `Model download blocked or unreachable. Check network connectivity and CSP connect-src for: ${hosts}.`,
+        detail: rawMessage,
+      },
+    };
+  }
+  return {
+    message: rawMessage,
+    diagnostic: {
+      code: 'worker-error',
+      severity: 'error',
+      message: rawMessage,
+    },
   };
 }
