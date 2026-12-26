@@ -29,6 +29,17 @@ WASMshark brings high-throughput network forensics directly to your browser—co
 
 ---
 
+## Screenshots
+
+### 3D ASN Constellation & Post-Quantum TLS Posture Audit
+![WASMshark 3D ASN Constellation and Post-Quantum TLS Posture Audit](docs/assets/screenshot-constellation.png)
+
+### 3D Time-Strata Waterfall View
+![WASMshark 3D Time-Strata Waterfall View](docs/assets/screenshot-waterfall.png)
+
+### 4-Pane Deep Inspector, Synchronised Hex Dump & On-Device AI
+![WASMshark 4-Pane Deep Inspector, Synchronised Hex Dump and On-Device AI](docs/assets/screenshot-inspector-ai.png)
+
 ## Architecture
 
 ```mermaid
