@@ -16,7 +16,9 @@ import {
   CameraTweenController,
   computeCameraPresetPose,
   type CameraPresetContext,
+  type WaterfallFramingPoint,
 } from './cameraPresets.ts';
+import type { WaterfallWorldBounds } from '../waterfall/waterfallLayer.ts';
 
 /** External playback clock state consumed by the frame loop and scene layers. */
 export interface PlaybackClockState {
@@ -43,6 +45,8 @@ export interface SceneLayer {
   applyFilterMask?(mask: SceneFilterMask): void;
   setColorMode?(colorMode: ColorMode): void;
   pick?(raycaster: THREE.Raycaster): ScenePickResult | null;
+  getWorldBounds?(): WaterfallWorldBounds;
+  getWorldPoints?(): readonly WaterfallFramingPoint[];
   dispose(): void;
 }
 
@@ -423,7 +427,20 @@ export function createSceneEngine(options: SceneEngineOptions): SceneEngineResul
       activeLayer?.setColorMode?.(colorMode);
     },
     flyToPreset: (preset, context) => {
-      const pose = computeCameraPresetPose(preset, context);
+      const waterfallLayer =
+        activeLayer && activeLayer.id === 'waterfall' ? activeLayer : null;
+      const enrichedContext: CameraPresetContext = {
+        ...context,
+        aspect: context?.aspect ?? camera.aspect,
+        fovDeg: context?.fovDeg ?? camera.fov,
+        ...(waterfallLayer && !context?.waterfallPoints && waterfallLayer.getWorldPoints
+          ? { waterfallPoints: waterfallLayer.getWorldPoints() }
+          : {}),
+        ...(waterfallLayer && !context?.waterfallBounds && waterfallLayer.getWorldBounds
+          ? { waterfallBounds: waterfallLayer.getWorldBounds() }
+          : {}),
+      };
+      const pose = computeCameraPresetPose(preset, enrichedContext);
       tweenController.flyTo(camera, controls, pose, { reducedMotion });
     },
     setBloomEnabled: (enabled) => {
