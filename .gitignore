@@ -14,6 +14,7 @@
 /build/
 /target/
 *.wasm.map
+web/public/wasm/*.wasm
 .blood-db/
 
 # Sample packet captures (keep large/private captures out of Git)
