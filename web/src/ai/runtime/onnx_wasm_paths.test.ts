@@ -119,6 +119,7 @@ describe('ONNX Runtime Web self-hosted WASM paths and diagnostics', () => {
             requestAdapter: async () => ({
               name: 'mock-adapter',
               features: new Set(['shader-f16']),
+              requestDevice: async () => ({ destroy: () => {} }),
             }),
           },
         }),
@@ -134,13 +135,13 @@ describe('ONNX Runtime Web self-hosted WASM paths and diagnostics', () => {
 
     await handler({ data: { type: 'init', requestId: 'req-fallback' } });
 
-    expect(pipelineSpy).toHaveBeenCalledTimes(2);
+    expect(pipelineSpy).toHaveBeenCalledTimes(1);
     const initResult = responses.find((r) => r.type === 'init_result');
     expect(initResult).toMatchObject({
       type: 'init_result',
       requestId: 'req-fallback',
-      ok: true,
-      backend: 'wasm',
+      ok: false,
+      fallbackToWasm: true,
       diagnostic: {
         code: 'webgpu-init-failed-fallback-wasm',
         severity: 'warning',
