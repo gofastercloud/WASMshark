@@ -14,10 +14,15 @@ import {
   createInitialLocalAiStatus,
   DEFAULT_INFER_TIMEOUT_MS,
   formatLocalAiError,
+  type LocalAiDiagnostic,
   type LocalAiStatus,
   type LocalAiWorkerRequest,
   type LocalAiWorkerResponse,
 } from './protocol.ts';
+import {
+  shouldPreferWasmBackend,
+  type NavigatorGpuLike,
+} from './worker.ts';
 
 /** Minimal Web Worker contract required by {@link LocalAiClient}. */
 export interface LocalAiWorkerLike {
@@ -32,6 +37,7 @@ export interface LocalAiClientOptions {
   readonly workerFactory?: () => LocalAiWorkerLike;
   readonly inferTimeoutMs?: number;
   readonly cacheStorage?: CacheStorageLike | null;
+  readonly getNavigator?: () => NavigatorGpuLike | undefined;
 }
 
 /** Listener notified whenever the local AI runtime status changes. */
@@ -58,6 +64,7 @@ export class LocalAiClient {
   private readonly workerFactory: () => LocalAiWorkerLike;
   private readonly inferTimeoutMs: number;
   private readonly cacheStorage: CacheStorageLike | null | undefined;
+  private readonly getNavigator: () => NavigatorGpuLike | undefined;
   private readonly listeners = new Set<LocalAiStatusListener>();
   private readonly pendingInfers = new Map<string, PendingInfer>();
 
@@ -66,11 +73,16 @@ export class LocalAiClient {
   private nextRequestSeq = 0;
   private enablePromise: Promise<LocalAiStatus> | null = null;
   private pendingInitResolve: ((status: LocalAiStatus) => void) | null = null;
+  private webgpuFallbackAttempted = false;
+  private pendingFallbackDiagnostic: LocalAiDiagnostic | null = null;
 
   constructor(options: LocalAiClientOptions = {}) {
     this.workerFactory = options.workerFactory ?? defaultWorkerFactory;
     this.inferTimeoutMs = options.inferTimeoutMs ?? DEFAULT_INFER_TIMEOUT_MS;
     this.cacheStorage = options.cacheStorage;
+    this.getNavigator =
+      options.getNavigator ??
+      (() => (globalThis as { navigator?: NavigatorGpuLike }).navigator);
   }
 
   /** Returns the current immutable runtime status snapshot. */
@@ -114,6 +126,8 @@ export class LocalAiClient {
 
     this.enablePromise = new Promise<LocalAiStatus>((resolve) => {
       this.pendingInitResolve = resolve;
+      this.webgpuFallbackAttempted = false;
+      this.pendingFallbackDiagnostic = null;
       const worker = this.ensureWorker();
       this.updateStatus({
         state: 'downloading',
@@ -124,10 +138,16 @@ export class LocalAiClient {
       });
 
       const requestId = this.allocateRequestId('init');
-      worker.postMessage({ type: 'init', requestId });
+      const preferWasm = shouldPreferWasmBackend(this.getNavigator());
+      worker.postMessage({
+        type: 'init',
+        requestId,
+        ...(preferWasm ? { preferredBackend: 'wasm' as const } : {}),
+      });
     }).finally(() => {
       this.enablePromise = null;
       this.pendingInitResolve = null;
+      this.pendingFallbackDiagnostic = null;
     });
 
     return this.enablePromise;
@@ -233,7 +253,10 @@ export class LocalAiClient {
           ...(msg.backend !== undefined ? { backend: msg.backend } : {}),
           ...(msg.error !== undefined ? { error: msg.error } : {}),
           ...(msg.diagnostic !== undefined
-            ? { diagnostic: msg.diagnostic }
+            ? {
+                diagnostic:
+                  msg.diagnostic ?? this.pendingFallbackDiagnostic ?? null,
+              }
             : {}),
         });
         break;
@@ -244,14 +267,45 @@ export class LocalAiClient {
       }
       case 'init_result': {
         if (msg.ok) {
+          const diagnostic =
+            msg.diagnostic ?? this.pendingFallbackDiagnostic ?? null;
+          this.pendingFallbackDiagnostic = null;
           this.updateStatus({
             state: 'ready',
             backend: msg.backend,
             progress: null,
             error: null,
-            diagnostic: msg.diagnostic ?? null,
+            diagnostic,
+          });
+          this.pendingInitResolve?.(this.status);
+          this.pendingInitResolve = null;
+        } else if (msg.fallbackToWasm && !this.webgpuFallbackAttempted) {
+          this.webgpuFallbackAttempted = true;
+          const fallbackDiagnostic: LocalAiDiagnostic = msg.diagnostic ?? {
+            code: 'webgpu-init-failed-fallback-wasm',
+            severity: 'warning',
+            message:
+              'WebGPU initialization failed; falling back to WebAssembly (WASM) backend.',
+            detail: msg.error,
+          };
+          this.pendingFallbackDiagnostic = fallbackDiagnostic;
+          this.teardownWorker(false);
+          this.updateStatus({
+            state: 'downloading',
+            backend: null,
+            progress: null,
+            error: null,
+            diagnostic: fallbackDiagnostic,
+          });
+          const freshWorker = this.ensureWorker();
+          const requestId = this.allocateRequestId('init');
+          freshWorker.postMessage({
+            type: 'init',
+            requestId,
+            preferredBackend: 'wasm',
           });
         } else {
+          this.pendingFallbackDiagnostic = null;
           this.teardownWorker(false);
           this.updateStatus({
             state: msg.unsupported ? 'unsupported' : 'error',
@@ -260,9 +314,9 @@ export class LocalAiClient {
             error: msg.error,
             diagnostic: msg.diagnostic ?? null,
           });
+          this.pendingInitResolve?.(this.status);
+          this.pendingInitResolve = null;
         }
-        this.pendingInitResolve?.(this.status);
-        this.pendingInitResolve = null;
         break;
       }
       case 'infer_result': {

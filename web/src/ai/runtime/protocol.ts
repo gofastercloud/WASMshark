@@ -91,6 +91,7 @@ export type LocalAiWorkerRequest =
   | {
       readonly type: 'init';
       readonly requestId: string;
+      readonly preferredBackend?: LocalAiBackend;
     }
   | {
       readonly type: 'infer';
@@ -128,6 +129,7 @@ export type LocalAiWorkerResponse =
       readonly requestId: string;
       readonly ok: false;
       readonly unsupported?: boolean;
+      readonly fallbackToWasm?: boolean;
       readonly error: string;
       readonly diagnostic?: LocalAiDiagnostic | null;
     }

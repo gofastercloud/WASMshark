@@ -18,6 +18,8 @@ web/dist/
 *.wasm.map
 web/public/wasm/*.wasm
 .blood-db/
+/.cache/
+/.local/
 
 # Sample packet captures (keep large/private captures out of Git)
 *.pcap

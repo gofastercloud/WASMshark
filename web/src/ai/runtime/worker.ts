@@ -74,11 +74,17 @@ export interface TransformersModuleLike {
   ) => Promise<TextGenerationRunner>;
 }
 
-/** Minimal WebGPU adapter surface used to check `shader-f16` capability. */
+/** Minimal WebGPU device surface used to verify device creation and release it. */
+export interface GpuDeviceLike {
+  readonly destroy?: () => void;
+}
+
+/** Minimal WebGPU adapter surface used to check `shader-f16` capability and device creation. */
 export interface GpuAdapterLike {
   readonly features?: {
     readonly has?: (feature: string) => boolean;
   };
+  readonly requestDevice?: () => Promise<GpuDeviceLike | null | undefined>;
 }
 
 /** Detected WebGPU availability and `shader-f16` capability. */
@@ -87,8 +93,11 @@ export interface WebGpuCapabilities {
   readonly hasShaderF16: boolean;
 }
 
-/** Minimal navigator surface used for WebGPU adapter detection. */
+/** Minimal navigator surface used for WebGPU adapter detection and mobile/WebKit detection. */
 export interface NavigatorGpuLike {
+  readonly userAgent?: string;
+  readonly platform?: string;
+  readonly maxTouchPoints?: number;
   readonly gpu?: {
     readonly requestAdapter?: () => Promise<unknown | null>;
   };
@@ -546,9 +555,33 @@ export function parseModelInsightResponse(
   };
 }
 
+const MOBILE_UA_RE = /iphone|ipad|ipod|android|mobile/i;
+
 /**
- * Detects whether WebGPU is usable and whether the adapter supports
- * `shader-f16` (required for `q4f16` weights).
+ * Returns `true` on mobile/iOS/iPadOS/Android browsers (including iPadOS
+ * desktop-mode where `platform === 'MacIntel'` or `Macintosh` UA has
+ * `maxTouchPoints > 1`) so they default directly to single-threaded WASM `q8`.
+ */
+export function shouldPreferWasmBackend(
+  nav: NavigatorGpuLike | undefined = (
+    globalThis as { navigator?: NavigatorGpuLike }
+  ).navigator,
+): boolean {
+  if (!nav) {
+    return false;
+  }
+  const ua = nav.userAgent ?? '';
+  if (MOBILE_UA_RE.test(ua)) {
+    return true;
+  }
+  const isMacLike =
+    nav.platform === 'MacIntel' || /macintosh/i.test(ua);
+  return isMacLike && (nav.maxTouchPoints ?? 0) > 1;
+}
+
+/**
+ * Detects whether WebGPU is usable (including `adapter.requestDevice()`) and
+ * whether the adapter supports `shader-f16` (required for `q4f16` weights).
  */
 export async function detectWebGpuCapabilities(
   nav: NavigatorGpuLike | undefined = (
@@ -560,13 +593,21 @@ export async function detectWebGpuCapabilities(
   }
   try {
     const adapter = (await nav.gpu.requestAdapter()) as GpuAdapterLike | null;
-    if (!adapter) {
+    if (!adapter || typeof adapter.requestDevice !== 'function') {
       return { supported: false, hasShaderF16: false };
     }
-    const hasShaderF16 =
-      typeof adapter.features?.has === 'function' &&
-      Boolean(adapter.features.has('shader-f16'));
-    return { supported: true, hasShaderF16 };
+    const device = await adapter.requestDevice();
+    if (!device) {
+      return { supported: false, hasShaderF16: false };
+    }
+    try {
+      const hasShaderF16 =
+        typeof adapter.features?.has === 'function' &&
+        Boolean(adapter.features.has('shader-f16'));
+      return { supported: true, hasShaderF16 };
+    } finally {
+      device.destroy?.();
+    }
   } catch {
     return { supported: false, hasShaderF16: false };
   }
@@ -654,7 +695,9 @@ export function createLocalAiWorkerHandler(
     readonly diagnostic: LocalAiDiagnostic | null;
   }> | null = null;
 
-  async function initializePipeline(): Promise<{
+  async function initializePipeline(
+    preferredBackend?: LocalAiBackend,
+  ): Promise<{
     readonly backend: LocalAiBackend;
     readonly diagnostic: LocalAiDiagnostic | null;
   }> {
@@ -666,15 +709,27 @@ export function createLocalAiWorkerHandler(
     }
 
     initPromise = (async () => {
-      const webgpu = await detectWebGpuCapabilities(getNavigator());
-      const canUseWebGpuF16 = webgpu.supported && webgpu.hasShaderF16;
+      const nav = getNavigator();
+      const preferWasm =
+        preferredBackend === 'wasm' || shouldPreferWasmBackend(nav);
       const hasWasm = isWasmSupported();
+
+      let canUseWebGpuF16 = false;
+      let webgpuSupported = false;
+
+      if (!preferWasm) {
+        const webgpu = await detectWebGpuCapabilities(nav);
+        webgpuSupported = webgpu.supported;
+        canUseWebGpuF16 = webgpu.supported && webgpu.hasShaderF16;
+      }
 
       if (!canUseWebGpuF16 && !hasWasm) {
         const err = new Error(
-          webgpu.supported
+          webgpuSupported
             ? 'WebGPU adapter lacks shader-f16 support and WebAssembly is unavailable in this browser.'
-            : 'Neither WebGPU nor WebAssembly is supported in this browser.',
+            : preferWasm
+              ? 'WebAssembly is unavailable in this browser.'
+              : 'Neither WebGPU nor WebAssembly is supported in this browser.',
         );
         (err as Error & { unsupported?: boolean }).unsupported = true;
         throw err;
@@ -726,21 +781,29 @@ export function createLocalAiWorkerHandler(
           if (!hasWasm) {
             throw webgpuErr;
           }
+          // Do NOT retry WASM inside the same worker: failed WebGPU ORT
+          // initialization can leave the shared WASM heap corrupted.
           const detail =
             webgpuErr instanceof Error ? webgpuErr.message : String(webgpuErr);
-          fallbackDiagnostic = {
+          const fallbackErr = new Error(detail) as Error & {
+            fallbackToWasm?: boolean;
+            diagnostic?: LocalAiDiagnostic;
+          };
+          fallbackErr.fallbackToWasm = true;
+          fallbackErr.diagnostic = {
             code: 'webgpu-init-failed-fallback-wasm',
             severity: 'warning',
             message:
               'WebGPU initialization failed; falling back to WebAssembly (WASM) backend.',
             detail,
           };
+          throw fallbackErr;
         }
-      } else if (hasWasm) {
+      } else if (!preferWasm && hasWasm) {
         fallbackDiagnostic = {
           code: 'webgpu-unavailable-fallback-wasm',
           severity: 'warning',
-          message: webgpu.supported
+          message: webgpuSupported
             ? 'WebGPU adapter lacks shader-f16 support; falling back to WebAssembly (WASM) backend.'
             : 'WebGPU adapter unavailable; falling back to WebAssembly (WASM) backend.',
         };
@@ -769,9 +832,12 @@ export function createLocalAiWorkerHandler(
     return initPromise;
   }
 
-  async function handleInit(requestId: string): Promise<void> {
+  async function handleInit(
+    requestId: string,
+    preferredBackend?: LocalAiBackend,
+  ): Promise<void> {
     try {
-      const { backend, diagnostic } = await initializePipeline();
+      const { backend, diagnostic } = await initializePipeline(preferredBackend);
       postResponse({
         type: 'state',
         state: 'ready',
@@ -787,9 +853,26 @@ export function createLocalAiWorkerHandler(
         diagnostic,
       });
     } catch (err) {
-      const unsupported = Boolean(
-        (err as { unsupported?: boolean } | null)?.unsupported,
-      );
+      const typedErr = err as {
+        unsupported?: boolean;
+        fallbackToWasm?: boolean;
+        diagnostic?: LocalAiDiagnostic;
+      } | null;
+
+      if (typedErr?.fallbackToWasm) {
+        const message = err instanceof Error ? err.message : String(err);
+        postResponse({
+          type: 'init_result',
+          requestId,
+          ok: false,
+          fallbackToWasm: true,
+          error: message,
+          diagnostic: typedErr.diagnostic ?? null,
+        });
+        return;
+      }
+
+      const unsupported = Boolean(typedErr?.unsupported);
       const formatted = formatLocalAiError(err);
       const diagnostic = unsupported ? null : formatted.diagnostic;
       postResponse({
@@ -895,7 +978,7 @@ export function createLocalAiWorkerHandler(
     const req = event.data;
     switch (req.type) {
       case 'init':
-        await handleInit(req.requestId);
+        await handleInit(req.requestId, req.preferredBackend);
         break;
       case 'infer':
         await handleInfer(req.requestId, req.summary, req.timeoutMs);

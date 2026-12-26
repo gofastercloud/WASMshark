@@ -15,6 +15,7 @@ import {
   LOCAL_AI_STATES,
   LocalAiClient,
   parseModelInsightResponse,
+  shouldPreferWasmBackend,
   type CacheStorageLike,
   type LocalAiState,
   type LocalAiWorkerLike,
@@ -224,6 +225,7 @@ describe('LocalAiClient strict opt-in & lifecycle', () => {
             requestAdapter: async () => ({
               name: 'mock-gpu',
               features: new Set(['shader-f16']),
+              requestDevice: async () => ({ destroy: vi.fn() }),
             }),
           },
         }),
@@ -371,6 +373,7 @@ describe('Worker WebGPU -> WASM fallback & inference resilience', () => {
       gpu: {
         requestAdapter: async () => ({
           features: new Set<string>(['timestamp-query']),
+          requestDevice: async () => ({ destroy: vi.fn() }),
         }),
       },
     };
@@ -406,7 +409,7 @@ describe('Worker WebGPU -> WASM fallback & inference resilience', () => {
     ).toContain('shader-f16');
   });
 
-  it('falls back to WASM (q8) when WebGPU pipeline initialization throws', async () => {
+  it('emits fallbackToWasm without retrying WASM in the same worker when WebGPU pipeline initialization throws', async () => {
     const pipelineCalls: Array<{ device?: string; dtype?: string }> = [];
     const pipelineMock = vi.fn(async (_task, _model, opts) => {
       pipelineCalls.push({ device: opts?.device, dtype: opts?.dtype });
@@ -425,6 +428,7 @@ describe('Worker WebGPU -> WASM fallback & inference resilience', () => {
           requestAdapter: async () => ({
             name: 'broken-gpu',
             features: new Set(['shader-f16']),
+            requestDevice: async () => ({ destroy: vi.fn() }),
           }),
         },
       }),
@@ -432,21 +436,307 @@ describe('Worker WebGPU -> WASM fallback & inference resilience', () => {
     });
 
     await handler({ data: { type: 'init', requestId: 'i2' } });
-    expect(pipelineCalls).toEqual([
-      { device: 'webgpu', dtype: 'q4f16' },
-      { device: 'wasm', dtype: 'q8' },
-    ]);
+    expect(pipelineCalls).toEqual([{ device: 'webgpu', dtype: 'q4f16' }]);
+    expect(responses.some((r) => r.type === 'state' && r.state === 'error')).toBe(
+      false,
+    );
     expect(responses.find((r) => r.type === 'init_result')).toMatchObject({
       type: 'init_result',
       requestId: 'i2',
-      ok: true,
-      backend: 'wasm',
+      ok: false,
+      fallbackToWasm: true,
+      error: 'WebGPU shader compilation failed',
       diagnostic: {
         code: 'webgpu-init-failed-fallback-wasm',
         severity: 'warning',
         detail: 'WebGPU shader compilation failed',
       },
     });
+  });
+
+  it('shouldPreferWasmBackend detects mobile/iOS/iPadOS/Android and returns false on desktop', () => {
+    expect(shouldPreferWasmBackend(undefined)).toBe(false);
+    // iPhone Safari
+    expect(
+      shouldPreferWasmBackend({
+        userAgent:
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+        platform: 'iPhone',
+        maxTouchPoints: 5,
+      }),
+    ).toBe(true);
+    // iPadOS classic UA
+    expect(
+      shouldPreferWasmBackend({
+        userAgent:
+          'Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+        platform: 'iPad',
+        maxTouchPoints: 5,
+      }),
+    ).toBe(true);
+    // iPadOS desktop-mode (MacIntel/Macintosh + maxTouchPoints > 1)
+    expect(
+      shouldPreferWasmBackend({
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15',
+        platform: 'MacIntel',
+        maxTouchPoints: 5,
+      }),
+    ).toBe(true);
+    // Android Chrome
+    expect(
+      shouldPreferWasmBackend({
+        userAgent:
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+        platform: 'Linux armv8l',
+        maxTouchPoints: 5,
+      }),
+    ).toBe(true);
+    // Desktop Chrome / Firefox / Edge / Safari
+    expect(
+      shouldPreferWasmBackend({
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        platform: 'MacIntel',
+        maxTouchPoints: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldPreferWasmBackend({
+        userAgent:
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0',
+        platform: 'Win32',
+        maxTouchPoints: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldPreferWasmBackend({
+        userAgent:
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0',
+        platform: 'Win32',
+        maxTouchPoints: 0,
+      }),
+    ).toBe(false);
+  });
+
+  it('detectWebGpuCapabilities probes requestDevice(), handles failures, and destroys device on success', async () => {
+    const destroySpy = vi.fn();
+    await expect(
+      detectWebGpuCapabilities({
+        gpu: {
+          requestAdapter: async () => ({
+            features: new Set(['shader-f16']),
+            requestDevice: async () => ({ destroy: destroySpy }),
+          }),
+        },
+      }),
+    ).resolves.toEqual({ supported: true, hasShaderF16: true });
+    expect(destroySpy).toHaveBeenCalledTimes(1);
+
+    await expect(
+      detectWebGpuCapabilities({
+        gpu: {
+          requestAdapter: async () => ({
+            features: new Set(['shader-f16']),
+          }),
+        },
+      }),
+    ).resolves.toEqual({ supported: false, hasShaderF16: false });
+
+    await expect(
+      detectWebGpuCapabilities({
+        gpu: {
+          requestAdapter: async () => ({
+            features: new Set(['shader-f16']),
+            requestDevice: async () => null,
+          }),
+        },
+      }),
+    ).resolves.toEqual({ supported: false, hasShaderF16: false });
+
+    await expect(
+      detectWebGpuCapabilities({
+        gpu: {
+          requestAdapter: async () => ({
+            features: new Set(['shader-f16']),
+            requestDevice: async () => {
+              throw new Error('Device creation failed');
+            },
+          }),
+        },
+      }),
+    ).resolves.toEqual({ supported: false, hasShaderF16: false });
+  });
+
+  it('worker skips WebGPU probing and configures single-thread WASM q8 when preferredBackend is wasm or on mobile', async () => {
+    const requestAdapterSpy = vi.fn(async () => ({
+      features: new Set(['shader-f16']),
+      requestDevice: async () => ({ destroy: vi.fn() }),
+    }));
+    const pipelineCalls: Array<{ device?: string; dtype?: string }> = [];
+    const wasmEnv = { wasmPaths: '', numThreads: 4, proxy: true };
+
+    const responses: LocalAiWorkerResponse[] = [];
+    const handler = createLocalAiWorkerHandler((msg) => responses.push(msg), {
+      loadTransformers: async () =>
+        ({
+          env: { backends: { onnx: { wasm: wasmEnv } } },
+          pipeline: (async (_task, _model, opts) => {
+            pipelineCalls.push({ device: opts?.device, dtype: opts?.dtype });
+            return async () => '[]';
+          }) as TransformersModuleLike['pipeline'],
+        }) as unknown as TransformersModuleLike,
+      getNavigator: () => ({
+        userAgent:
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15',
+        gpu: { requestAdapter: requestAdapterSpy },
+      }),
+      isWasmSupported: () => true,
+      getLocationHref: () => 'https://wasmshark.example/app',
+    });
+
+    await handler({ data: { type: 'init', requestId: 'i-mobile' } });
+    expect(requestAdapterSpy).not.toHaveBeenCalled();
+    expect(pipelineCalls).toEqual([{ device: 'wasm', dtype: 'q8' }]);
+    expect(wasmEnv).toEqual({
+      wasmPaths: 'https://wasmshark.example/onnx/',
+      numThreads: 1,
+      proxy: false,
+    });
+    expect(responses.find((r) => r.type === 'init_result')).toMatchObject({
+      type: 'init_result',
+      requestId: 'i-mobile',
+      ok: true,
+      backend: 'wasm',
+    });
+  });
+
+  it('LocalAiClient terminates failed WebGPU worker, spawns fresh WASM worker, and preserves fallback diagnostic', async () => {
+    const workers: InMemoryMockWorker[] = [];
+    const observedSnapshots: Array<{ state: LocalAiState; code?: string }> = [];
+
+    const workerFactory = vi.fn(() => {
+      const workerIdx = workers.length;
+      const handler = createLocalAiWorkerHandler(
+        (msg) =>
+          worker.onmessage?.({
+            data: msg,
+          } as MessageEvent<LocalAiWorkerResponse>),
+        {
+          loadTransformers: async () =>
+            ({
+              pipeline: (async (_task, _model, opts) => {
+                if (workerIdx === 0 && opts?.device === 'webgpu') {
+                  throw new Error('264782152');
+                }
+                return async () => '[]';
+              }) as TransformersModuleLike['pipeline'],
+            }) as unknown as TransformersModuleLike,
+          getNavigator: () => ({
+            gpu: {
+              requestAdapter: async () => ({
+                features: new Set(['shader-f16']),
+                requestDevice: async () => ({ destroy: vi.fn() }),
+              }),
+            },
+          }),
+          isWasmSupported: () => true,
+        },
+      );
+      const worker = new InMemoryMockWorker(handler);
+      workers.push(worker);
+      return worker;
+    });
+
+    const client = new LocalAiClient({ workerFactory });
+    client.subscribe((s) => {
+      observedSnapshots.push({ state: s.state, code: s.diagnostic?.code });
+    });
+
+    const readyStatus = await client.enableLocalAI();
+    expect(workerFactory).toHaveBeenCalledTimes(2);
+    expect(workers[0]?.terminated).toBe(true);
+    expect(workers[1]?.terminated).toBe(false);
+    expect(workers[1]?.posted[0]).toMatchObject({
+      type: 'init',
+      preferredBackend: 'wasm',
+    });
+    expect(observedSnapshots).toContainEqual({
+      state: 'downloading',
+      code: 'webgpu-init-failed-fallback-wasm',
+    });
+    expect(readyStatus.state).toBe('ready');
+    expect(readyStatus.backend).toBe('wasm');
+    expect(readyStatus.diagnostic).toMatchObject({
+      code: 'webgpu-init-failed-fallback-wasm',
+      severity: 'warning',
+      detail: '264782152',
+    });
+  });
+
+  it('LocalAiClient sends preferredBackend wasm on mobile and bounds fallback to at most one retry', async () => {
+    const mobileWorker = new InMemoryMockWorker(async (event) => {
+      if (event.data.type === 'init') {
+        mobileWorker.onmessage?.({
+          data: {
+            type: 'init_result',
+            requestId: event.data.requestId,
+            ok: true,
+            backend: 'wasm',
+          },
+        } as MessageEvent<LocalAiWorkerResponse>);
+      }
+    });
+    const mobileClient = new LocalAiClient({
+      workerFactory: () => mobileWorker,
+      getNavigator: () => ({
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+        platform: 'MacIntel',
+        maxTouchPoints: 5,
+      }),
+    });
+    const mobileStatus = await mobileClient.enableLocalAI();
+    expect(mobileStatus.state).toBe('ready');
+    expect(mobileStatus.backend).toBe('wasm');
+    expect(mobileWorker.posted[0]).toMatchObject({
+      type: 'init',
+      preferredBackend: 'wasm',
+    });
+
+    // Bounded retry: if fresh WASM worker also fails, transition to error and stop.
+    const failingWorkers: InMemoryMockWorker[] = [];
+    const failingClient = new LocalAiClient({
+      workerFactory: () => {
+        const w = new InMemoryMockWorker(async (event) => {
+          if (event.data.type === 'init') {
+            w.onmessage?.({
+              data: {
+                type: 'init_result',
+                requestId: event.data.requestId,
+                ok: false,
+                fallbackToWasm: true,
+                error: 'Persistent init failure',
+                diagnostic: {
+                  code: 'webgpu-init-failed-fallback-wasm',
+                  severity: 'warning',
+                  message: 'WebGPU failed',
+                },
+              },
+            } as MessageEvent<LocalAiWorkerResponse>);
+          }
+        });
+        failingWorkers.push(w);
+        return w;
+      },
+    });
+
+    const errStatus = await failingClient.enableLocalAI();
+    expect(failingWorkers).toHaveLength(2);
+    expect(failingWorkers[0]?.terminated).toBe(true);
+    expect(failingWorkers[1]?.terminated).toBe(true);
+    expect(errStatus.state).toBe('error');
+    expect(errStatus.error).toBe('Persistent init failure');
   });
 
   it('surfaces WebGPU-to-WASM fallback diagnostic and translates Failed to fetch errors on LocalAiClient', async () => {
