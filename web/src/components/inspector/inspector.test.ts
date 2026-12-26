@@ -386,9 +386,19 @@ describe('PacketTable', () => {
     });
 
     const root = table.root as unknown as MockElement;
+    const inner = root.querySelector('.packet-table-inner')!;
+    const header = root.querySelector('.packet-table-header')!;
+    const viewport = root.querySelector('.packet-table-viewport')!;
     const spacer = root.querySelector('.packet-table-spacer')!;
     const rowsLayer = root.querySelector('.packet-table-rows')!;
     const initialRange = table.getVisibleRange();
+
+    // Header and viewport share the .packet-table-inner horizontal scroll track
+    expect(inner.parentNode).toBe(root);
+    expect(header.parentNode).toBe(inner);
+    expect(viewport.parentNode).toBe(inner);
+    expect(viewport.style.overflowY).toBe('auto');
+    expect(viewport.style.overflowX).toBe('hidden');
 
     // 420 / 28 = 15 visible rows + 6 overscan = 21 DOM nodes (never 100,000)
     expect(spacer.style.height).toBe(`${100_000 * 28}px`);
