@@ -1,5 +1,6 @@
 import type { WorkerRequest, WorkerResponse } from './types.ts';
 import {
+  dissectCaptureWithAbi,
   parseCaptureWithAbi,
   serializeError,
   validateWasmExports,
@@ -63,8 +64,13 @@ export function createWorkerMessageHandler(
     const req = event.data;
     try {
       const abi = await getAbi();
+      if (req.type === 'dissect') {
+        const result = dissectCaptureWithAbi(abi, new Uint8Array(req.buffer));
+        postResponse({ id: req.id, type: 'dissect', ok: true, result });
+        return;
+      }
       const result = parseCaptureWithAbi(abi, new Uint8Array(req.buffer));
-      postResponse({ id: req.id, ok: true, result });
+      postResponse({ id: req.id, type: 'parse', ok: true, result });
     } catch (err) {
       postResponse({
         id: req.id,
