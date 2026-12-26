@@ -103,6 +103,21 @@ function formatTimestamp(tsSec: number): string {
   return tsSec.toFixed(6);
 }
 
+function formatRelativeTimestamp(
+  tsSec: number,
+  baseTimestampSec: number,
+): string {
+  const delta = tsSec - baseTimestampSec;
+  if (!Number.isFinite(delta)) {
+    return formatTimestamp(tsSec);
+  }
+  const fixed = Math.abs(delta).toFixed(6);
+  if (fixed === '0.000000' || delta >= 0) {
+    return `+${fixed}s`;
+  }
+  return `-${fixed}s`;
+}
+
 const ANOMALY_INFO_PATTERN = /\b(?:RST|NXDOMAIN|Alert|Retransmission)\b/i;
 
 function isAnomalyRow(row: PacketRow): boolean {
@@ -197,7 +212,11 @@ export function createPacketTable(
   root.append(inner);
   container.append(root);
 
-  const createRowElement = (row: PacketRow, rowIndex: number): HTMLElement => {
+  const createRowElement = (
+    row: PacketRow,
+    rowIndex: number,
+    baseTimestampSec: number,
+  ): HTMLElement => {
     const protoLower = normalizeToken(row.protocol);
     const rowEl = doc.createElement('div');
     rowEl.className = `packet-row ${rowIndex % 2 === 0 ? 'packet-row--even' : 'packet-row--odd'}`;
@@ -222,7 +241,11 @@ export function createPacketTable(
 
     const timeCell = doc.createElement('span');
     timeCell.className = 'packet-cell packet-cell--time';
-    timeCell.textContent = formatTimestamp(row.timestampSec);
+    timeCell.textContent = formatRelativeTimestamp(
+      row.timestampSec,
+      baseTimestampSec,
+    );
+    timeCell.title = formatTimestamp(row.timestampSec);
 
     const srcCell = doc.createElement('span');
     srcCell.className = 'packet-cell packet-cell--src';
@@ -311,11 +334,12 @@ export function createPacketTable(
     spacer.style.height = `${renderedWindow.totalHeight}px`;
     rowsLayer.style.transform = `translateY(${renderedWindow.offsetY}px)`;
 
+    const baseTimestampSec = rows[0]?.timestampSec ?? 0;
     const visibleElements: HTMLElement[] = [];
     for (let i = renderedWindow.start; i < renderedWindow.end; i += 1) {
       const row = rows[i];
       if (row !== undefined) {
-        visibleElements.push(createRowElement(row, i));
+        visibleElements.push(createRowElement(row, i, baseTimestampSec));
       }
     }
     rowsLayer.replaceChildren(...visibleElements);

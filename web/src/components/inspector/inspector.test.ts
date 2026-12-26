@@ -511,6 +511,61 @@ describe('PacketTable', () => {
 
     table.dispose();
   });
+
+  it('formats Time column as relative delta from Frame 1 with full epoch title tooltips', () => {
+    const { doc, container } = createMockEnv();
+    const rows: PacketRow[] = [
+      {
+        index: 0,
+        timestampSec: 1700000000.125,
+        srcIp: '10.0.0.1',
+        dstIp: '1.1.1.1',
+        protocol: 'DNS',
+        length: 64,
+        info: 'Query',
+      },
+      {
+        index: 1,
+        timestampSec: 1700000000.1265,
+        srcIp: '1.1.1.1',
+        dstIp: '10.0.0.1',
+        protocol: 'DNS',
+        length: 96,
+        info: 'Response',
+      },
+      {
+        index: 2,
+        timestampSec: 1700000000.124,
+        srcIp: '10.0.0.2',
+        dstIp: '10.0.0.1',
+        protocol: 'TCP',
+        length: 54,
+        info: 'Out-of-order frame',
+      },
+    ];
+
+    const table = createPacketTable(container as unknown as HTMLElement, {
+      doc,
+      rows,
+      rowHeight: 28,
+      viewportHeight: 280,
+    });
+
+    const root = table.root as unknown as MockElement;
+    const timeCells = root.querySelectorAll('.packet-cell--time');
+    expect(timeCells).toHaveLength(3);
+
+    expect(timeCells[0]!.textContent).toBe('+0.000000s');
+    expect(timeCells[0]!.title).toBe('1700000000.125000');
+
+    expect(timeCells[1]!.textContent).toBe('+0.001500s');
+    expect(timeCells[1]!.title).toBe('1700000000.126500');
+
+    expect(timeCells[2]!.textContent).toBe('-0.001000s');
+    expect(timeCells[2]!.title).toBe('1700000000.124000');
+
+    table.dispose();
+  });
 });
 
 describe('DissectionTree & HexViewer synchronization', () => {
