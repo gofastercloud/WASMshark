@@ -33,13 +33,16 @@ export {
 export {
   buildSessionPromptMessages,
   createLocalAiWorkerHandler,
+  detectWebGpuCapabilities,
   detectWebGpuSupport,
   parseModelInsightResponse,
   resolveOnnxWasmBaseUrl,
   type ChatMessage,
+  type GpuAdapterLike,
   type NavigatorGpuLike,
   type OnnxWasmEnvLike,
   type TextGenerationRunner,
   type TransformersModuleLike,
+  type WebGpuCapabilities,
   type WorkerRuntimeDeps,
 } from './worker.ts';
