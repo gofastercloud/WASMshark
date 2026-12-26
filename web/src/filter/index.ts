@@ -39,3 +39,8 @@ export {
   type FilterSuggestion,
   type FilterSuggestionKind,
 } from './autocomplete.ts';
+
+/** Escapes backslashes and double quotes for inclusion in a double-quoted filter literal. */
+export function escapeFilterString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}

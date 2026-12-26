@@ -228,3 +228,261 @@ body {
   font-weight: 600;
   word-break: break-word;
 }
+
+
+/* Tactile dark-room inspector workspace */
+.workspace-shell {
+  max-width: 1440px;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.workspace-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.25rem;
+}
+
+.posture-bar,
+.asn-import-control,
+.inspector-filter-bar,
+.inspector-packet-table,
+.inspector-dissection-tree,
+.inspector-hex-viewer,
+.stream-follower {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 0.75rem 1rem;
+}
+
+.posture-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.posture-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.posture-title {
+  font-weight: 700;
+  font-size: 0.85rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.posture-total {
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.posture-badge,
+.posture-ja4-chip,
+.stream-mode-btn,
+.stream-follow-btn,
+.asn-reset-button,
+.asn-file-label {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  padding: 0.3rem 0.65rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.posture-badge--pqc {
+  border-color: #10b981;
+  color: #6ee7b7;
+}
+
+.posture-badge--exposed.posture-badge--alert {
+  border-color: var(--error-border);
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.posture-meter-track {
+  flex: 1 1 160px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg);
+  overflow: hidden;
+  display: flex;
+}
+
+.posture-meter-fill--pqc {
+  background: #10b981;
+}
+
+.posture-meter-fill--exposed {
+  background: #ef4444;
+}
+
+.posture-ja4-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.posture-ja4-label,
+.posture-ja4-empty,
+.asn-import-status,
+.stream-endpoints,
+.stream-empty {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.posture-ja4-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.asn-import-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.4rem;
+  font-size: 0.8rem;
+}
+
+.asn-import-title {
+  font-weight: 700;
+}
+
+.asn-import-count {
+  color: var(--accent);
+}
+
+.asn-drop-area {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  padding: 0.45rem 0.65rem;
+}
+
+.asn-drop-area--active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.asn-import-actions {
+  display: flex;
+  gap: 0.45rem;
+}
+
+.workspace-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 1rem;
+}
+
+.stream-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.stream-title {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.stream-controls {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.stream-mode-btn--active,
+.stream-follow-btn {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+.stream-tls-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 0.5rem 0.75rem;
+  margin: 0 0 0.75rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.stream-meta-item {
+  margin: 0;
+}
+
+.stream-meta-label {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.stream-meta-value {
+  margin: 0.1rem 0 0;
+  font-size: 0.8rem;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.stream-turns {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.stream-turn {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  padding: 0.5rem 0.65rem;
+}
+
+.stream-turn--c2s {
+  border-left: 3px solid var(--accent);
+}
+
+.stream-turn--s2c {
+  border-left: 3px solid #10b981;
+}
+
+.stream-turn-header {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  margin-bottom: 0.35rem;
+}
+
+.stream-turn-payload {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
