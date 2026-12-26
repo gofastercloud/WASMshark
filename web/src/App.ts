@@ -25,6 +25,11 @@ import {
   type TlsPostureValue,
 } from './filter/index.ts';
 import { createIntakeView, type IntakeViewHandle } from './intake/intakeView.ts';
+import type { VizPacketInput } from './viz3d/model/types.ts';
+import {
+  createViz3dViewport,
+  type Viz3dViewportHandle,
+} from './viz3d/ui/Viz3dViewport.ts';
 import type { WasmWorkerClient } from './worker/client.ts';
 import type { CaptureIndex } from './worker/types.ts';
 
@@ -58,6 +63,7 @@ export interface AppHandle {
   readonly postureBar: PqcPostureBarHandle;
   readonly asnControl: AsnImportControlHandle;
   readonly streamFollower: SessionStreamFollowerHandle;
+  readonly viz3dViewport: Viz3dViewportHandle;
   setDataset(dataset: WorkspaceDataset): void;
   applyFilter(expr: string): void;
   selectPacket(index: number | null): void;
@@ -170,6 +176,35 @@ function extractPostureSessions(
   return sessions;
 }
 
+function toVizPacketInputs(
+  records: readonly WorkspacePacketRecord[],
+  asnResolver: AsnResolver,
+): VizPacketInput[] {
+  return records.map((pkt) => {
+    const srcHit = pkt.row.srcIp ? asnResolver.lookup(pkt.row.srcIp) : undefined;
+    const dstHit = pkt.row.dstIp ? asnResolver.lookup(pkt.row.dstIp) : undefined;
+    return {
+      ...pkt.filterRecord,
+      index: pkt.row.index,
+      timestampSec: pkt.row.timestampSec,
+      length: pkt.row.length,
+      srcIp: pkt.row.srcIp,
+      dstIp: pkt.row.dstIp,
+      protocol: pkt.row.protocol,
+      sessionId: pkt.sessionId,
+      ipSrc: pkt.filterRecord.ipSrc ?? pkt.row.srcIp,
+      ipDst: pkt.filterRecord.ipDst ?? pkt.row.dstIp,
+      proto: pkt.filterRecord.proto ?? pkt.row.protocol.toLowerCase(),
+      asnSrc: pkt.filterRecord.asnSrc ?? srcHit?.asn ?? undefined,
+      asnOrgSrc: pkt.filterRecord.asnOrgSrc ?? srcHit?.org,
+      networkClassSrc: srcHit?.networkClass,
+      asnDst: pkt.filterRecord.asnDst ?? dstHit?.asn ?? undefined,
+      asnOrgDst: pkt.filterRecord.asnOrgDst ?? dstHit?.org,
+      networkClassDst: dstHit?.networkClass,
+    };
+  });
+}
+
 /**
  * Wires PqcPostureBar, AsnImportControl, FilterBar, PacketTable, DissectionTree,
  * HexViewer, SessionStreamFollower, and optional Capture Intake into a single
@@ -225,6 +260,9 @@ export function createApp(
   const postureHost = doc.createElement('div');
   postureHost.className = 'workspace-posture-host';
 
+  const viz3dHost = doc.createElement('div');
+  viz3dHost.className = 'workspace-viz3d-host';
+
   const filterHost = doc.createElement('div');
   filterHost.className = 'workspace-filter-host';
 
@@ -248,6 +286,7 @@ export function createApp(
     header,
     intakeHost,
     postureHost,
+    viz3dHost,
     filterHost,
     tableHost,
     detailGrid,
@@ -315,6 +354,7 @@ export function createApp(
 
     packetTable.setRows(annotatedRows);
     postureBar.setSessions(extractPostureSessions(filteredPackets, streamById));
+    viz3dViewport.applyDisplayFilter(activeFilterExpr);
 
     if (
       selectedPacketIndex !== null &&
@@ -339,7 +379,17 @@ export function createApp(
     resolver: asnResolver,
     doc,
     onChange: () => {
+      viz3dViewport.setPackets(toVizPacketInputs(dataset.packets, asnResolver));
       recomputeView();
+    },
+  });
+
+  const viz3dViewport = createViz3dViewport(viz3dHost, {
+    packets: toVizPacketInputs(dataset.packets, asnResolver),
+    asnResolver,
+    doc,
+    onFilterEmit: (expr) => {
+      applyFilter(expr);
     },
   });
 
@@ -425,6 +475,7 @@ export function createApp(
     dataset = nextDataset;
     streamById = new Map(dataset.streams.map((s) => [s.sessionId, s]));
     selectPacket(null);
+    viz3dViewport.setPackets(toVizPacketInputs(dataset.packets, asnResolver));
     recomputeView();
   };
 
@@ -436,6 +487,7 @@ export function createApp(
     postureBar,
     asnControl,
     streamFollower,
+    viz3dViewport,
     setDataset,
     applyFilter,
     selectPacket,
@@ -446,6 +498,7 @@ export function createApp(
       }
       disposed = true;
       intakeView?.dispose();
+      viz3dViewport.dispose();
       postureBar.dispose();
       asnControl.dispose();
       filterBar.dispose();
