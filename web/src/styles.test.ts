@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -163,15 +163,32 @@ describe('dark-room CSS & CSP-safe favicon regression', () => {
     expect(stylesCss).toContain('.hex-viewer-viewport');
   });
 
-  it('includes a CSP-safe data:image/svg+xml favicon without weakening CSP', () => {
+  it('includes CSP-safe PNG favicon and apple-touch-icon without weakening CSP', () => {
     expect(indexHtml).toMatch(
-      /<link[^>]*rel=["']icon["'][^>]*type=["']image\/svg\+xml["'][^>]*href=["']data:image\/svg\+xml,/is,
+      /<link[^>]*rel=["']icon["'][^>]*type=["']image\/png["'][^>]*href=["']\/wasmshark-logo\.png["'][^>]*\/?>/is,
     );
+    expect(indexHtml).toMatch(
+      /<link[^>]*rel=["']apple-touch-icon["'][^>]*href=["']\/wasmshark-logo\.png["'][^>]*\/?>/is,
+    );
+    expect(existsSync(resolve(WEB_DIR, 'public/wasmshark-logo.png'))).toBe(true);
     expect(indexHtml).toContain(
       "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' https://huggingface.co https://*.hf.co https://cas-bridge.xethub.hf.co; img-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'",
     );
     expect(indexHtml).not.toMatch(/<style[\s>]/i);
     expect(indexHtml).toMatch(/<script\s+type=["']module["']\s+src=["']\/src\/main\.ts["']><\/script>/i);
+  });
+
+  it('styles .workspace-brand as a horizontal flex row and .app-logo with fixed 36x36 dimensions', () => {
+    const brandBlock = extractRuleBlock(stylesCss, '.workspace-brand');
+    expect(brandBlock).toMatch(/display\s*:\s*flex\s*;/);
+    expect(brandBlock).toMatch(/align-items\s*:\s*center\s*;/);
+    expect(brandBlock).toMatch(/gap\s*:/);
+
+    const logoBlock = extractRuleBlock(stylesCss, '.app-logo');
+    expect(logoBlock).toMatch(/display\s*:\s*block\s*;/);
+    expect(logoBlock).toMatch(/width\s*:\s*36px\s*;/);
+    expect(logoBlock).toMatch(/height\s*:\s*36px\s*;/);
+    expect(logoBlock).toMatch(/flex-shrink\s*:\s*0\s*;/);
   });
 
   it('defines dark-room protocol badges, DissectionTree, HexViewer, and SessionStream rules', () => {

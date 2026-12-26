@@ -410,6 +410,16 @@ export function createApp(
   const brand = doc.createElement('div');
   brand.className = 'workspace-brand';
 
+  const logo = doc.createElement('img');
+  logo.className = 'app-logo';
+  logo.setAttribute('src', '/wasmshark-logo.png');
+  logo.setAttribute('alt', '');
+  logo.setAttribute('width', '36');
+  logo.setAttribute('height', '36');
+
+  const brandText = doc.createElement('div');
+  brandText.className = 'workspace-brand-text';
+
   const heading = doc.createElement('h1');
   heading.className = 'app-title';
   heading.textContent = 'WASMshark';
@@ -419,7 +429,8 @@ export function createApp(
   subtitle.textContent =
     'Offline packet & PQC TLS inspector — 100% client-side WASM.';
 
-  brand.append(heading, subtitle);
+  brandText.append(heading, subtitle);
+  brand.append(logo, brandText);
 
   const asnHost = doc.createElement('div');
   asnHost.className = 'workspace-asn-host';
