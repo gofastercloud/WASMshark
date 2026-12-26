@@ -264,6 +264,7 @@ export function createIntakeView(
       return;
     }
 
+    const byteLength = bytes.byteLength;
     const buffer = toOwnedArrayBuffer(bytes);
     try {
       const result = await options.client.parseCapture(buffer);
@@ -273,10 +274,10 @@ export function createIntakeView(
       renderState({
         status: 'ready',
         filename,
-        byteLength: bytes.byteLength,
+        byteLength,
         result,
       });
-      options.onParsed?.(result, { filename, byteLength: bytes.byteLength });
+      options.onParsed?.(result, { filename, byteLength });
     } catch (err) {
       if (disposed || requestId !== activeRequestId) {
         return;

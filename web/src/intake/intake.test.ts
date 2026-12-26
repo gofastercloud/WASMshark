@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { SAMPLE_CAPTURES } from '../samples/index.ts';
 import type { WasmWorkerClient } from '../worker/client.ts';
 import type { CaptureIndex } from '../worker/types.ts';
-import { createIntakeView, formatByteSize } from './intakeView.ts';
+import {
+  createIntakeView,
+  formatByteSize,
+  type IntakeViewOptions,
+} from './intakeView.ts';
 import { sniffCaptureMagic, validateCapture } from './validate.ts';
 
 type Listener = (event: unknown) => void;
@@ -414,6 +418,57 @@ describe('createIntakeView', () => {
     root.findByClass('dismiss-button')!.click();
     expect(view.getState().status).toBe('idle');
     expect(errorBanner.hidden).toBe(true);
+
+    view.dispose();
+  });
+
+  it('preserves byteLength in summary UI and onParsed when parseCapture detaches the transferred ArrayBuffer', async () => {
+    const doc = createMockDocument();
+    const host = new MockElement('div') as unknown as HTMLElement;
+    const sample = SAMPLE_CAPTURES[0]!;
+    const expectedBytes = sample.generate().byteLength;
+    expect(expectedBytes).toBeGreaterThan(0);
+
+    const parseCapture = vi.fn<WasmWorkerClient['parseCapture']>(
+      async (buffer) => {
+        // Simulate Web Worker transfer ownership by detaching the ArrayBuffer.
+        structuredClone(buffer, { transfer: [buffer] });
+        expect(buffer.byteLength).toBe(0);
+        return {
+          format: 'pcap',
+          packetCount: 8,
+          truncated: false,
+          packets: [],
+        };
+      },
+    );
+    const onParsed = vi.fn<NonNullable<IntakeViewOptions['onParsed']>>();
+
+    const view = createIntakeView(host, {
+      doc,
+      client: { parseCapture },
+      onParsed,
+    });
+
+    await view.loadSample(sample);
+
+    expect(parseCapture).toHaveBeenCalledTimes(1);
+    expect(view.getState()).toMatchObject({
+      status: 'ready',
+      filename: sample.filename,
+      byteLength: expectedBytes,
+    });
+
+    const summary = (view.root as unknown as MockElement).findByClass(
+      'parse-summary',
+    )!;
+    expect(summary.textContent).toContain(
+      `${formatByteSize(expectedBytes)} (${expectedBytes} bytes)`,
+    );
+    expect(onParsed).toHaveBeenCalledWith(
+      expect.objectContaining({ format: 'pcap', packetCount: 8 }),
+      { filename: sample.filename, byteLength: expectedBytes },
+    );
 
     view.dispose();
   });
