@@ -1,10 +1,14 @@
-import type { SessionInsight, SessionSummary } from '../classifier/index.ts';
+import type {
+  InsightSource,
+  SessionInsight,
+  SessionSummary,
+} from '../classifier/index.ts';
 
 /** Hugging Face model identifier for the local opt-in micro-LLM. */
 export const LOCAL_AI_MODEL_ID = 'onnx-community/SmolLM2-135M-Instruct-ONNX';
 
 /** Default inference timeout in milliseconds before falling back to heuristics. */
-export const DEFAULT_INFER_TIMEOUT_MS = 15_000;
+export const DEFAULT_INFER_TIMEOUT_MS = 30_000;
 
 /** Ordered lifecycle states for the local AI runtime state machine. */
 export const LOCAL_AI_STATES = [
@@ -86,6 +90,40 @@ export interface LocalAiStatus {
   readonly model: ModelManifest;
 }
 
+/**
+ * Privacy-preserving, allowlist-only aggregate capture summary safe for
+ * interactive local AI Q&A prompts (no raw bytes, payloads, or IP addresses).
+ */
+export interface CaptureSummary {
+  readonly totalPackets: number;
+  readonly totalBytes: number;
+  readonly sessionCount: number;
+  readonly protocolCounts?: Readonly<Record<string, number>>;
+  readonly postureCounts?: {
+    readonly pqc?: number;
+    readonly hybrid?: number;
+    readonly classical?: number;
+    readonly legacy?: number;
+    readonly unknown?: number;
+  };
+  readonly anomalyCounts?: {
+    readonly retransmitSessions?: number;
+    readonly resetSessions?: number;
+    readonly nxdomainSessions?: number;
+  };
+  readonly topSni?: readonly string[];
+  readonly topAsns?: readonly string[];
+}
+
+/** Structured result returned by {@link LocalAiClient.askSession}. */
+export interface LocalAiAskResult {
+  readonly answer: string;
+  readonly source: InsightSource;
+  readonly durationMs: number;
+  readonly fallbackUsed: boolean;
+  readonly error?: string;
+}
+
 /** Messages sent from the main thread to the local AI Web Worker. */
 export type LocalAiWorkerRequest =
   | {
@@ -97,6 +135,14 @@ export type LocalAiWorkerRequest =
       readonly type: 'infer';
       readonly requestId: string;
       readonly summary: SessionSummary;
+      readonly timeoutMs?: number;
+    }
+  | {
+      readonly type: 'ask';
+      readonly requestId: string;
+      readonly question: string;
+      readonly summary: SessionSummary;
+      readonly captureSummary?: CaptureSummary;
       readonly timeoutMs?: number;
     }
   | {
@@ -138,7 +184,13 @@ export type LocalAiWorkerResponse =
       readonly requestId: string;
       readonly insight: SessionInsight;
       readonly fallbackUsed: boolean;
+      readonly durationMs?: number;
       readonly error?: string;
+    }
+  | {
+      readonly type: 'ask_result';
+      readonly requestId: string;
+      readonly result: LocalAiAskResult;
     }
   | {
       readonly type: 'dispose_result';
