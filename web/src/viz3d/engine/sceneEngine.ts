@@ -142,7 +142,6 @@ function acquireWebGL2Context(canvas: HTMLCanvasElement): WebGL2RenderingContext
  * post-processing, damped `OrbitControls`, animated camera presets, and deterministic
  * `dispose()` teardown. Returns a structured fallback when WebGL2 is unavailable.
  */
-//bsq:future-use gofastercloud/wasmshark#5
 export function createSceneEngine(options: SceneEngineOptions): SceneEngineResult {
   const { canvas } = options;
   const gl = acquireWebGL2Context(canvas);

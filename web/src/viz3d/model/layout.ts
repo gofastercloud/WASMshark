@@ -266,7 +266,6 @@ function updateHostAcc(
  * hosts into orbital ASN/subnet rings and connecting active flows with cubic
  * Bezier conduits.
  */
-//bsq:future-use gofastercloud/wasmshark#5
 export function buildConstellationLayout(
   packets: readonly VizPacketInput[],
   options: ConstellationLayoutOptions = {},
@@ -495,7 +494,6 @@ export function buildConstellationLayout(
  * - `Y`: protocol/port stratum
  * - `Z`: deterministic flow/ASN lane
  */
-//bsq:future-use gofastercloud/wasmshark#5
 export function buildWaterfallLayout(
   packets: readonly VizPacketInput[],
   options: WaterfallLayoutOptions = {},
@@ -585,7 +583,6 @@ export function buildWaterfallLayout(
 }
 
 /** Builds a {@link HoverTargetInfo} summary for a host, ring, conduit, or strata point. */
-//bsq:future-use gofastercloud/wasmshark#5
 export function buildHoverTargetInfo(
   entity:
     | { readonly kind: 'host'; readonly node: HostNode }

@@ -109,7 +109,6 @@ function createLabelTexture(title: string, subtitle: string): THREE.Texture {
  * rings, volumetric halos, crisp sprite labels, host nodes, curved Bezier flow
  * conduits, and instanced GPU particle streams.
  */
-//bsq:future-use gofastercloud/wasmshark#5
 export class ConstellationLayer implements SceneLayer {
   public readonly id = 'constellation' as const;
   public readonly root = new THREE.Group();

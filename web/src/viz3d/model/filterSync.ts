@@ -69,7 +69,6 @@ function buildFlowPredicate(
  * Converts a clicked 3D host, ASN ring, flow conduit, or strata point into
  * a Wireshark-style display-filter expression compatible with `web/src/filter/`.
  */
-//bsq:future-use gofastercloud/wasmshark#5
 export function selectionToFilterExpr(target: SelectionTarget): string {
   switch (target.kind) {
     case 'host':
@@ -178,7 +177,6 @@ export function computeSceneFilterMask(
  * Computes highlight/dim sets and opacity maps for all {@link StrataPoint}s
  * in a {@link WaterfallScene} given the active filtered packet indices.
  */
-//bsq:future-use gofastercloud/wasmshark#5
 export function computeWaterfallFilterMask(
   scene: WaterfallScene,
   filteredPacketIndices: ReadonlySet<number> | readonly number[],
@@ -217,7 +215,6 @@ export function computeWaterfallFilterMask(
  * Compiles a display-filter expression via `web/src/filter/` and computes
  * the resulting {@link SceneFilterMask} for the given packets and graph.
  */
-//bsq:future-use gofastercloud/wasmshark#5
 export function evaluateAndComputeSceneMask(
   graph: ConstellationGraph,
   packets: readonly VizPacketInput[],
