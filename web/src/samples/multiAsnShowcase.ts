@@ -176,11 +176,11 @@ function wrapTlsHandshake(msgType: number, body: Uint8Array): Uint8Array {
 function buildClientHello(
   legacyVersion: number,
   seed: number,
+  sessionId: Uint8Array,
   cipherSuites: readonly number[],
   extensions: readonly Uint8Array[],
 ): Uint8Array {
   const random = deterministicBytes(32, seed);
-  const sessionId = deterministicBytes(16, seed + 7);
   const csBytes = u16List(cipherSuites);
   const extBlock = concatBytes(extensions);
   return wrapTlsHandshake(
@@ -202,11 +202,11 @@ function buildClientHello(
 function buildServerHello(
   legacyVersion: number,
   seed: number,
+  sessionIdEcho: Uint8Array,
   cipherSuite: number,
   extensions: readonly Uint8Array[],
 ): Uint8Array {
   const random = deterministicBytes(32, seed);
-  const sessionIdEcho = deterministicBytes(16, seed - 7);
   const extBlock = concatBytes(extensions);
   return wrapTlsHandshake(
     TLS_HS_SERVER_HELLO,
@@ -358,11 +358,12 @@ export function createMultiAsnShowcasePackets(): SamplePacket[] {
   // 1. PQC X25519MLKEM768 TLS 1.3 handshake (AS13335 Cloudflare)
   {
     const cPort = 54100;
+    const sessionId = deterministicBytes(16, 0x18);
     let { clientSeq, serverSeq } = b.addTcpHandshake(ENDPOINTS.clientA, ENDPOINTS.cloudflare, cPort, 443, 10_000, 20_000);
     const ch = wrapTlsRecord(
       TLS_CONTENT_HANDSHAKE,
       TLS_VER_1_0,
-      buildClientHello(TLS_VER_1_2, 0x11, [CS_TLS_AES_128_GCM_SHA256, CS_TLS_AES_256_GCM_SHA384], [
+      buildClientHello(TLS_VER_1_2, 0x11, sessionId, [CS_TLS_AES_128_GCM_SHA256, CS_TLS_AES_256_GCM_SHA384], [
         buildSniExt('pqc.cloudflare.example'),
         buildGroupsExt([KEM_X25519_MLKEM768, GROUP_X25519, GROUP_SECP256R1]),
         buildSigAlgsExt([SIG_MLDSA65, SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256]),
@@ -377,7 +378,7 @@ export function createMultiAsnShowcasePackets(): SamplePacket[] {
     const sh = wrapTlsRecord(
       TLS_CONTENT_HANDSHAKE,
       TLS_VER_1_2,
-      buildServerHello(TLS_VER_1_2, 0x18, CS_TLS_AES_128_GCM_SHA256, [
+      buildServerHello(TLS_VER_1_2, 0x18, sessionId, CS_TLS_AES_128_GCM_SHA256, [
         buildServerVersionExt(TLS_VER_1_3),
         buildServerKeyShareExt(KEM_X25519_MLKEM768, deterministicBytes(64, 0x41)),
       ]),
@@ -399,7 +400,8 @@ export function createMultiAsnShowcasePackets(): SamplePacket[] {
   {
     const clientCid = deterministicBytes(8, 0x71);
     const serverCid = deterministicBytes(8, 0x81);
-    const quicCh = buildClientHello(TLS_VER_1_2, 0x21, [CS_TLS_AES_128_GCM_SHA256, CS_TLS_AES_256_GCM_SHA384], [
+    const sessionId = deterministicBytes(16, 0x28);
+    const quicCh = buildClientHello(TLS_VER_1_2, 0x21, sessionId, [CS_TLS_AES_128_GCM_SHA256, CS_TLS_AES_256_GCM_SHA384], [
       buildSniExt('quic.google.example'),
       buildGroupsExt([KEM_X25519_MLKEM768, GROUP_X25519]),
       buildAlpnExt(['h3']),
@@ -414,7 +416,7 @@ export function createMultiAsnShowcasePackets(): SamplePacket[] {
       buildQuicLongHeaderPacket('initial', serverCid, clientCid, quicCh, 1200),
     );
 
-    const quicSh = buildServerHello(TLS_VER_1_2, 0x28, CS_TLS_AES_128_GCM_SHA256, [
+    const quicSh = buildServerHello(TLS_VER_1_2, 0x28, sessionId, CS_TLS_AES_128_GCM_SHA256, [
       buildServerVersionExt(TLS_VER_1_3),
       buildServerKeyShareExt(KEM_X25519_MLKEM768, deterministicBytes(48, 0x85)),
     ]);
@@ -430,11 +432,12 @@ export function createMultiAsnShowcasePackets(): SamplePacket[] {
   // 3. Classical TLS 1.2 ECDHE with PQC offered (PQC_OFFERED_CLASSICAL_SELECTED, AS16509 AWS)
   {
     const cPort = 56100;
+    const sessionId = deterministicBytes(16, 0x38);
     let { clientSeq, serverSeq } = b.addTcpHandshake(ENDPOINTS.clientB, ENDPOINTS.aws, cPort, 443, 30_000, 40_000);
     const ch = wrapTlsRecord(
       TLS_CONTENT_HANDSHAKE,
       TLS_VER_1_0,
-      buildClientHello(TLS_VER_1_2, 0x31, [CS_TLS_AES_128_GCM_SHA256, CS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256], [
+      buildClientHello(TLS_VER_1_2, 0x31, sessionId, [CS_TLS_AES_128_GCM_SHA256, CS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256], [
         buildSniExt('api.aws.example'),
         buildGroupsExt([KEM_X25519_MLKEM768, GROUP_X25519, GROUP_SECP256R1]),
         buildSigAlgsExt([SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256]),
@@ -447,7 +450,7 @@ export function createMultiAsnShowcasePackets(): SamplePacket[] {
     const sh = wrapTlsRecord(
       TLS_CONTENT_HANDSHAKE,
       TLS_VER_1_2,
-      buildServerHello(TLS_VER_1_2, 0x38, CS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, []),
+      buildServerHello(TLS_VER_1_2, 0x38, deterministicBytes(16, 0x39), CS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, []),
     );
     b.pushTcp(ENDPOINTS.aws, ENDPOINTS.clientB, 443, cPort, serverSeq, clientSeq, TCP_FLAG_PSH | TCP_FLAG_ACK, sh);
     serverSeq += sh.length;
@@ -457,11 +460,12 @@ export function createMultiAsnShowcasePackets(): SamplePacket[] {
   // 4. Classical TLS 1.2 ECDHE without PQC offered (CLASSICAL_HNDL_EXPOSED, AS54113 Fastly)
   {
     const cPort = 56200;
+    const sessionId = deterministicBytes(16, 0x48);
     let { clientSeq, serverSeq } = b.addTcpHandshake(ENDPOINTS.clientB, ENDPOINTS.fastly, cPort, 443, 50_000, 60_000);
     const ch = wrapTlsRecord(
       TLS_CONTENT_HANDSHAKE,
       TLS_VER_1_0,
-      buildClientHello(TLS_VER_1_2, 0x41, [CS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256], [
+      buildClientHello(TLS_VER_1_2, 0x41, sessionId, [CS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256], [
         buildSniExt('cdn.fastly.example'),
         buildGroupsExt([GROUP_X25519, GROUP_SECP256R1]),
         buildSigAlgsExt([SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256]),
@@ -473,7 +477,7 @@ export function createMultiAsnShowcasePackets(): SamplePacket[] {
     const sh = wrapTlsRecord(
       TLS_CONTENT_HANDSHAKE,
       TLS_VER_1_2,
-      buildServerHello(TLS_VER_1_2, 0x48, CS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, []),
+      buildServerHello(TLS_VER_1_2, 0x48, deterministicBytes(16, 0x49), CS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, []),
     );
     b.pushTcp(ENDPOINTS.fastly, ENDPOINTS.clientB, 443, cPort, serverSeq, clientSeq, TCP_FLAG_PSH | TCP_FLAG_ACK, sh);
     serverSeq += sh.length;
@@ -490,11 +494,12 @@ export function createMultiAsnShowcasePackets(): SamplePacket[] {
   // 6. Weak TLS 1.0 RSA-KEX + TCP retransmission & RST burst (WEAK_OR_DEPRECATED, AS20940 Akamai)
   {
     const cPort = 57300;
+    const sessionId = deterministicBytes(16, 0x58);
     let { clientSeq, serverSeq } = b.addTcpHandshake(ENDPOINTS.clientA, ENDPOINTS.akamai, cPort, 443, 70_000, 80_000);
     const weakCh = wrapTlsRecord(
       TLS_CONTENT_HANDSHAKE,
       TLS_VER_1_0,
-      buildClientHello(TLS_VER_1_0, 0x51, [CS_TLS_RSA_WITH_AES_128_CBC_SHA], [buildSniExt('legacy.akamai.example')]),
+      buildClientHello(TLS_VER_1_0, 0x51, sessionId, [CS_TLS_RSA_WITH_AES_128_CBC_SHA], [buildSniExt('legacy.akamai.example')]),
     );
     b.pushTcp(ENDPOINTS.clientA, ENDPOINTS.akamai, cPort, 443, clientSeq, serverSeq, TCP_FLAG_PSH | TCP_FLAG_ACK, weakCh);
     b.pushTcp(ENDPOINTS.clientA, ENDPOINTS.akamai, cPort, 443, clientSeq, serverSeq, TCP_FLAG_PSH | TCP_FLAG_ACK, weakCh);
@@ -503,7 +508,7 @@ export function createMultiAsnShowcasePackets(): SamplePacket[] {
     const weakSh = wrapTlsRecord(
       TLS_CONTENT_HANDSHAKE,
       TLS_VER_1_0,
-      buildServerHello(TLS_VER_1_0, 0x58, CS_TLS_RSA_WITH_AES_128_CBC_SHA, []),
+      buildServerHello(TLS_VER_1_0, 0x58, deterministicBytes(16, 0x59), CS_TLS_RSA_WITH_AES_128_CBC_SHA, []),
     );
     b.pushTcp(ENDPOINTS.akamai, ENDPOINTS.clientA, 443, cPort, serverSeq, clientSeq, TCP_FLAG_PSH | TCP_FLAG_ACK, weakSh);
     serverSeq += weakSh.length;
