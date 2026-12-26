@@ -147,6 +147,56 @@ function renderFallbackSummary(
 }
 
 /**
+ * Finds the first descendant element (or `root` itself) matching `className`.
+ * Works with both real DOM elements and `MockElement`.
+ */
+export function findElementByClass(
+  root: HTMLElement,
+  className: string,
+): HTMLElement | null {
+  if (root.classList?.contains(className)) {
+    return root;
+  }
+  for (const child of Array.from(root.children ?? [])) {
+    const match = findElementByClass(child as HTMLElement, className);
+    if (match) {
+      return match;
+    }
+  }
+  return null;
+}
+
+/**
+ * Runs a DOM state update inside `document.startViewTransition()` when supported
+ * and reduced motion is not preferred, falling back to synchronous execution.
+ */
+export function runWithViewTransition(
+  doc: Document,
+  update: () => void,
+  reducedMotion = false,
+): void {
+  const prefersReduced =
+    reducedMotion ||
+    (typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  const vtDoc = doc as Document & {
+    startViewTransition?: (callback: () => void) => unknown;
+  };
+
+  if (!prefersReduced && typeof vtDoc.startViewTransition === 'function') {
+    try {
+      vtDoc.startViewTransition(update);
+      return;
+    } catch {
+      // Fallback to synchronous update when view transition cannot start.
+    }
+  }
+  update();
+}
+
+/**
  * Creates the 3D visualization viewport hosting {@link ControlsBarHandle},
  * {@link HoverHudHandle}, {@link ConstellationLayer}, {@link WaterfallLayer},
  * WebGL2 fallback summary, and bi-directional inspector filter sync.
@@ -292,17 +342,39 @@ export function createViz3dViewport(
 
   const applyMode = (nextMode: Viz3dMode): void => {
     if (disposed) return;
-    mode = nextMode;
-    root.dataset.mode = mode;
-    controlsBar.setMode(mode);
-    if (engine.status === 'ready') {
-      engine.setLayer(mode === 'constellation' ? constellationLayer : waterfallLayer);
-      engine.setColorMode(colorMode);
-      engine.applyFilterMask(activeMask);
-      if (mode === 'waterfall') {
-        frameWaterfallOverview();
+    const performModeSwitch = (): void => {
+      if (disposed) return;
+      mode = nextMode;
+      root.dataset.mode = mode;
+      controlsBar.setMode(mode);
+      if (engine.status === 'ready') {
+        engine.setLayer(mode === 'constellation' ? constellationLayer : waterfallLayer);
+        engine.setColorMode(colorMode);
+        engine.applyFilterMask(activeMask);
+        if (mode === 'waterfall') {
+          frameWaterfallOverview();
+        }
       }
+      for (const child of Array.from(controlsBar.root.children ?? [])) {
+        for (const btn of Array.from((child as HTMLElement).children ?? [])) {
+          const el = btn as HTMLElement;
+          if (
+            el.classList?.contains('viz3d-mode-btn') &&
+            el.dataset?.mode === mode &&
+            typeof el.focus === 'function'
+          ) {
+            el.focus();
+            return;
+          }
+        }
+      }
+    };
+
+    if (nextMode === mode) {
+      performModeSwitch();
+      return;
     }
+    runWithViewTransition(doc, performModeSwitch, reducedMotion);
   };
 
   const applyColorMode = (nextColorMode: ColorMode): void => {

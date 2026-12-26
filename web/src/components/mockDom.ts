@@ -56,6 +56,7 @@ export class MockElement {
 
   hidden = false;
   disabled = false;
+  open = false;
   tabIndex = -1;
   type = '';
   accept = '';
@@ -66,9 +67,18 @@ export class MockElement {
   selectionStart: number | null = null;
   files: File[] | null = null;
   parentNode: MockElement | null = null;
+  ownerDocument: { activeElement: MockElement | null } | null = null;
 
   constructor(tagName: string) {
     this.tagName = tagName.toUpperCase();
+  }
+
+  get id(): string {
+    return this.attributes.get('id') ?? '';
+  }
+
+  set id(val: string) {
+    this.attributes.set('id', val);
   }
 
   get className(): string {
@@ -144,6 +154,31 @@ export class MockElement {
     }
   }
 
+  focus(): void {
+    if (this.ownerDocument) {
+      this.ownerDocument.activeElement = this;
+    }
+    this.dispatchEvent({ type: 'focus', target: this });
+  }
+
+  blur(): void {
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = null;
+    }
+    this.dispatchEvent({ type: 'blur', target: this });
+  }
+
+  showModal(): void {
+    this.open = true;
+    this.setAttribute('open', '');
+  }
+
+  close(): void {
+    this.open = false;
+    this.attributes.delete('open');
+    this.dispatchEvent({ type: 'close', target: this });
+  }
+
   findAll(predicate: (el: MockElement) => boolean): MockElement[] {
     const out: MockElement[] = [];
     const walk = (node: MockElement): void => {
@@ -157,7 +192,35 @@ export class MockElement {
 
 /** Creates a minimal Document mock backed by {@link MockElement}. */
 export function createMockDoc(): Document {
-  return {
-    createElement: (tag: string) => new MockElement(tag),
-  } as unknown as Document;
+  const listeners = new Map<string, Set<Listener>>();
+  const docObj = {
+    activeElement: null as MockElement | null,
+    createElement: (tag: string) => {
+      const el = new MockElement(tag);
+      el.ownerDocument = docObj;
+      return el;
+    },
+    addEventListener: (type: string, listener: Listener) => {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(listener);
+    },
+    removeEventListener: (type: string, listener: Listener) => {
+      listeners.get(type)?.delete(listener);
+    },
+    dispatchEvent: (event: { type: string; [key: string]: unknown }) => {
+      const evt = {
+        preventDefault: () => {},
+        target: docObj.activeElement ?? docObj,
+        ...event,
+      };
+      for (const listener of listeners.get(event.type) ?? []) {
+        listener(evt);
+      }
+    },
+  };
+  return docObj as unknown as Document;
 }

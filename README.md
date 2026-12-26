@@ -19,6 +19,8 @@ WASMshark brings high-throughput network forensics directly to your browser—co
 ## Features
 
 - **L2–L7, TLS, QUIC, PQC & JA4 Dissection:** Bounds-checked Blood WASM32 parsers for libpcap (`.pcap`) and PCAPNG (`.pcapng`) captures covering Ethernet, IPv4/IPv6, TCP/UDP, DNS, HTTP, QUIC, TLS records/handshakes, PQC posture classification, and JA4 fingerprinting (`src/`).
+- **Cockpit Header, Popovers & View Transitions:** Live capture, packet count, and PQC/HNDL posture telemetry pills, native `[popover]` controls for `ASN Table` and `AI Settings`, an `Intake` view toggle, and `startViewTransition()` transitions (respecting `prefers-reduced-motion: reduce`) across intake, workspace, and 3D views (`web/src/App.ts`, `web/src/viz3d/ui/Viz3dViewport.ts`).
+- **Keyboard Shortcuts:** Fast workspace navigation with `/` (focus filter), `j`/`↓` and `k`/`↑` (step packets), `1`/`2` (switch 3D Constellation / Waterfall), `e`/`c` (expand / collapse dissection tree), `?` (shortcuts dialog), and `Esc` (close dialog).
 - **3D Constellation & Waterfall Views:** Interactive Three.js WebGL2 visualisations for exploring host/ASN topology (`3D Constellation`) and time-ordered packet/flow sequences (`3D Waterfall`) (`web/src/viz3d/`).
 - **Virtualised Packet Inspector:** High-frame-rate virtualised packet list with relative capture timestamps (`+0.000000s` from the first packet, with absolute timestamps on hover), hierarchical protocol tree, and hex/ASCII byte inspector (`web/src/components/inspector/`).
 - **Display Filter Bar:** Fast client-side expression filtering over protocol, IP, port, ASN, PQC posture, and packet metadata (`web/src/filter/`).

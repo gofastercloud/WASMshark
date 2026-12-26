@@ -36,6 +36,8 @@ import { createIntakeView, type IntakeViewHandle } from './intake/intakeView.ts'
 import type { VizPacketInput } from './viz3d/model/types.ts';
 import {
   createViz3dViewport,
+  findElementByClass,
+  runWithViewTransition,
   type Viz3dViewportHandle,
 } from './viz3d/ui/Viz3dViewport.ts';
 import type { WasmWorkerClient } from './worker/client.ts';
@@ -472,6 +474,97 @@ function toVizPacketInputs(
   });
 }
 
+const SHORTCUT_ENTRIES: ReadonlyArray<{
+  readonly keys: string;
+  readonly description: string;
+}> = [
+  { keys: '/', description: 'Focus display filter' },
+  { keys: 'j / ↓', description: 'Select next packet' },
+  { keys: 'k / ↑', description: 'Select previous packet' },
+  { keys: '1', description: '3D Constellation view' },
+  { keys: '2', description: 'Time-Strata Waterfall view' },
+  { keys: 'e', description: 'Expand dissection tree' },
+  { keys: 'c', description: 'Collapse dissection tree' },
+  { keys: '?', description: 'Toggle keyboard shortcuts' },
+  { keys: 'Esc', description: 'Close shortcuts dialog' },
+];
+
+function isEditableElement(target: unknown): boolean {
+  if (!target || typeof target !== 'object') {
+    return false;
+  }
+  const el = target as { tagName?: string; isContentEditable?: boolean };
+  if (el.isContentEditable === true) {
+    return true;
+  }
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function createTelemetryPill(
+  doc: Document,
+  label: string,
+  initialValue: string,
+  extraClass?: string,
+): { readonly pill: HTMLElement; readonly valueEl: HTMLElement } {
+  const pill = doc.createElement('span');
+  pill.className = extraClass
+    ? `telemetry-pill ${extraClass}`
+    : 'telemetry-pill';
+
+  const labelEl = doc.createElement('span');
+  labelEl.className = 'telemetry-label';
+  labelEl.textContent = label;
+
+  const valueEl = doc.createElement('span');
+  valueEl.className = 'telemetry-value';
+  valueEl.textContent = initialValue;
+
+  pill.append(labelEl, valueEl);
+  return { pill, valueEl };
+}
+
+function createShortcutsDialog(doc: Document): {
+  readonly dialog: HTMLDialogElement;
+  readonly closeBtn: HTMLButtonElement;
+} {
+  const dialog = doc.createElement('dialog') as HTMLDialogElement;
+  dialog.className = 'shortcuts-dialog';
+  dialog.setAttribute('aria-labelledby', 'shortcuts-dialog-title');
+
+  const headerRow = doc.createElement('div');
+  headerRow.className = 'cockpit-actions';
+
+  const title = doc.createElement('h2');
+  title.id = 'shortcuts-dialog-title';
+  title.className = 'app-title';
+  title.textContent = 'Keyboard Shortcuts';
+
+  const closeBtn = doc.createElement('button') as HTMLButtonElement;
+  closeBtn.type = 'button';
+  closeBtn.className = 'cockpit-action-btn shortcuts-close-btn';
+  closeBtn.setAttribute('aria-label', 'Close keyboard shortcuts');
+  closeBtn.textContent = 'Close';
+
+  headerRow.append(title, closeBtn);
+
+  const grid = doc.createElement('div');
+  grid.className = 'shortcuts-grid';
+  for (const entry of SHORTCUT_ENTRIES) {
+    const kbd = doc.createElement('kbd');
+    kbd.className = 'shortcuts-kbd';
+    kbd.textContent = entry.keys;
+
+    const desc = doc.createElement('span');
+    desc.textContent = entry.description;
+
+    grid.append(kbd, desc);
+  }
+
+  dialog.append(headerRow, grid);
+  return { dialog, closeBtn };
+}
+
 /**
  * Wires PqcPostureBar, AsnImportControl, FilterBar, PacketTable, DissectionTree,
  * HexViewer, SessionStreamFollower, and optional Capture Intake into a single
@@ -490,6 +583,9 @@ export function createApp(
     packets: [],
     streams: [],
   };
+  let captureFilename =
+    dataset.packets.length > 0 ? 'Active Capture' : 'No capture';
+  let isIntakeVisible = Boolean(options.client) && dataset.packets.length === 0;
   let streamById = new Map<string, SessionStreamData>(
     dataset.streams.map((s) => [s.sessionId, s]),
   );
@@ -500,9 +596,10 @@ export function createApp(
 
   const root = doc.createElement('main');
   root.className = 'app-shell workspace-shell';
+  root.dataset.view = isIntakeVisible ? 'intake' : 'workspace';
 
   const header = doc.createElement('header');
-  header.className = 'app-header workspace-header';
+  header.className = 'app-header workspace-header cockpit-header';
 
   const brand = doc.createElement('div');
   brand.className = 'workspace-brand';
@@ -523,25 +620,78 @@ export function createApp(
 
   const subtitle = doc.createElement('p');
   subtitle.className = 'app-subtitle';
-  subtitle.textContent =
-    'Offline packet & PQC TLS inspector — 100% client-side WASM.';
+  subtitle.textContent = 'Offline packet & PQC TLS inspector';
 
   brandText.append(heading, subtitle);
   brand.append(logo, brandText);
 
-  const asnHost = doc.createElement('div');
-  asnHost.className = 'workspace-asn-host';
+  const telemetryPills = doc.createElement('div');
+  telemetryPills.className = 'telemetry-pills';
+  const filePill = createTelemetryPill(
+    doc,
+    'Capture',
+    captureFilename,
+    'telemetry-pill--live',
+  );
+  const packetPill = createTelemetryPill(
+    doc,
+    'Packets',
+    String(dataset.packets.length),
+  );
+  const posturePill = createTelemetryPill(doc, 'Posture', '0 TLS');
+  telemetryPills.append(filePill.pill, packetPill.pill, posturePill.pill);
 
-  header.append(brand, asnHost);
+  const asnHost = doc.createElement('div');
+  asnHost.id = 'cockpit-asn-popover';
+  asnHost.className = 'workspace-asn-host cockpit-popover';
+  asnHost.setAttribute('popover', '');
+
+  const aiControlsHost = doc.createElement('div');
+  aiControlsHost.id = 'cockpit-ai-popover';
+  aiControlsHost.className = 'workspace-ai-host cockpit-popover';
+  aiControlsHost.setAttribute('popover', '');
+
+  const cockpitActions = doc.createElement('div');
+  cockpitActions.className = 'cockpit-actions';
+
+  const intakeToggleBtn = doc.createElement('button') as HTMLButtonElement;
+  intakeToggleBtn.type = 'button';
+  intakeToggleBtn.className = 'cockpit-action-btn cockpit-intake-btn';
+  intakeToggleBtn.textContent = 'Intake';
+  intakeToggleBtn.setAttribute('aria-expanded', String(isIntakeVisible));
+  intakeToggleBtn.hidden = !options.client;
+
+  const asnPopoverBtn = doc.createElement('button') as HTMLButtonElement;
+  asnPopoverBtn.type = 'button';
+  asnPopoverBtn.className = 'cockpit-action-btn cockpit-asn-btn';
+  asnPopoverBtn.textContent = 'ASN Table';
+  asnPopoverBtn.setAttribute('popovertarget', asnHost.id);
+
+  const aiPopoverBtn = doc.createElement('button') as HTMLButtonElement;
+  aiPopoverBtn.type = 'button';
+  aiPopoverBtn.className = 'cockpit-action-btn cockpit-ai-btn';
+  aiPopoverBtn.textContent = 'AI Settings';
+  aiPopoverBtn.setAttribute('popovertarget', aiControlsHost.id);
+
+  const shortcutsBtn = doc.createElement('button') as HTMLButtonElement;
+  shortcutsBtn.type = 'button';
+  shortcutsBtn.className = 'cockpit-action-btn cockpit-shortcuts-btn';
+  shortcutsBtn.textContent = '?';
+  shortcutsBtn.setAttribute('aria-label', 'Keyboard shortcuts');
+
+  cockpitActions.append(
+    intakeToggleBtn,
+    asnPopoverBtn,
+    aiPopoverBtn,
+    shortcutsBtn,
+  );
+  header.append(brand, telemetryPills, cockpitActions);
 
   const intakeHost = doc.createElement('div');
   intakeHost.className = 'workspace-intake-host';
 
   const postureHost = doc.createElement('div');
   postureHost.className = 'workspace-posture-host';
-
-  const aiControlsHost = doc.createElement('div');
-  aiControlsHost.className = 'workspace-ai-host';
 
   const viz3dHost = doc.createElement('div');
   viz3dHost.className = 'workspace-viz3d-host';
@@ -567,18 +717,97 @@ export function createApp(
   const insightHost = doc.createElement('div');
   insightHost.className = 'workspace-insight-host';
 
+  const { dialog: shortcutsDialog, closeBtn: closeShortcutsBtn } =
+    createShortcutsDialog(doc);
+
   detailGrid.append(treeHost, hexHost, streamHost, insightHost);
   root.append(
     header,
     intakeHost,
     postureHost,
-    aiControlsHost,
     viz3dHost,
     filterHost,
     tableHost,
     detailGrid,
+    asnHost,
+    aiControlsHost,
+    shortcutsDialog,
   );
   container.replaceChildren(root);
+
+  const workspaceHosts: readonly HTMLElement[] = [
+    postureHost,
+    viz3dHost,
+    filterHost,
+    tableHost,
+    detailGrid,
+  ];
+
+  const syncWorkspaceVisibility = (
+    showIntake: boolean,
+    focusTarget: boolean,
+  ): void => {
+    isIntakeVisible = showIntake && Boolean(options.client);
+    intakeHost.hidden = !isIntakeVisible;
+    for (const host of workspaceHosts) {
+      host.hidden = isIntakeVisible;
+    }
+    root.dataset.view = isIntakeVisible ? 'intake' : 'workspace';
+    intakeToggleBtn.setAttribute('aria-expanded', String(isIntakeVisible));
+
+    if (!focusTarget) {
+      return;
+    }
+    if (isIntakeVisible) {
+      const dropZone = findElementByClass(intakeHost, 'drop-zone');
+      if (dropZone && typeof dropZone.focus === 'function') {
+        dropZone.focus();
+      } else if (typeof intakeToggleBtn.focus === 'function') {
+        intakeToggleBtn.focus();
+      }
+      return;
+    }
+    const filterInput = findElementByClass(filterHost, 'filter-input');
+    if (filterInput && typeof filterInput.focus === 'function') {
+      filterInput.focus();
+    } else if (typeof root.focus === 'function') {
+      root.focus();
+    }
+  };
+
+  const setIntakeVisible = (showIntake: boolean): void => {
+    if (disposed || !options.client) {
+      return;
+    }
+    runWithViewTransition(doc, () => {
+      if (!disposed) {
+        syncWorkspaceVisibility(showIntake, true);
+      }
+    });
+  };
+
+  const updateTelemetry = (): void => {
+    filePill.valueEl.textContent = captureFilename;
+    packetPill.valueEl.textContent =
+      filteredPackets.length === dataset.packets.length
+        ? String(dataset.packets.length)
+        : `${filteredPackets.length}/${dataset.packets.length}`;
+
+    const summary = postureBar.getSummary();
+    if (summary.totalSessions === 0) {
+      posturePill.valueEl.textContent = '0 TLS';
+      posturePill.pill.className = 'telemetry-pill';
+    } else {
+      posturePill.valueEl.textContent = `${summary.pqcProtectedCount} PQC / ${summary.classicalExposedCount} HNDL`;
+      if (summary.classicalExposedCount > 0 && summary.pqcProtectedCount === 0) {
+        posturePill.pill.className = 'telemetry-pill telemetry-pill--alert';
+      } else if (summary.pqcProtectedCount > 0) {
+        posturePill.pill.className = 'telemetry-pill telemetry-pill--pqc';
+      } else {
+        posturePill.pill.className = 'telemetry-pill';
+      }
+    }
+  };
 
   const selectPacket = (index: number | null): void => {
     if (disposed) {
@@ -649,6 +878,7 @@ export function createApp(
     packetTable.setRows(annotatedRows);
     postureBar.setSessions(extractPostureSessions(filteredPackets, streamById));
     viz3dViewport.applyDisplayFilter(activeFilterExpr);
+    updateTelemetry();
 
     if (
       selectedPacketIndex !== null &&
@@ -769,31 +999,15 @@ export function createApp(
   });
 
   let intakeView: IntakeViewHandle | null = null;
-  if (options.client) {
-    const hasDissect = typeof options.client.dissectCapture === 'function';
-    intakeView = createIntakeView(intakeHost, {
-      client: options.client,
-      doc,
-      ...(hasDissect
-        ? {
-            onDissected: (result) => {
-              setDataset(buildDatasetFromDissectedCapture(result));
-            },
-          }
-        : {
-            onParsed: (result) => {
-              setDataset(buildDatasetFromCaptureIndex(result));
-            },
-          }),
-    });
-  } else {
-    intakeHost.hidden = true;
-  }
-
-  const setDataset = (nextDataset: WorkspaceDataset): void => {
+  const applyDataset = (
+    nextDataset: WorkspaceDataset,
+    filename?: string,
+  ): void => {
     if (disposed) {
       return;
     }
+    captureFilename =
+      filename ?? (nextDataset.packets.length > 0 ? 'Active Capture' : 'No capture');
     dataset = nextDataset;
     streamById = new Map(dataset.streams.map((s) => [s.sessionId, s]));
     packetsBySessionId = buildPacketsBySessionMap(dataset.packets);
@@ -808,8 +1022,164 @@ export function createApp(
     selectPacket(null);
     viz3dViewport.setPackets(toVizPacketInputs(dataset.packets, asnResolver));
     recomputeView();
+    if (isIntakeVisible && nextDataset.packets.length > 0) {
+      setIntakeVisible(false);
+    }
   };
 
+  if (options.client) {
+    const hasDissect = typeof options.client.dissectCapture === 'function';
+    intakeView = createIntakeView(intakeHost, {
+      client: options.client,
+      doc,
+      ...(hasDissect
+        ? {
+            onDissected: (result, meta) => {
+              applyDataset(buildDatasetFromDissectedCapture(result), meta.filename);
+            },
+          }
+        : {
+            onParsed: (result, meta) => {
+              applyDataset(buildDatasetFromCaptureIndex(result), meta.filename);
+            },
+          }),
+    });
+  }
+
+  const setDataset = (nextDataset: WorkspaceDataset): void => {
+    applyDataset(nextDataset);
+  };
+
+  const toggleShortcutsDialog = (): void => {
+    if (disposed) {
+      return;
+    }
+    if (shortcutsDialog.open) {
+      shortcutsDialog.close();
+    } else if (typeof shortcutsDialog.showModal === 'function') {
+      shortcutsDialog.showModal();
+    } else {
+      shortcutsDialog.setAttribute('open', '');
+    }
+  };
+
+  const stepPacket = (delta: 1 | -1): void => {
+    if (filteredPackets.length === 0) {
+      return;
+    }
+    const currentPos =
+      selectedPacketIndex === null
+        ? -1
+        : filteredPackets.findIndex((p) => p.row.index === selectedPacketIndex);
+    const nextPos =
+      currentPos < 0
+        ? 0
+        : Math.max(0, Math.min(filteredPackets.length - 1, currentPos + delta));
+    const target = filteredPackets[nextPos];
+    if (target) {
+      selectPacket(target.row.index);
+      packetTable.scrollToIndex(nextPos);
+    }
+  };
+
+  const handleKeyDown = (event: KeyboardEvent): void => {
+    if (disposed || event.ctrlKey || event.metaKey || event.altKey) {
+      return;
+    }
+    if (
+      isEditableElement((doc as { activeElement?: unknown }).activeElement) ||
+      isEditableElement(event.target)
+    ) {
+      return;
+    }
+    if (shortcutsDialog.open) {
+      if (event.key === '?' || event.key === 'Escape') {
+        event.preventDefault?.();
+        shortcutsDialog.close();
+      }
+      return;
+    }
+
+    switch (event.key) {
+      case '/': {
+        event.preventDefault?.();
+        const filterInput = findElementByClass(filterHost, 'filter-input');
+        filterInput?.focus?.();
+        break;
+      }
+      case 'j':
+      case 'ArrowDown':
+        event.preventDefault?.();
+        stepPacket(1);
+        break;
+      case 'k':
+      case 'ArrowUp':
+        event.preventDefault?.();
+        stepPacket(-1);
+        break;
+      case '1':
+        viz3dViewport.setMode('constellation');
+        break;
+      case '2':
+        viz3dViewport.setMode('waterfall');
+        break;
+      case 'e':
+        dissectionTree.expandAll();
+        break;
+      case 'c':
+        dissectionTree.collapseAll();
+        break;
+      case '?':
+        event.preventDefault?.();
+        toggleShortcutsDialog();
+        break;
+    }
+  };
+
+  const onIntakeToggle = (): void => {
+    setIntakeVisible(!isIntakeVisible);
+  };
+
+  const onShortcutsBtnClick = (): void => {
+    toggleShortcutsDialog();
+  };
+
+  const onCloseShortcuts = (): void => {
+    shortcutsDialog.close();
+  };
+
+  const onDialogBackdropClick = (event: Event): void => {
+    if (event.target !== shortcutsDialog) {
+      return;
+    }
+    const mouseEvt = event as MouseEvent;
+    if (
+      typeof shortcutsDialog.getBoundingClientRect === 'function' &&
+      typeof mouseEvt.clientX === 'number' &&
+      typeof mouseEvt.clientY === 'number'
+    ) {
+      const rect = shortcutsDialog.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const inside =
+          mouseEvt.clientX >= rect.left &&
+          mouseEvt.clientX <= rect.right &&
+          mouseEvt.clientY >= rect.top &&
+          mouseEvt.clientY <= rect.bottom;
+        if (inside) {
+          return;
+        }
+      }
+    }
+    shortcutsDialog.close();
+  };
+
+  intakeToggleBtn.addEventListener('click', onIntakeToggle);
+  shortcutsBtn.addEventListener('click', onShortcutsBtnClick);
+  closeShortcutsBtn.addEventListener('click', onCloseShortcuts);
+  shortcutsDialog.addEventListener('click', onDialogBackdropClick);
+  doc.addEventListener?.('keydown', handleKeyDown);
+
+  syncWorkspaceVisibility(isIntakeVisible, false);
   recomputeView();
 
   return {
@@ -830,6 +1200,11 @@ export function createApp(
         return;
       }
       disposed = true;
+      doc.removeEventListener?.('keydown', handleKeyDown);
+      intakeToggleBtn.removeEventListener('click', onIntakeToggle);
+      shortcutsBtn.removeEventListener('click', onShortcutsBtnClick);
+      closeShortcutsBtn.removeEventListener('click', onCloseShortcuts);
+      shortcutsDialog.removeEventListener('click', onDialogBackdropClick);
       intakeView?.dispose();
       aiControls.dispose();
       insightPanel.dispose();
