@@ -1,0 +1,313 @@
+namespace wasmshark.dissect.l2l3
+
+/// Maximum number of IPv6 extension headers traversed per packet.
+pub const MAX_IPV6_EXT_HEADERS: u8 = 16
+
+/// Common IP protocol / next-header numbers.
+pub const IP_PROTO_HOPOPT: u8 = 0
+pub const IP_PROTO_ICMP: u8 = 1
+pub const IP_PROTO_TCP: u8 = 6
+pub const IP_PROTO_UDP: u8 = 17
+pub const IP_PROTO_ROUTING: u8 = 43
+pub const IP_PROTO_FRAGMENT: u8 = 44
+pub const IP_PROTO_ESP: u8 = 50
+pub const IP_PROTO_AH: u8 = 51
+pub const IP_PROTO_ICMPV6: u8 = 58
+pub const IP_PROTO_NONE: u8 = 59
+pub const IP_PROTO_DSTOPTS: u8 = 60
+pub const IP_PROTO_MOBILITY: u8 = 135
+pub const IP_PROTO_HIP: u8 = 139
+pub const IP_PROTO_SHIM6: u8 = 140
+
+/// Structured errors returned by L3 network-layer dissectors.
+@derive(Copy, Eq, Show)
+pub enum NetworkError {
+    Truncated { needed: u64, available: u64 }
+    InvalidVersion { expected: u8, actual: u8 }
+    InvalidIhl { ihl: u8 }
+    InvalidTotalLength { total_len: u16, header_len: u64 }
+    InvalidArpAddressLen { hlen: u8, plen: u8 }
+    Ipv6ExtHeaderLimitExceeded
+    MalformedHeader
+}
+
+/// 4-byte IPv4 address.
+@derive(Copy, Eq, Show)
+pub struct Ipv4Addr {
+    pub b0: u8,
+    pub b1: u8,
+    pub b2: u8,
+    pub b3: u8,
+}
+
+/// 16-byte IPv6 address stored as two big-endian 64-bit halves.
+@derive(Copy, Eq, Show)
+pub struct Ipv6Addr {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+/// Parsed ARP packet (Ethernet + IPv4).
+@derive(Copy, Eq, Show)
+pub struct ArpPacket {
+    pub htype: u16,
+    pub ptype: u16,
+    pub hlen: u8,
+    pub plen: u8,
+    pub opcode: u16,
+    pub sender_mac: MacAddr,
+    pub sender_ip: Ipv4Addr,
+    pub target_mac: MacAddr,
+    pub target_ip: Ipv4Addr,
+}
+
+/// Parsed IPv4 header and bounded L4 payload slice.
+@derive(Copy)
+pub struct Ipv4Packet {
+    pub version: u8,
+    pub ihl: u8,
+    pub header_len: u64,
+    pub dscp: u8,
+    pub ecn: u8,
+    pub total_len: u16,
+    pub identification: u16,
+    pub flags: u8,
+    pub dont_fragment: bool,
+    pub more_fragments: bool,
+    pub fragment_offset: u16,
+    pub ttl: u8,
+    pub protocol: u8,
+    pub checksum: u16,
+    pub src_ip: Ipv4Addr,
+    pub dst_ip: Ipv4Addr,
+    pub truncated: bool,
+    pub payload: [u8],
+}
+
+/// Parsed IPv6 header, extension-chain summary, and bounded L4 payload slice.
+@derive(Copy)
+pub struct Ipv6Packet {
+    pub version: u8,
+    pub traffic_class: u8,
+    pub flow_label: u32,
+    pub payload_len: u16,
+    pub next_header: u8,
+    pub hop_limit: u8,
+    pub src_ip: Ipv6Addr,
+    pub dst_ip: Ipv6Addr,
+    pub ext_header_count: u8,
+    pub upper_protocol: u8,
+    pub truncated: bool,
+    pub payload: [u8],
+}
+
+priv fn net_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> NetworkError {
+    match err {
+        .Truncated { needed, available } => .Truncated { needed, available },
+        .Overflow => .MalformedHeader,
+        .InvalidOffset => .MalformedHeader,
+        .Malformed => .MalformedHeader,
+    }
+}
+
+priv fn read_mac_net(mut r: wasmshark.dissect.cursor.ByteReader) -> MacAddr fails { NetworkError } {
+    let b0 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let b1 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let b2 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let b3 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let b4 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let b5 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    MacAddr { b0, b1, b2, b3, b4, b5 }
+}
+
+priv fn read_ipv4_addr(mut r: wasmshark.dissect.cursor.ByteReader) -> Ipv4Addr fails { NetworkError } {
+    let b0 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let b1 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let b2 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let b3 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    Ipv4Addr { b0, b1, b2, b3 }
+}
+
+priv fn read_ipv6_addr(mut r: wasmshark.dissect.cursor.ByteReader) -> Ipv6Addr fails { NetworkError } {
+    let hi = r.read_u64_be() catch { e => fail net_from_cursor_err(e) }
+    let lo = r.read_u64_be() catch { e => fail net_from_cursor_err(e) }
+    Ipv6Addr { hi, lo }
+}
+
+/// Dissects an ARP packet with strict hardware/protocol address length validation (6 and 4).
+pub fn parse_arp(data: [u8]) -> ArpPacket fails { NetworkError } {
+    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let htype = r.read_u16_be() catch { e => fail net_from_cursor_err(e) }
+    let ptype = r.read_u16_be() catch { e => fail net_from_cursor_err(e) }
+    let hlen = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let plen = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let opcode = r.read_u16_be() catch { e => fail net_from_cursor_err(e) }
+
+    if hlen != 6 || plen != 4 {
+        fail .InvalidArpAddressLen { hlen, plen }
+    }
+
+    let sender_mac = read_mac_net(mut r)?
+    let sender_ip = read_ipv4_addr(mut r)?
+    let target_mac = read_mac_net(mut r)?
+    let target_ip = read_ipv4_addr(mut r)?
+
+    ArpPacket {
+        htype,
+        ptype,
+        hlen,
+        plen,
+        opcode,
+        sender_mac,
+        sender_ip,
+        target_mac,
+        target_ip,
+    }
+}
+
+/// Dissects an IPv4 packet, validating version/IHL and clamping total length to captured bytes.
+pub fn parse_ipv4(data: [u8]) -> Ipv4Packet fails { NetworkError } {
+    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let ver_ihl = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let version = (ver_ihl >> 4) & 0x0F
+    if version != 4 {
+        fail .InvalidVersion { expected: 4, actual: version }
+    }
+    let ihl = ver_ihl & 0x0F
+    if ihl < 5 {
+        fail .InvalidIhl { ihl }
+    }
+    let header_len: u64 = ihl.to_u64() * 4
+
+    let tos = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let dscp = (tos >> 2) & 0x3F
+    let ecn = tos & 0x03
+
+    let total_len = r.read_u16_be() catch { e => fail net_from_cursor_err(e) }
+    if total_len.to_u64() < header_len {
+        fail .InvalidTotalLength { total_len, header_len }
+    }
+
+    let identification = r.read_u16_be() catch { e => fail net_from_cursor_err(e) }
+    let flags_frag = r.read_u16_be() catch { e => fail net_from_cursor_err(e) }
+    let flags = ((flags_frag >> 13) & 0x07).to_u8()
+    let dont_fragment = (flags & 0x02) != 0
+    let more_fragments = (flags & 0x01) != 0
+    let fragment_offset = flags_frag & 0x1FFF
+
+    let ttl = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let protocol = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let checksum = r.read_u16_be() catch { e => fail net_from_cursor_err(e) }
+    let src_ip = read_ipv4_addr(mut r)?
+    let dst_ip = read_ipv4_addr(mut r)?
+
+    let options_len = header_len - 20
+    if options_len > 0 {
+        r.skip(options_len) catch { e => fail net_from_cursor_err(e) }
+    }
+
+    let avail = r.remaining()
+    let wire_payload_len = total_len.to_u64() - header_len
+    let truncated = wire_payload_len > avail
+    let clamped_payload_len = if truncated { avail } else { wire_payload_len }
+    let payload_start = r.pos()
+    let payload_end = payload_start + clamped_payload_len
+    let payload = data[payload_start..payload_end]
+
+    Ipv4Packet {
+        version,
+        ihl,
+        header_len,
+        dscp,
+        ecn,
+        total_len,
+        identification,
+        flags,
+        dont_fragment,
+        more_fragments,
+        fragment_offset,
+        ttl,
+        protocol,
+        checksum,
+        src_ip,
+        dst_ip,
+        truncated,
+        payload,
+    }
+}
+
+priv fn is_ipv6_ext_header(proto: u8) -> bool {
+    proto == IP_PROTO_HOPOPT ||
+        proto == IP_PROTO_ROUTING ||
+        proto == IP_PROTO_FRAGMENT ||
+        proto == IP_PROTO_AH ||
+        proto == IP_PROTO_DSTOPTS ||
+        proto == IP_PROTO_MOBILITY ||
+        proto == IP_PROTO_HIP ||
+        proto == IP_PROTO_SHIM6
+}
+
+/// Dissects an IPv6 packet and traverses up to `MAX_IPV6_EXT_HEADERS` extension headers.
+pub fn parse_ipv6(data: [u8]) -> Ipv6Packet fails { NetworkError } {
+    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let ver_tc_fl = r.read_u32_be() catch { e => fail net_from_cursor_err(e) }
+    let version = ((ver_tc_fl >> 28) & 0x0F).to_u8()
+    if version != 6 {
+        fail .InvalidVersion { expected: 6, actual: version }
+    }
+    let traffic_class = ((ver_tc_fl >> 20) & 0xFF).to_u8()
+    let flow_label = ver_tc_fl & 0x000F_FFFF
+
+    let payload_len = r.read_u16_be() catch { e => fail net_from_cursor_err(e) }
+    let next_header = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let hop_limit = r.read_u8() catch { e => fail net_from_cursor_err(e) }
+    let src_ip = read_ipv6_addr(mut r)?
+    let dst_ip = read_ipv6_addr(mut r)?
+
+    let avail = r.remaining()
+    let truncated = payload_len.to_u64() > avail
+    let sub = r.sub_reader_clamped(payload_len.to_u64())
+
+    let cur_proto: u8 = next_header
+    let ext_count: u8 = 0
+
+    while is_ipv6_ext_header(cur_proto) {
+        if ext_count >= MAX_IPV6_EXT_HEADERS {
+            fail .Ipv6ExtHeaderLimitExceeded
+        }
+        let next_hdr = sub.read_u8() catch { e => fail net_from_cursor_err(e) }
+        if cur_proto == IP_PROTO_FRAGMENT {
+            sub.skip(7) catch { e => fail net_from_cursor_err(e) }
+        } else if cur_proto == IP_PROTO_AH {
+            let ah_len_words = sub.read_u8() catch { e => fail net_from_cursor_err(e) }
+            // RFC 4302: AH length is (Payload Len + 2) * 4 bytes; 2 bytes already consumed.
+            let skip_bytes = ah_len_words.to_u64() * 4 + 6
+            sub.skip(skip_bytes) catch { e => fail net_from_cursor_err(e) }
+        } else {
+            let ext_len = sub.read_u8() catch { e => fail net_from_cursor_err(e) }
+            // Standard IPv6 extension header length is (Hdr Ext Len + 1) * 8 bytes; 2 bytes consumed.
+            let skip_bytes = ext_len.to_u64() * 8 + 6
+            sub.skip(skip_bytes) catch { e => fail net_from_cursor_err(e) }
+        }
+        cur_proto = next_hdr
+        ext_count += 1
+    }
+
+    let payload_start = 40 + sub.pos()
+    let payload_end = 40 + sub.pos() + sub.remaining()
+
+    Ipv6Packet {
+        version,
+        traffic_class,
+        flow_label,
+        payload_len,
+        next_header,
+        hop_limit,
+        src_ip,
+        dst_ip,
+        ext_header_count: ext_count,
+        upper_protocol: cur_proto,
+        truncated,
+        payload: data[payload_start..payload_end],
+    }
+}

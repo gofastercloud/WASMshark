@@ -1,0 +1,177 @@
+namespace wasmshark.dissect.cursor
+
+/// Structured errors returned by the zero-panic binary reader.
+@derive(Copy, Eq, Show)
+pub enum CursorError {
+    Truncated { needed: u64, available: u64 }
+    Overflow
+    InvalidOffset
+    Malformed
+}
+
+/// Zero-allocation, bounds-checked binary read cursor over a borrowed byte slice.
+///
+/// Never performs unchecked `[i]` indexing; all reads and sub-slice operations
+/// validate remaining bounds before advancing.
+@derive(Copy)
+pub struct ByteReader {
+    priv inner: std.bytes.Reader,
+}
+
+/// Creates a new `ByteReader` positioned at the start of `bytes`.
+pub fn ByteReader.new(bytes: [u8]) -> ByteReader {
+    ByteReader { inner: std.bytes.Reader.new(bytes) }
+}
+
+/// Returns the current byte offset from the start of the underlying slice.
+pub fn ByteReader.pos(r: ByteReader) -> u64 {
+    r.inner.pos()
+}
+
+/// Returns the number of unread bytes remaining.
+pub fn ByteReader.remaining(r: ByteReader) -> u64 {
+    r.inner.remaining()
+}
+
+/// Returns `true` when no unread bytes remain.
+pub fn ByteReader.is_empty(r: ByteReader) -> bool {
+    r.inner.is_empty()
+}
+
+/// Returns the unread tail as a borrowed byte slice without advancing.
+pub fn ByteReader.remaining_slice(r: ByteReader) -> [u8] {
+    r.inner.view_of()
+}
+
+/// Peeks the next byte without advancing, failing with `Truncated` at EOF.
+pub fn ByteReader.peek_u8(r: ByteReader) -> u8 fails { CursorError } {
+    let .Some(v) = r.inner.peek_u8() else {
+        fail .Truncated { needed: 1, available: 0 }
+    }
+    v
+}
+
+/// Reads an unsigned 8-bit integer and advances by 1 byte.
+pub fn ByteReader.read_u8(mut r: ByteReader) -> u8 fails { CursorError } {
+    let avail = r.inner.remaining()
+    let .Some(v) = r.inner.u8() else {
+        fail .Truncated { needed: 1, available: avail }
+    }
+    v
+}
+
+/// Reads a big-endian `u16` and advances by 2 bytes.
+pub fn ByteReader.read_u16_be(mut r: ByteReader) -> u16 fails { CursorError } {
+    let avail = r.inner.remaining()
+    let .Some(v) = r.inner.u16_be() else {
+        fail .Truncated { needed: 2, available: avail }
+    }
+    v
+}
+
+/// Reads a little-endian `u16` and advances by 2 bytes.
+pub fn ByteReader.read_u16_le(mut r: ByteReader) -> u16 fails { CursorError } {
+    let avail = r.inner.remaining()
+    let .Some(v) = r.inner.u16_le() else {
+        fail .Truncated { needed: 2, available: avail }
+    }
+    v
+}
+
+/// Reads a big-endian `u32` and advances by 4 bytes.
+pub fn ByteReader.read_u32_be(mut r: ByteReader) -> u32 fails { CursorError } {
+    let avail = r.inner.remaining()
+    let .Some(v) = r.inner.u32_be() else {
+        fail .Truncated { needed: 4, available: avail }
+    }
+    v
+}
+
+/// Reads a little-endian `u32` and advances by 4 bytes.
+pub fn ByteReader.read_u32_le(mut r: ByteReader) -> u32 fails { CursorError } {
+    let avail = r.inner.remaining()
+    let .Some(v) = r.inner.u32_le() else {
+        fail .Truncated { needed: 4, available: avail }
+    }
+    v
+}
+
+/// Reads a big-endian `u64` and advances by 8 bytes.
+pub fn ByteReader.read_u64_be(mut r: ByteReader) -> u64 fails { CursorError } {
+    let avail = r.inner.remaining()
+    let .Some(v) = r.inner.u64_be() else {
+        fail .Truncated { needed: 8, available: avail }
+    }
+    v
+}
+
+/// Reads a little-endian `u64` and advances by 8 bytes.
+pub fn ByteReader.read_u64_le(mut r: ByteReader) -> u64 fails { CursorError } {
+    let avail = r.inner.remaining()
+    let .Some(v) = r.inner.u64_le() else {
+        fail .Truncated { needed: 8, available: avail }
+    }
+    v
+}
+
+/// Extracts a bounded sub-slice of `len` bytes and advances by `len`.
+pub fn ByteReader.read_bytes(mut r: ByteReader, len: u64) -> [u8] fails { CursorError } {
+    let avail = r.inner.remaining()
+    if len > avail {
+        fail .Truncated { needed: len, available: avail }
+    }
+    let .Some(slice) = r.inner.take(len) else {
+        fail .Truncated { needed: len, available: avail }
+    }
+    slice
+}
+
+/// Advances the cursor by `len` bytes without returning a slice.
+pub fn ByteReader.skip(mut r: ByteReader, len: u64) -> () fails { CursorError } {
+    let avail = r.inner.remaining()
+    if len > avail {
+        fail .Truncated { needed: len, available: avail }
+    }
+    let .Some(_) = r.inner.skip(len) else {
+        fail .Truncated { needed: len, available: avail }
+    }
+}
+
+/// Seeks to absolute offset `at` within the underlying slice.
+pub fn ByteReader.seek(mut r: ByteReader, at: u64) -> () fails { CursorError } {
+    let .Some(_) = r.inner.seek(at) else {
+        fail .InvalidOffset
+    }
+}
+
+/// Reads `len` bytes and returns a bounded `ByteReader` over that sub-slice.
+pub fn ByteReader.sub_reader(mut r: ByteReader, len: u64) -> ByteReader fails { CursorError } {
+    let slice = r.read_bytes(len)?
+    ByteReader.new(slice)
+}
+
+/// Consumes up to `len` bytes (clamped to `remaining()`) and returns a bounded `ByteReader`.
+pub fn ByteReader.sub_reader_clamped(mut r: ByteReader, len: u64) -> ByteReader {
+    let avail = r.inner.remaining()
+    let take_len = if len < avail { len } else { avail }
+    let .Some(slice) = r.inner.take(take_len) else {
+        return ByteReader.new(b"")
+    }
+    ByteReader.new(slice)
+}
+
+/// Adds two `u64` offsets, failing with `CursorError.Overflow` on wraparound.
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { CursorError } {
+    if a > std.u64.MAX - b {
+        fail .Overflow
+    }
+    a + b
+}
+
+/// Subtracts `b` from `a`, failing with `CursorError.Overflow` on underflow.
+pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { CursorError } {
+    if b > a {
+        fail .Overflow
+    }
+    a - b
+}
