@@ -445,33 +445,63 @@ function buildAggregateCaptureSummary(
   };
 }
 
-function toVizPacketInputs(
+export const MAX_VIZ3D_PACKETS = 10_000;
+
+function toVizPacketInput(
+  pkt: WorkspacePacketRecord,
+  asnResolver: AsnResolver,
+): VizPacketInput {
+  const srcHit = pkt.row.srcIp ? asnResolver.lookup(pkt.row.srcIp) : undefined;
+  const dstHit = pkt.row.dstIp ? asnResolver.lookup(pkt.row.dstIp) : undefined;
+  return {
+    ...pkt.filterRecord,
+    index: pkt.row.index,
+    timestampSec: pkt.row.timestampSec,
+    length: pkt.row.length,
+    srcIp: pkt.row.srcIp,
+    dstIp: pkt.row.dstIp,
+    protocol: pkt.row.protocol,
+    sessionId: pkt.sessionId,
+    ipSrc: pkt.filterRecord.ipSrc ?? pkt.row.srcIp,
+    ipDst: pkt.filterRecord.ipDst ?? pkt.row.dstIp,
+    proto: pkt.filterRecord.proto ?? pkt.row.protocol.toLowerCase(),
+    asnSrc: pkt.filterRecord.asnSrc ?? srcHit?.asn ?? undefined,
+    asnOrgSrc: pkt.filterRecord.asnOrgSrc ?? srcHit?.org,
+    networkClassSrc: srcHit?.networkClass,
+    asnDst: pkt.filterRecord.asnDst ?? dstHit?.asn ?? undefined,
+    asnOrgDst: pkt.filterRecord.asnOrgDst ?? dstHit?.org,
+    networkClassDst: dstHit?.networkClass,
+  };
+}
+
+/**
+ * Maps workspace packet records to 3D viewport inputs, deterministically
+ * decimating to `maxPackets` evenly spaced records (preserving first and last)
+ * when `records.length > maxPackets`.
+ */
+export function toVizPacketInputs(
   records: readonly WorkspacePacketRecord[],
   asnResolver: AsnResolver,
+  maxPackets: number = MAX_VIZ3D_PACKETS,
 ): VizPacketInput[] {
-  return records.map((pkt) => {
-    const srcHit = pkt.row.srcIp ? asnResolver.lookup(pkt.row.srcIp) : undefined;
-    const dstHit = pkt.row.dstIp ? asnResolver.lookup(pkt.row.dstIp) : undefined;
-    return {
-      ...pkt.filterRecord,
-      index: pkt.row.index,
-      timestampSec: pkt.row.timestampSec,
-      length: pkt.row.length,
-      srcIp: pkt.row.srcIp,
-      dstIp: pkt.row.dstIp,
-      protocol: pkt.row.protocol,
-      sessionId: pkt.sessionId,
-      ipSrc: pkt.filterRecord.ipSrc ?? pkt.row.srcIp,
-      ipDst: pkt.filterRecord.ipDst ?? pkt.row.dstIp,
-      proto: pkt.filterRecord.proto ?? pkt.row.protocol.toLowerCase(),
-      asnSrc: pkt.filterRecord.asnSrc ?? srcHit?.asn ?? undefined,
-      asnOrgSrc: pkt.filterRecord.asnOrgSrc ?? srcHit?.org,
-      networkClassSrc: srcHit?.networkClass,
-      asnDst: pkt.filterRecord.asnDst ?? dstHit?.asn ?? undefined,
-      asnOrgDst: pkt.filterRecord.asnOrgDst ?? dstHit?.org,
-      networkClassDst: dstHit?.networkClass,
-    };
-  });
+  const safeMax = Math.max(0, Math.trunc(maxPackets));
+  if (safeMax === 0 || records.length === 0) {
+    return [];
+  }
+  if (records.length <= safeMax) {
+    return records.map((pkt) => toVizPacketInput(pkt, asnResolver));
+  }
+  if (safeMax === 1) {
+    return [toVizPacketInput(records[0]!, asnResolver)];
+  }
+  const sampled: VizPacketInput[] = new Array(safeMax);
+  const lastIdx = records.length - 1;
+  const denom = safeMax - 1;
+  for (let i = 0; i < safeMax; i += 1) {
+    const srcIdx = Math.round((i * lastIdx) / denom);
+    sampled[i] = toVizPacketInput(records[srcIdx]!, asnResolver);
+  }
+  return sampled;
 }
 
 const SHORTCUT_ENTRIES: ReadonlyArray<{
@@ -832,10 +862,11 @@ export function createApp(
       return;
     }
 
-    dissectionTree.setNodes(matched.dissection);
+    const dissection = matched.dissection;
+    dissectionTree.setNodes(dissection);
     dissectionTree.setSelectedId(null);
     hexViewer.setBytes(matched.bytes);
-    hexViewer.setDissectionNodes(matched.dissection);
+    hexViewer.setDissectionNodes(dissection);
     hexViewer.setHighlightRange(null);
 
     const sessionId = getPacketSessionId(matched);

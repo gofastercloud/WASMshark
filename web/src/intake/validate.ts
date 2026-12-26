@@ -3,7 +3,8 @@ export type AllowedCaptureExtension = (typeof ALLOWED_CAPTURE_EXTENSIONS)[number
 
 export type DetectedCaptureFormat = 'pcap' | 'pcapng';
 
-export const DEFAULT_MAX_CAPTURE_BYTES = 100 * 1024 * 1024; // 100 MiB
+export const DEFAULT_MAX_CAPTURE_BYTES = 512 * 1024 * 1024; // 512 MiB
+export const SOFT_WARN_CAPTURE_BYTES = 250 * 1024 * 1024; // 250 MiB
 
 const PCAP_MAGICS = new Set<number>([
   0xa1b2c3d4, // libpcap big-endian (microsecond)
@@ -23,6 +24,7 @@ export type ValidationErrorCode =
 
 export interface ValidateCaptureOptions {
   readonly maxBytes?: number;
+  readonly softWarnBytes?: number;
 }
 
 export type CaptureValidationResult =
@@ -31,6 +33,7 @@ export type CaptureValidationResult =
       readonly format: DetectedCaptureFormat;
       readonly extension: AllowedCaptureExtension;
       readonly byteLength: number;
+      readonly warning?: string;
     }
   | {
       readonly ok: false;
@@ -43,6 +46,7 @@ export type CaptureMetaValidationResult =
       readonly ok: true;
       readonly extension: AllowedCaptureExtension;
       readonly byteLength: number;
+      readonly warning?: string;
     }
   | {
       readonly ok: false;
@@ -56,6 +60,31 @@ function resolveMaxBytes(options?: ValidateCaptureOptions): number {
     throw new RangeError(`Invalid maxBytes limit: ${maxBytes}`);
   }
   return maxBytes;
+}
+
+function resolveSoftWarnBytes(options?: ValidateCaptureOptions): number {
+  const softWarnBytes = options?.softWarnBytes ?? SOFT_WARN_CAPTURE_BYTES;
+  if (!Number.isFinite(softWarnBytes) || softWarnBytes < 0) {
+    throw new RangeError(`Invalid softWarnBytes limit: ${softWarnBytes}`);
+  }
+  return softWarnBytes;
+}
+
+function buildSoftSizeWarning(
+  filename: string,
+  byteLength: number,
+  softWarnBytes: number,
+): string | undefined {
+  if (byteLength <= softWarnBytes) {
+    return undefined;
+  }
+  const mib = 1024 * 1024;
+  if (softWarnBytes >= mib) {
+    const sizeMiB = (byteLength / mib).toFixed(1);
+    const warnMiB = Math.round(softWarnBytes / mib);
+    return `Large capture "${filename}" (${sizeMiB} MiB) exceeds ${warnMiB} MiB; parsing and dissection may take longer.`;
+  }
+  return `Large capture "${filename}" (${byteLength} bytes) exceeds ${softWarnBytes} bytes; parsing and dissection may take longer.`;
 }
 
 /**
@@ -105,6 +134,7 @@ export function validateCaptureMeta(
   options?: ValidateCaptureOptions,
 ): CaptureMetaValidationResult {
   const maxBytes = resolveMaxBytes(options);
+  const softWarnBytes = resolveSoftWarnBytes(options);
   const extension = hasAllowedExtension(filename);
   if (!extension) {
     return {
@@ -127,7 +157,13 @@ export function validateCaptureMeta(
       message: `Capture "${filename}" (${byteLength} bytes) exceeds the ${maxBytes}-byte limit.`,
     };
   }
-  return { ok: true, extension, byteLength };
+  const warning = buildSoftSizeWarning(filename, byteLength, softWarnBytes);
+  return {
+    ok: true,
+    extension,
+    byteLength,
+    ...(warning !== undefined ? { warning } : {}),
+  };
 }
 
 /**
@@ -162,5 +198,6 @@ export function validateCapture(
     format,
     extension: meta.extension,
     byteLength: bytes.byteLength,
+    ...(meta.warning !== undefined ? { warning: meta.warning } : {}),
   };
 }

@@ -18,7 +18,11 @@ import {
   WasmAbiError,
   type WasmAbiExports,
 } from './wasmAbi.ts';
-import { createWorkerMessageHandler } from './wasmWorker.ts';
+import {
+  createWorkerMessageHandler,
+  DISSECT_CHUNK_THRESHOLD_BYTES,
+  dissectCaptureChunked,
+} from './wasmWorker.ts';
 
 interface AllocRecord {
   readonly ptr: number;
@@ -191,6 +195,8 @@ describe('dissectCaptureWithAbi', () => {
     expect(result.packets).toHaveLength(2);
     expect(result.packets[0]!.bytes).toEqual(captureBytes.slice(24, 34));
     expect(result.packets[1]!.bytes).toEqual(captureBytes.slice(90, 100));
+    expect(result.packets[0]!.bytes.buffer).toBe(captureBytes.buffer);
+    expect(result.packets[1]!.bytes.buffer).toBe(captureBytes.buffer);
     expect(active.size).toBe(0);
     expect(deallocs).toHaveLength(2);
   });
@@ -268,7 +274,7 @@ describe('WasmWorkerClient.dissectCapture & worker handler', () => {
   });
 
   it('dispatches dissect requests through createWorkerMessageHandler', async () => {
-    const responses: WorkerResponse[] = [];
+    const responses: Array<{ msg: WorkerResponse; transfer?: Transferable[] }> = [];
     const { exports, active } = createMockDissectAbi({
       onDissect: (mem, _ptr, _len, alloc) => {
         const { resPtr, resLen } = writeUtf8Result(
@@ -289,35 +295,274 @@ describe('WasmWorkerClient.dissectCapture & worker handler', () => {
 
     const handler = createWorkerMessageHandler(
       async () => exports,
-      (msg) => responses.push(msg),
+      (msg, transfer) => responses.push({ msg, transfer }),
     );
 
+    const reqBuffer = new Uint8Array([0x0a, 0x0d, 0x0d, 0x0a]).buffer;
     await handler({
       data: {
         id: 7,
         type: 'dissect',
-        buffer: new Uint8Array([0x0a, 0x0d, 0x0d, 0x0a]).buffer,
+        buffer: reqBuffer,
       },
     });
 
     expect(active.size).toBe(0);
-    expect(responses).toEqual([
-      {
-        id: 7,
-        type: 'dissect',
-        ok: true,
-        result: {
-          index: {
-            format: 'pcapng',
-            packetCount: 0,
-            truncated: false,
-            packets: [],
-          },
+    expect(responses).toHaveLength(1);
+    expect(responses[0]!.transfer).toEqual([reqBuffer]);
+    expect(responses[0]!.msg).toEqual({
+      id: 7,
+      type: 'dissect',
+      ok: true,
+      result: {
+        index: {
+          format: 'pcapng',
+          packetCount: 0,
+          truncated: false,
           packets: [],
-          sessions: [],
         },
+        packets: [],
+        sessions: [],
       },
-    ]);
+    });
+  });
+
+  it('chunks large PCAP and PCAPNG captures, remaps indices/offsets/flow_ids, and falls back on ALLOC_FAILED', async () => {
+    expect(DISSECT_CHUNK_THRESHOLD_BYTES).toBe(64 * 1024 * 1024);
+
+    // Build a 3-packet LE PCAP buffer (24-byte header + 3*(16+8) = 96 bytes)
+    const pcapBuf = new Uint8Array(24 + 3 * 24);
+    const pcapView = new DataView(pcapBuf.buffer);
+    pcapView.setUint32(0, 0xd4c3b2a1, false); // LE magic
+    for (let i = 0; i < 3; i += 1) {
+      const recOff = 24 + i * 24;
+      pcapView.setUint32(recOff, 1700000000 + i, true);
+      pcapView.setUint32(recOff + 8, 8, true);
+      pcapView.setUint32(recOff + 12, 8, true);
+      pcapBuf.fill(0x10 + i, recOff + 16, recOff + 24);
+    }
+
+    const { exports: pcapAbi, active: pcapActive } = createMockDissectAbi({
+      onDissect: (mem, ptr, len, alloc) => {
+        const chunk = new Uint8Array(mem.buffer, ptr, len);
+        const cv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        const packets = [];
+        let pos = 24;
+        let idx = 0;
+        while (pos < chunk.byteLength) {
+          const capLen = cv.getUint32(pos + 8, true);
+          packets.push({
+            index: idx,
+            ts_sec: cv.getUint32(pos, true),
+            ts_nsec: 0,
+            cap_len: capLen,
+            orig_len: capLen,
+            data_offset: pos + 16,
+            link_type: 1,
+            interface_id: 0,
+            link: null,
+            network: null,
+            transport: null,
+            app: null,
+            flow: {
+              flow_id: 1,
+              direction: 'initiator_to_responder',
+              tcp_retransmission: false,
+              tcp_rst: false,
+            },
+            tls: null,
+            diagnostics: [],
+          });
+          idx += 1;
+          pos += 16 + capLen;
+        }
+        const payload = JSON.stringify({
+          status: ABI_STATUS.OK,
+          format: 'pcap',
+          truncated: false,
+          packet_count: packets.length,
+          packets,
+          sessions: [
+            {
+              flow_id: 1,
+              proto: 6,
+              initiator_ip: '10.0.0.1',
+              initiator_port: 1000,
+              responder_ip: '10.0.0.2',
+              responder_port: 443,
+              packet_count: packets.length,
+              byte_count: packets.length * 8,
+              fwd_packets: packets.length,
+              fwd_bytes: packets.length * 8,
+              rev_packets: 0,
+              rev_bytes: 0,
+              start_ts_ns: 0,
+              end_ts_ns: 0,
+              duration_ns: 0,
+              anomalies: {
+                retransmission: false,
+                out_of_order: false,
+                rst_abort: false,
+                syn_only_scan: false,
+              },
+              tls: null,
+            },
+          ],
+        });
+        const { resPtr, resLen } = writeUtf8Result(mem, alloc, payload);
+        return { status: ABI_STATUS.OK, resPtr, resLen };
+      },
+    });
+
+    // Force 1 packet per chunk (24 header + 24 record = 48 bytes)
+    const mergedPcap = dissectCaptureChunked(pcapAbi, pcapBuf, 48);
+    expect(pcapActive.size).toBe(0);
+    expect(mergedPcap.packets).toHaveLength(3);
+    expect(mergedPcap.packets.map((p) => p.meta.index)).toEqual([0, 1, 2]);
+    expect(mergedPcap.packets.map((p) => p.meta.dataOffset)).toEqual([40, 64, 88]);
+    for (const pkt of mergedPcap.packets) {
+      expect(pkt.bytes.buffer).toBe(pcapBuf.buffer);
+    }
+    expect(mergedPcap.packets[2]!.bytes).toEqual(pcapBuf.subarray(88, 96));
+    // Each chunk's flow_id=1 must be remapped to distinct IDs 1, 2, 3
+    expect(mergedPcap.sessions.map((s) => s.flow_id)).toEqual([1, 2, 3]);
+    expect(mergedPcap.packets.map((p) => p.flow?.flow_id)).toEqual([1, 2, 3]);
+
+    // PCAPNG chunking: SHB (28) + IDB (20) + 2 EPBs (32 each)
+    const ngBuf = new Uint8Array(28 + 20 + 64);
+    const ngView = new DataView(ngBuf.buffer);
+    ngView.setUint32(0, 0x0a0d0d0a, false); // SHB
+    ngView.setUint32(4, 28, true);
+    ngView.setUint32(8, 0x1a2b3c4d, true);
+    ngView.setUint32(24, 28, true);
+    ngView.setUint32(28, 0x00000001, true); // IDB
+    ngView.setUint32(32, 20, true);
+    ngView.setUint32(44, 20, true);
+    for (let i = 0; i < 2; i += 1) {
+      const off = 48 + i * 32;
+      ngView.setUint32(off, 0x00000006, true); // EPB
+      ngView.setUint32(off + 4, 32, true);
+      ngView.setUint32(off + 20, 4, true); // capLen
+      ngBuf.fill(0xa0 + i, off + 24, off + 28);
+      ngView.setUint32(off + 28, 32, true); // trailing len
+    }
+
+    const { exports: ngAbi } = createMockDissectAbi({
+      onDissect: (mem, ptr, len, alloc) => {
+        const chunk = new Uint8Array(mem.buffer, ptr, len);
+        const cv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        const packets = [];
+        let pos = 48; // after SHB(28)+IDB(20)
+        let idx = 0;
+        while (pos < chunk.byteLength) {
+          const bLen = cv.getUint32(pos + 4, true);
+          packets.push({
+            index: idx,
+            ts_sec: 1700000000 + idx,
+            ts_nsec: 0,
+            cap_len: 4,
+            orig_len: 4,
+            data_offset: pos + 24,
+            link_type: 1,
+            interface_id: 0,
+            link: null,
+            network: null,
+            transport: null,
+            app: null,
+            flow: null,
+            tls: null,
+            diagnostics: [],
+          });
+          idx += 1;
+          pos += bLen;
+        }
+        const { resPtr, resLen } = writeUtf8Result(
+          mem,
+          alloc,
+          JSON.stringify({
+            status: ABI_STATUS.OK,
+            format: 'pcapng',
+            truncated: false,
+            packet_count: packets.length,
+            packets,
+            sessions: [],
+          }),
+        );
+        return { status: ABI_STATUS.OK, resPtr, resLen };
+      },
+    });
+
+    const mergedNg = dissectCaptureChunked(ngAbi, ngBuf, 80);
+    expect(mergedNg.index.format).toBe('pcapng');
+    expect(mergedNg.packets).toHaveLength(2);
+    expect(mergedNg.packets.map((p) => p.meta.dataOffset)).toEqual([72, 104]);
+    expect(mergedNg.packets[0]!.bytes.buffer).toBe(ngBuf.buffer);
+    expect(mergedNg.packets[1]!.bytes.buffer).toBe(ngBuf.buffer);
+
+    // Malformed PCAPNG block length (< 12) throws CORRUPT_HEADER without looping
+    const badNg = ngBuf.slice();
+    new DataView(badNg.buffer).setUint32(48 + 4, 8, true);
+    expect(() => dissectCaptureChunked(ngAbi, badNg, 80)).toThrowError(
+      expect.objectContaining({ code: 'CORRUPT_HEADER' }),
+    );
+
+    // ALLOC_FAILED fallback in createWorkerMessageHandler
+    let calls = 0;
+    const { exports: fallbackAbi, active: fallbackActive } = createMockDissectAbi({
+      onDissect: (mem, _ptr, _len, alloc) => {
+        calls += 1;
+        if (calls === 1) {
+          const { resPtr, resLen } = writeUtf8Result(
+            mem,
+            alloc,
+            JSON.stringify({ status: ABI_STATUS.ALLOC_FAILED }),
+          );
+          return { status: ABI_STATUS.ALLOC_FAILED, resPtr, resLen };
+        }
+        const { resPtr, resLen } = writeUtf8Result(
+          mem,
+          alloc,
+          JSON.stringify({
+            status: ABI_STATUS.OK,
+            format: 'pcap',
+            truncated: false,
+            packet_count: 1,
+            packets: [
+              {
+                index: 0,
+                ts_sec: 1700000000,
+                ts_nsec: 0,
+                cap_len: 8,
+                orig_len: 8,
+                data_offset: 40,
+                link_type: 1,
+                interface_id: 0,
+                link: null,
+                network: null,
+                transport: null,
+                app: null,
+                flow: null,
+                tls: null,
+                diagnostics: [],
+              },
+            ],
+            sessions: [],
+          }),
+        );
+        return { status: ABI_STATUS.OK, resPtr, resLen };
+      },
+    });
+    const fallbackResponses: WorkerResponse[] = [];
+    const fallbackHandler = createWorkerMessageHandler(
+      async () => fallbackAbi,
+      (msg) => fallbackResponses.push(msg),
+    );
+    await fallbackHandler({
+      data: { id: 9, type: 'dissect', buffer: pcapBuf.slice().buffer },
+    });
+    expect(fallbackActive.size).toBe(0);
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(fallbackResponses[0]).toMatchObject({ id: 9, ok: true });
   });
 });
 
@@ -1153,7 +1398,12 @@ describe('buildDatasetFromDissectedCapture', () => {
     expect(dataset.packets[1]!.row.info).toContain('<unknown>');
     expect(dataset.packets[2]!.row.protocol).toBe('HTTP');
     for (const pkt of dataset.packets) {
-      assertNodeByteRanges(pkt.dissection, pkt.bytes.byteLength);
+      const desc = Object.getOwnPropertyDescriptor(pkt, 'dissection');
+      expect(typeof desc?.get).toBe('function');
+      const first = pkt.dissection;
+      const second = pkt.dissection;
+      expect(first).toBe(second);
+      assertNodeByteRanges(first, pkt.bytes.byteLength);
     }
   });
 });

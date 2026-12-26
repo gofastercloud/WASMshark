@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { LocalAiClient, type LocalAiWorkerLike } from './ai/runtime/index.ts';
-import { createApp } from './App.ts';
+import { createApp, MAX_VIZ3D_PACKETS, toVizPacketInputs, type WorkspaceDataset } from './App.ts';
+import { AsnResolver } from './asn/index.ts';
 import { createMockDoc, MockElement } from './components/mockDom.ts';
 import { createDnsHttpPackets, type SamplePacket } from './samples/frames.ts';
 import { createMultiAsnShowcasePackets } from './samples/multiAsnShowcase.ts';
@@ -998,5 +999,94 @@ describe('App cockpit header, popovers, shortcuts, and View Transitions', () => 
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('decimates toVizPacketInputs above MAX_VIZ3D_PACKETS while preserving first/last and full table/filter fidelity', () => {
+    expect(MAX_VIZ3D_PACKETS).toBe(10_000);
+    const resolver = new AsnResolver();
+    const total = 12_500;
+    const records = Array.from({ length: total }, (_, index) => ({
+      row: {
+        index,
+        frameNumber: index + 1,
+        timestampSec: 1700000000 + index * 0.001,
+        srcIp: '10.0.0.1',
+        dstIp: '10.0.0.2',
+        protocol: index % 2 === 0 ? 'TCP' : 'DNS',
+        length: 64,
+        info: `pkt ${index}`,
+      },
+      filterRecord: {
+        session: `s-${index}`,
+        proto: index % 2 === 0 ? 'tcp' : 'dns',
+      },
+      sessionId: `s-${index}`,
+      dissection: [],
+      bytes: new Uint8Array(0),
+    }));
+
+    const decimated = toVizPacketInputs(records, resolver);
+    expect(decimated).toHaveLength(MAX_VIZ3D_PACKETS);
+    expect(decimated[0]!.index).toBe(0);
+    expect(decimated[decimated.length - 1]!.index).toBe(total - 1);
+
+    const exact = toVizPacketInputs(records.slice(0, 50), resolver);
+    expect(exact).toHaveLength(50);
+    expect(exact.map((r) => r.index)).toEqual(records.slice(0, 50).map((r) => r.row.index));
+
+    const container = new MockElement('div');
+    const app = createApp(container as unknown as HTMLElement, {
+      doc: createMockDoc(),
+      initialDataset: { packets: records, streams: [] },
+    });
+    expect(app.getFilteredPackets()).toHaveLength(total);
+    app.applyFilter('proto == dns');
+    expect(app.getFilteredPackets()).toHaveLength(total / 2);
+    app.dispose();
+  });
+
+  it('materializes lazy DissectionNode[] only when selectPacket() is called', () => {
+    const getterSpy = vi.fn(() => [
+      {
+        id: 'frame-0',
+        label: 'Frame 1',
+        value: '64 bytes',
+        layer: 'frame',
+        offset: 0,
+        length: 64,
+      },
+    ]);
+    const pkt: WorkspaceDataset['packets'][number] = {
+      row: {
+        index: 0,
+        frameNumber: 1,
+        timestampSec: 1700000000,
+        srcIp: '10.0.0.1',
+        dstIp: '10.0.0.2',
+        protocol: 'TCP',
+        length: 64,
+        info: 'SYN',
+      },
+      filterRecord: { session: '1', proto: 'tcp' },
+      sessionId: '1',
+      get dissection() {
+        return getterSpy();
+      },
+      bytes: new Uint8Array(64),
+    };
+
+    const container = new MockElement('div');
+    const app = createApp(container as unknown as HTMLElement, {
+      doc: createMockDoc(),
+      initialDataset: { packets: [pkt], streams: [] },
+    });
+
+    app.applyFilter('proto == tcp');
+    expect(getterSpy).not.toHaveBeenCalled();
+
+    app.selectPacket(0);
+    expect(getterSpy).toHaveBeenCalledTimes(1);
+
+    app.dispose();
   });
 });
