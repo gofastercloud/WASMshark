@@ -1,0 +1,298 @@
+import {
+  classifySessionHeuristic,
+  type SessionInsight,
+  type SessionSummary,
+} from '../classifier/index.ts';
+import {
+  clearModelCache,
+  getModelCacheStatus,
+  type CacheStorageLike,
+  type ClearModelCacheResult,
+  type ModelCacheStatus,
+} from './cache.ts';
+import {
+  createInitialLocalAiStatus,
+  DEFAULT_INFER_TIMEOUT_MS,
+  type LocalAiStatus,
+  type LocalAiWorkerRequest,
+  type LocalAiWorkerResponse,
+} from './protocol.ts';
+
+/** Minimal Web Worker contract required by {@link LocalAiClient}. */
+export interface LocalAiWorkerLike {
+  onmessage: ((event: MessageEvent<LocalAiWorkerResponse>) => void) | null;
+  onerror: ((event: ErrorEvent) => void) | null;
+  postMessage(message: LocalAiWorkerRequest): void;
+  terminate(): void;
+}
+
+/** Configuration options for {@link LocalAiClient}. */
+export interface LocalAiClientOptions {
+  readonly workerFactory?: () => LocalAiWorkerLike;
+  readonly inferTimeoutMs?: number;
+  readonly cacheStorage?: CacheStorageLike | null;
+}
+
+/** Listener notified whenever the local AI runtime status changes. */
+export type LocalAiStatusListener = (status: LocalAiStatus) => void;
+
+interface PendingInfer {
+  readonly summary: SessionSummary;
+  readonly resolve: (insight: SessionInsight) => void;
+  readonly timerId: ReturnType<typeof setTimeout>;
+}
+
+function defaultWorkerFactory(): LocalAiWorkerLike {
+  return new Worker(new URL('./worker.ts', import.meta.url), {
+    type: 'module',
+  }) as unknown as LocalAiWorkerLike;
+}
+
+/**
+ * Main-thread controller for opt-in local micro-LLM inference.
+ * Enforces strict opt-in: zero workers, network requests, or weight downloads
+ * occur until {@link enableLocalAI} is explicitly called.
+ */
+export class LocalAiClient {
+  private readonly workerFactory: () => LocalAiWorkerLike;
+  private readonly inferTimeoutMs: number;
+  private readonly cacheStorage: CacheStorageLike | null | undefined;
+  private readonly listeners = new Set<LocalAiStatusListener>();
+  private readonly pendingInfers = new Map<string, PendingInfer>();
+
+  private status: LocalAiStatus = createInitialLocalAiStatus();
+  private worker: LocalAiWorkerLike | null = null;
+  private nextRequestSeq = 0;
+  private enablePromise: Promise<LocalAiStatus> | null = null;
+  private pendingInitResolve: ((status: LocalAiStatus) => void) | null = null;
+
+  constructor(options: LocalAiClientOptions = {}) {
+    this.workerFactory = options.workerFactory ?? defaultWorkerFactory;
+    this.inferTimeoutMs = options.inferTimeoutMs ?? DEFAULT_INFER_TIMEOUT_MS;
+    this.cacheStorage = options.cacheStorage;
+  }
+
+  /** Returns the current immutable runtime status snapshot. */
+  getStatus(): LocalAiStatus {
+    return this.status;
+  }
+
+  /** Subscribes to status and download progress updates. Returns an unsubscribe function. */
+  subscribe(listener: LocalAiStatusListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /**
+   * Explicitly opts in to downloading and initializing the local micro-LLM
+   * inside a dedicated Web Worker.
+   */
+  async enableLocalAI(): Promise<LocalAiStatus> {
+    if (this.status.state === 'ready' || this.status.state === 'inferring') {
+      return this.status;
+    }
+    if (this.enablePromise) {
+      return this.enablePromise;
+    }
+
+    if (
+      this.workerFactory === defaultWorkerFactory &&
+      typeof Worker === 'undefined'
+    ) {
+      this.updateStatus({
+        state: 'unsupported',
+        backend: null,
+        progress: null,
+        error: 'Web Workers are not supported in this environment.',
+      });
+      return this.status;
+    }
+
+    this.enablePromise = new Promise<LocalAiStatus>((resolve) => {
+      this.pendingInitResolve = resolve;
+      const worker = this.ensureWorker();
+      this.updateStatus({
+        state: 'downloading',
+        backend: null,
+        progress: null,
+        error: null,
+      });
+
+      const requestId = this.allocateRequestId('init');
+      worker.postMessage({ type: 'init', requestId });
+    }).finally(() => {
+      this.enablePromise = null;
+      this.pendingInitResolve = null;
+    });
+
+    return this.enablePromise;
+  }
+
+  /**
+   * Explains a privacy-sanitized {@link SessionSummary}.
+   * Uses the deterministic heuristic immediately when local AI is not ready,
+   * or dispatches off-main-thread inference to the Web Worker when ready.
+   */
+  async explainSession(summary: SessionSummary): Promise<SessionInsight> {
+    if (
+      !this.worker ||
+      (this.status.state !== 'ready' && this.status.state !== 'inferring')
+    ) {
+      return classifySessionHeuristic(summary);
+    }
+
+    const requestId = this.allocateRequestId('infer');
+    const worker = this.worker;
+
+    return new Promise<SessionInsight>((resolve) => {
+      const timerId = setTimeout(() => {
+        this.pendingInfers.delete(requestId);
+        if (this.pendingInfers.size === 0 && this.status.state === 'inferring') {
+          this.updateStatus({ state: 'ready' });
+        }
+        resolve(classifySessionHeuristic(summary));
+      }, this.inferTimeoutMs + 2_000);
+
+      this.pendingInfers.set(requestId, { summary, resolve, timerId });
+      this.updateStatus({ state: 'inferring' });
+
+      worker.postMessage({
+        type: 'infer',
+        requestId,
+        summary,
+        timeoutMs: this.inferTimeoutMs,
+      });
+    });
+  }
+
+  /**
+   * Disables local AI, terminates the dedicated worker, resets state to `idle`,
+   * and deletes cached model weights from browser Cache Storage.
+   */
+  async disableAndClearCache(): Promise<ClearModelCacheResult> {
+    this.teardownWorker();
+    this.updateStatus(createInitialLocalAiStatus());
+    return clearModelCache(this.cacheStorage);
+  }
+
+  /** Inspects browser Cache Storage for locally cached model weights. */
+  async getCacheStatus(): Promise<ModelCacheStatus> {
+    return getModelCacheStatus(this.cacheStorage);
+  }
+
+  private allocateRequestId(prefix: string): string {
+    this.nextRequestSeq += 1;
+    return `${prefix}-${this.nextRequestSeq}`;
+  }
+
+  private updateStatus(patch: Partial<LocalAiStatus>): void {
+    this.status = {
+      ...this.status,
+      ...patch,
+    };
+    for (const listener of this.listeners) {
+      listener(this.status);
+    }
+  }
+
+  private ensureWorker(): LocalAiWorkerLike {
+    if (this.worker) {
+      return this.worker;
+    }
+    const worker = this.workerFactory();
+    worker.onmessage = (event) => this.handleWorkerMessage(event.data);
+    worker.onerror = (event) => {
+      const message = event?.message || 'Local AI Web Worker crashed.';
+      this.teardownWorker(false);
+      this.updateStatus({
+        state: 'error',
+        backend: null,
+        progress: null,
+        error: message,
+      });
+      this.pendingInitResolve?.(this.status);
+      this.pendingInitResolve = null;
+    };
+    this.worker = worker;
+    return worker;
+  }
+
+  private handleWorkerMessage(msg: LocalAiWorkerResponse): void {
+    switch (msg.type) {
+      case 'state': {
+        this.updateStatus({
+          state: msg.state,
+          ...(msg.backend !== undefined ? { backend: msg.backend } : {}),
+          ...(msg.error !== undefined ? { error: msg.error } : {}),
+        });
+        break;
+      }
+      case 'progress': {
+        this.updateStatus({ progress: msg.progress });
+        break;
+      }
+      case 'init_result': {
+        if (msg.ok) {
+          this.updateStatus({
+            state: 'ready',
+            backend: msg.backend,
+            progress: null,
+            error: null,
+          });
+        } else {
+          this.teardownWorker(false);
+          this.updateStatus({
+            state: msg.unsupported ? 'unsupported' : 'error',
+            backend: null,
+            progress: null,
+            error: msg.error,
+          });
+        }
+        this.pendingInitResolve?.(this.status);
+        this.pendingInitResolve = null;
+        break;
+      }
+      case 'infer_result': {
+        const pending = this.pendingInfers.get(msg.requestId);
+        if (pending) {
+          clearTimeout(pending.timerId);
+          this.pendingInfers.delete(msg.requestId);
+          if (
+            this.pendingInfers.size === 0 &&
+            this.status.state === 'inferring'
+          ) {
+            this.updateStatus({ state: 'ready' });
+          }
+          pending.resolve(msg.insight);
+        }
+        break;
+      }
+      case 'dispose_result':
+        break;
+    }
+  }
+
+  private teardownWorker(resolvePendingInit = true): void {
+    for (const [, pending] of this.pendingInfers) {
+      clearTimeout(pending.timerId);
+      pending.resolve(classifySessionHeuristic(pending.summary));
+    }
+    this.pendingInfers.clear();
+
+    if (this.worker) {
+      this.worker.onmessage = null;
+      this.worker.onerror = null;
+      this.worker.terminate();
+      this.worker = null;
+    }
+
+    if (resolvePendingInit && this.pendingInitResolve) {
+      const resolve = this.pendingInitResolve;
+      this.pendingInitResolve = null;
+      this.updateStatus(createInitialLocalAiStatus());
+      resolve(this.status);
+    }
+  }
+}
