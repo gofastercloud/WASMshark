@@ -41,6 +41,8 @@ export type TextGenerationRunner = ((
     do_sample?: boolean;
     temperature?: number;
     return_full_text?: boolean;
+    repetition_penalty?: number;
+    no_repeat_ngram_size?: number;
   },
 ) => Promise<unknown>) & {
   dispose?: () => Promise<void> | void;
@@ -122,14 +124,15 @@ const MAX_TOP_LIST_ITEMS = 5;
 
 const ANALYST_SYSTEM_PROMPT = [
   'You are a concise network security analyst.',
-  'Given an allowlisted list of network session facts, write a concise 2-3 sentence plain-English security analyst brief summarizing the traffic, cryptographic/TLS posture, and any anomalies.',
-  'Base every claim strictly on the provided facts. Do not output JSON, markdown, code blocks, or invented details.',
+  'Write 2 short factual plain-English sentences (2-3 sentence max) summarizing the traffic, cryptographic/TLS posture, and any anomalies.',
+  'Use only the provided facts; do not invent attacks, compromise claims, or repeat phrases.',
+  'Do not output JSON, markdown, or code blocks.',
 ].join(' ');
 
 const ASK_SYSTEM_PROMPT = [
   'You are a concise network security analyst answering a question about a network session and optional capture summary.',
-  'Answer in 1-3 concise plain-English sentences using ONLY the provided allowlisted facts.',
-  'Do not output JSON, markdown, code blocks, or invented details.',
+  'Answer in 2 short factual plain-English sentences using ONLY the provided facts.',
+  'Do not invent attacks, compromise claims, or repeat phrases. Do not output JSON, markdown, or code blocks.',
 ].join(' ');
 
 function formatSessionFactsBullets(summary: SessionSummary): string {
@@ -197,6 +200,14 @@ function formatSessionFactsBullets(summary: SessionSummary): string {
   }
   if (anomalies.length > 0) {
     lines.push(`- Anomalies: ${anomalies.join(', ')}`);
+  } else {
+    const postureStatus =
+      summary.tlsPosture === 'pqc' || summary.tlsPosture === 'hybrid'
+        ? 'clean, quantum-safe TLS posture (no anomalies observed)'
+        : summary.tlsPosture === 'legacy'
+          ? 'no packet/flag anomalies observed (legacy TLS posture)'
+          : 'clean, no anomalies observed';
+    lines.push(`- Status: ${postureStatus}`);
   }
 
   return lines.join('\n');
@@ -649,101 +660,203 @@ function parseValidatedFilterChip(
   };
 }
 
+const UNGROUNDED_THREAT_CLAIM_RE =
+  /\b(compromised|malicious|breached|malware|backdoor)\b/gi;
+const CLAUSE_NEGATION_RE =
+  /\b(?:no|not|never|neither|nor|none|nothing|without|cannot)\b|\b[a-z]+n't\b/i;
+const CLAUSE_BOUNDARY_RE =
+  /\.(?=\s|$)|[!?;:\n]|\b(?:but|however|yet|though)\b/gi;
+
+function hasUngroundedThreatClaim(explanation: string): boolean {
+  UNGROUNDED_THREAT_CLAIM_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = UNGROUNDED_THREAT_CLAIM_RE.exec(explanation)) !== null) {
+    const before = explanation.slice(0, match.index);
+    CLAUSE_BOUNDARY_RE.lastIndex = 0;
+    let boundaryEnd = 0;
+    let boundaryMatch: RegExpExecArray | null;
+    while ((boundaryMatch = CLAUSE_BOUNDARY_RE.exec(before)) !== null) {
+      boundaryEnd = boundaryMatch.index + boundaryMatch[0].length;
+    }
+    const clausePrefix = before.slice(boundaryEnd);
+    if (!CLAUSE_NEGATION_RE.test(clausePrefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Checks whether plain-text or JSON prose references at least one concrete
- * allowlisted fact from {@link SessionSummary} (or optional {@link CaptureSummary}).
+ * allowlisted fact from {@link SessionSummary} (or optional {@link CaptureSummary}),
+ * and rejects ungrounded threat/compromise claims on clean non-legacy sessions.
  */
 export function hasGroundedExplanation(
   explanation: string,
   summary: SessionSummary,
   captureSummary?: CaptureSummary,
 ): boolean {
-  const lower = explanation.toLowerCase();
-  const factTokens: string[] = [];
+  if (
+    summary.anomalyFlags.length === 0 &&
+    summary.tlsPosture !== 'legacy' &&
+    hasUngroundedThreatClaim(explanation)
+  ) {
+    return false;
+  }
 
-  const pushStr = (val: string | undefined): void => {
+  const lower = explanation.toLowerCase();
+  const specificTokens: string[] = [];
+  const genericTokens: string[] = [];
+
+  const pushStr = (target: string[], val: string | undefined): void => {
     if (val && val.trim().length > 0) {
-      factTokens.push(val.trim().toLowerCase());
+      target.push(val.trim().toLowerCase());
     }
   };
 
-  pushStr(summary.sni);
-  pushStr(summary.pqcKeyExchange);
-  pushStr(summary.ja4);
-  pushStr(summary.dnsQname);
-  pushStr(summary.dnsRcode);
-  pushStr(summary.alpn);
-  pushStr(summary.asn);
-  pushStr(summary.asnOrg);
+  pushStr(specificTokens, summary.sni);
+  pushStr(specificTokens, summary.pqcKeyExchange);
+  pushStr(specificTokens, summary.dnsQname);
+  pushStr(specificTokens, summary.ja4);
+  pushStr(specificTokens, summary.asn);
+  pushStr(specificTokens, summary.asnOrg);
+
+  if (summary.srcPort !== undefined) {
+    specificTokens.push(String(summary.srcPort));
+  }
+  if (summary.dstPort !== undefined) {
+    specificTokens.push(String(summary.dstPort));
+  }
+  if (summary.packetCount > 0) {
+    specificTokens.push(String(summary.packetCount));
+  }
+  if (summary.byteCount > 0) {
+    specificTokens.push(String(summary.byteCount));
+  }
+
+  pushStr(genericTokens, summary.dnsRcode);
+  pushStr(genericTokens, summary.alpn);
 
   if (summary.tlsVersion) {
     const ver = summary.tlsVersion.trim().toLowerCase();
-    factTokens.push(ver);
+    genericTokens.push(ver);
     const numMatch = ver.match(/\d+\.\d+/);
     if (numMatch) {
-      factTokens.push(numMatch[0]);
+      genericTokens.push(numMatch[0]);
     }
   }
   if (summary.tlsPosture && summary.tlsPosture !== 'unknown') {
-    factTokens.push(summary.tlsPosture.toLowerCase());
+    genericTokens.push(summary.tlsPosture.toLowerCase());
   }
   if (summary.protocol && summary.protocol !== 'unknown') {
-    factTokens.push(summary.protocol.toLowerCase());
+    genericTokens.push(summary.protocol.toLowerCase());
   }
   if (summary.sessionId && summary.sessionId !== 'unknown-session') {
-    factTokens.push(summary.sessionId.toLowerCase());
-  }
-  if (summary.srcPort !== undefined) {
-    factTokens.push(String(summary.srcPort));
-  }
-  if (summary.dstPort !== undefined) {
-    factTokens.push(String(summary.dstPort));
-  }
-  if (summary.packetCount > 0) {
-    factTokens.push(String(summary.packetCount));
-  }
-  if (summary.byteCount > 0) {
-    factTokens.push(String(summary.byteCount));
+    genericTokens.push(summary.sessionId.toLowerCase());
   }
   if (summary.retransmitCount !== undefined && summary.retransmitCount > 0) {
-    factTokens.push(String(summary.retransmitCount));
+    genericTokens.push(String(summary.retransmitCount));
   }
   if (summary.resetCount !== undefined && summary.resetCount > 0) {
-    factTokens.push(String(summary.resetCount));
+    genericTokens.push(String(summary.resetCount));
   }
   if (summary.nxdomainCount !== undefined && summary.nxdomainCount > 0) {
-    factTokens.push(String(summary.nxdomainCount));
+    genericTokens.push(String(summary.nxdomainCount));
   }
 
   const safeCapture = sanitizeCaptureSummary(captureSummary);
   if (safeCapture) {
     if (safeCapture.totalPackets > 0) {
-      factTokens.push(String(safeCapture.totalPackets));
-    }
-    if (safeCapture.totalBytes > 0) {
-      factTokens.push(String(safeCapture.totalBytes));
+      specificTokens.push(String(safeCapture.totalPackets));
     }
     if (safeCapture.sessionCount > 0) {
-      factTokens.push(String(safeCapture.sessionCount));
-    }
-    if (safeCapture.protocolCounts) {
-      for (const proto of Object.keys(safeCapture.protocolCounts)) {
-        factTokens.push(proto.toLowerCase());
-      }
+      specificTokens.push(String(safeCapture.sessionCount));
     }
     if (safeCapture.topSni) {
       for (const sni of safeCapture.topSni) {
-        factTokens.push(sni.toLowerCase());
+        specificTokens.push(sni.toLowerCase());
       }
     }
     if (safeCapture.topAsns) {
       for (const asn of safeCapture.topAsns) {
-        factTokens.push(asn.toLowerCase());
+        specificTokens.push(asn.toLowerCase());
+      }
+    }
+    if (safeCapture.totalBytes > 0) {
+      genericTokens.push(String(safeCapture.totalBytes));
+    }
+    if (safeCapture.protocolCounts) {
+      for (const proto of Object.keys(safeCapture.protocolCounts)) {
+        genericTokens.push(proto.toLowerCase());
       }
     }
   }
 
-  return factTokens.some((token) => lower.includes(token));
+  if (specificTokens.length > 0) {
+    return specificTokens.some((token) => lower.includes(token));
+  }
+  return genericTokens.some((token) => lower.includes(token));
+}
+
+/**
+ * Detects SmolLM2-135M decoding repetition loops: returns `true` if `>= 4`
+ * consecutive identical words appear, if any normalized 3-word n-gram occurs
+ * `>= 3` times, or if any normalized sentence/clause (with at least 3 words)
+ * occurs `>= 2` times.
+ */
+export function hasRepetitionLoop(text: string): boolean {
+  const words = text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  let consecutive = 1;
+  for (let i = 1; i < words.length; i++) {
+    if (words[i] === words[i - 1]) {
+      consecutive += 1;
+      if (consecutive >= 4) {
+        return true;
+      }
+    } else {
+      consecutive = 1;
+    }
+  }
+
+  if (words.length >= 9) {
+    const ngramCounts = new Map<string, number>();
+    for (let i = 0; i <= words.length - 3; i++) {
+      const gram = `${words[i]!} ${words[i + 1]!} ${words[i + 2]!}`;
+      const next = (ngramCounts.get(gram) ?? 0) + 1;
+      if (next >= 3) {
+        return true;
+      }
+      ngramCounts.set(gram, next);
+    }
+  }
+
+  const clauses = text.split(/\.(?=\s|$)|[!?\n;]+|(?:^|\s)-\s+/);
+  const clauseCounts = new Map<string, number>();
+  for (const clause of clauses) {
+    const clauseWords = clause
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (clauseWords.length < 3) {
+      continue;
+    }
+    const normalized = clauseWords.join(' ');
+    const next = (clauseCounts.get(normalized) ?? 0) + 1;
+    if (next >= 2) {
+      return true;
+    }
+    clauseCounts.set(normalized, next);
+  }
+
+  return false;
 }
 
 const THINK_BLOCK_RE = /<think\b[^>]*>[\s\S]*?<\/think>/gi;
@@ -753,8 +866,10 @@ const MALFORMED_JSON_FRAGMENT_RE =
   /[{}]|\b(?:"category"|"explanation"|"filterChip"|"confidence")\s*:/;
 const PROMPT_ECHO_PATTERNS: readonly RegExp[] = [
   /you are a (?:concise )?network security/i,
-  /write a (?:concise )?2[–-]3 sentence/i,
-  /base every claim strictly on the provided facts/i,
+  /write (?:a (?:concise )?2[–-]3 sentence|2 short factual)/i,
+  /answer in (?:1[–-]3|2 short)/i,
+  /(?:base every claim strictly on|use only) the provided facts/i,
+  /do not invent attacks/i,
   /do not output json, markdown/i,
   /privacy-sanitized sessionsummary/i,
   /^\s*session facts:\s*/i,
@@ -806,6 +921,10 @@ function cleanAndValidatePlainTextProse(
     return null;
   }
 
+  if (hasRepetitionLoop(cleaned)) {
+    return null;
+  }
+
   if (!hasGroundedExplanation(cleaned, summary, captureSummary)) {
     return null;
   }
@@ -849,7 +968,11 @@ export function parseModelInsightResponse(
 
     const explanation =
       typeof parsed.explanation === 'string' ? parsed.explanation.trim() : '';
-    if (!explanation || !hasGroundedExplanation(explanation, summary)) {
+    if (
+      !explanation ||
+      hasRepetitionLoop(explanation) ||
+      !hasGroundedExplanation(explanation, summary)
+    ) {
       return null;
     }
 
@@ -1304,6 +1427,8 @@ export function createLocalAiWorkerHandler(
           do_sample: false,
           temperature: 0,
           return_full_text: false,
+          repetition_penalty: 1.25,
+          no_repeat_ngram_size: 3,
         }),
         timeoutMs,
       );
@@ -1393,6 +1518,8 @@ export function createLocalAiWorkerHandler(
           do_sample: false,
           temperature: 0,
           return_full_text: false,
+          repetition_penalty: 1.25,
+          no_repeat_ngram_size: 3,
         }),
         timeoutMs,
       );
