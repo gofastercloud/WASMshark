@@ -105,11 +105,34 @@ export function createDissectionTree(
   root.className = 'inspector-dissection-tree';
   root.setAttribute('aria-label', 'Protocol dissection tree');
 
+  const panelHeader = doc.createElement('div');
+  panelHeader.className = 'dissection-tree-header';
+
+  const panelTitle = doc.createElement('span');
+  panelTitle.className = 'dissection-tree-title';
+  panelTitle.textContent = 'Packet Details';
+
+  const panelActions = doc.createElement('div');
+  panelActions.className = 'dissection-tree-actions';
+
+  const expandAllBtn = doc.createElement('button');
+  expandAllBtn.type = 'button';
+  expandAllBtn.className = 'dissection-tree-btn dissection-tree-btn--expand';
+  expandAllBtn.textContent = 'Expand All';
+
+  const collapseAllBtn = doc.createElement('button');
+  collapseAllBtn.type = 'button';
+  collapseAllBtn.className = 'dissection-tree-btn dissection-tree-btn--collapse';
+  collapseAllBtn.textContent = 'Collapse All';
+
+  panelActions.append(expandAllBtn, collapseAllBtn);
+  panelHeader.append(panelTitle, panelActions);
+
   const treeEl = doc.createElement('div');
   treeEl.className = 'dissection-tree-list';
   treeEl.setAttribute('role', 'tree');
 
-  root.append(treeEl);
+  root.append(panelHeader, treeEl);
   container.append(root);
 
   const renderNode = (
@@ -168,8 +191,17 @@ export function createDissectionTree(
     item.append(toggleBtn);
 
     if (node.layer !== undefined && node.layer.length > 0) {
+      const normalizedLayer = node.layer
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '');
       const layerBadge = doc.createElement('span');
-      layerBadge.className = 'dissection-layer-badge';
+      layerBadge.className = normalizedLayer.length > 0
+        ? `dissection-layer-badge dissection-layer-badge--${normalizedLayer}`
+        : 'dissection-layer-badge';
+      if (normalizedLayer.length > 0) {
+        layerBadge.dataset.layer = normalizedLayer;
+      }
       layerBadge.textContent = node.layer;
       item.append(layerBadge);
     }
@@ -217,6 +249,25 @@ export function createDissectionTree(
     treeEl.replaceChildren(...rendered);
   };
 
+  const expandAll = (): void => {
+    if (disposed) {
+      return;
+    }
+    collectAllExpandableIds(nodes, expandedIds);
+    render();
+  };
+
+  const collapseAll = (): void => {
+    if (disposed) {
+      return;
+    }
+    expandedIds.clear();
+    render();
+  };
+
+  expandAllBtn.addEventListener('click', expandAll);
+  collapseAllBtn.addEventListener('click', collapseAll);
+
   render();
 
   return {
@@ -254,26 +305,16 @@ export function createDissectionTree(
       }
       render();
     },
-    expandAll: () => {
-      if (disposed) {
-        return;
-      }
-      collectAllExpandableIds(nodes, expandedIds);
-      render();
-    },
-    collapseAll: () => {
-      if (disposed) {
-        return;
-      }
-      expandedIds.clear();
-      render();
-    },
+    expandAll,
+    collapseAll,
     isExpanded: (id: string) => expandedIds.has(id),
     dispose: () => {
       if (disposed) {
         return;
       }
       disposed = true;
+      expandAllBtn.removeEventListener('click', expandAll);
+      collapseAllBtn.removeEventListener('click', collapseAll);
       root.remove();
     },
   };
