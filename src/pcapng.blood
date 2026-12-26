@@ -1,5 +1,9 @@
 namespace wasmshark.pcapng
 
+// Note: Ticket #28 Exclusions prohibit modifying `src/types.blood` or `src/pcap.blood`,
+// so `.pcapng` block-relative endian decoding lives on `BlockSlice` below while reusing
+// `CaptureIndex`, `PacketMeta`, `ParseError`, and LE/BE readers from `wasmshark.types`.
+
 const BLOCK_TYPE_SHB: u32 = 0x0a0d0d0a
 const BLOCK_TYPE_IDB: u32 = 0x00000001
 const BLOCK_TYPE_SPB: u32 = 0x00000003
@@ -22,12 +26,16 @@ const MAX_DECIMAL_EXP: u8 = 19
 const MAX_BINARY_EXP: u8 = 63
 
 const NSEC_PER_SEC: u64 = 1_000_000_000
-const MAX_U32_U64: u64 = 4_294_967_295
 
+/// Precomputed per-interface timestamp scaling parameters decoded once per IDB
+/// so packet decoding performs O(1) division/shifts with zero per-packet loops.
 @derive(Copy, Eq, Show)
 priv struct TsResol {
     pub is_binary: bool
     pub exponent: u8
+    pub dec_denom: u64
+    pub dec_nsec_mul: u64
+    pub dec_nsec_div: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -37,19 +45,33 @@ priv struct InterfaceDesc {
     pub ts_resol: TsResol
 }
 
-priv fn read_u16(data: [u8], offset: u64, is_le: bool) -> Option<u16> {
-    if is_le {
-        wasmshark.types.read_u16_le(data, offset)
+/// Bounds-checked block-relative endian reader over `data[base..]`.
+priv struct BlockSlice {
+    pub base: u64
+    pub is_le: bool
+}
+
+priv fn block_u16(data: [u8], blk: BlockSlice, rel: u64) -> Option<u16> {
+    if rel > data.len() || blk.base > data.len() - rel {
+        return .None
+    }
+    let pos: u64 = blk.base + rel
+    if blk.is_le {
+        wasmshark.types.read_u16_le(data, pos)
     } else {
-        wasmshark.types.read_u16_be(data, offset)
+        wasmshark.types.read_u16_be(data, pos)
     }
 }
 
-priv fn read_u32(data: [u8], offset: u64, is_le: bool) -> Option<u32> {
-    if is_le {
-        wasmshark.types.read_u32_le(data, offset)
+priv fn block_u32(data: [u8], blk: BlockSlice, rel: u64) -> Option<u32> {
+    if rel > data.len() || blk.base > data.len() - rel {
+        return .None
+    }
+    let pos: u64 = blk.base + rel
+    if blk.is_le {
+        wasmshark.types.read_u32_le(data, pos)
     } else {
-        wasmshark.types.read_u32_be(data, offset)
+        wasmshark.types.read_u32_be(data, pos)
     }
 }
 
@@ -72,22 +94,61 @@ priv fn pow10_u64(exp: u8) -> u64 {
     acc
 }
 
+priv fn make_decimal_tsresol(exp: u8) -> TsResol {
+    if exp == 0 {
+        return TsResol {
+            is_binary: false,
+            exponent: 0,
+            dec_denom: 1,
+            dec_nsec_mul: 0,
+            dec_nsec_div: 1,
+        }
+    }
+    let denom: u64 = pow10_u64(exp)
+    if exp <= 9 {
+        TsResol {
+            is_binary: false,
+            exponent: exp,
+            dec_denom: denom,
+            dec_nsec_mul: pow10_u64(9 - exp),
+            dec_nsec_div: 1,
+        }
+    } else {
+        TsResol {
+            is_binary: false,
+            exponent: exp,
+            dec_denom: denom,
+            dec_nsec_mul: 1,
+            dec_nsec_div: pow10_u64(exp - 9),
+        }
+    }
+}
+
+priv fn make_binary_tsresol(exp: u8) -> TsResol {
+    TsResol {
+        is_binary: true,
+        exponent: exp,
+        dec_denom: 1,
+        dec_nsec_mul: 1,
+        dec_nsec_div: 1,
+    }
+}
+
 /// Converts a 64-bit `.pcapng` tick counter into `(ts_sec, ts_nsec)` using
-/// bounded, overflow-free `u64` arithmetic for both decimal (`10^-n`, `n <= 19`)
-/// and binary (`2^-n`, `n <= 63`) timestamp resolutions.
+/// bounded, overflow-free O(1) `u64` arithmetic for both decimal (`10^-n`,
+/// `n <= 19`) and binary (`2^-n`, `n <= 63`) timestamp resolutions.
 priv fn decode_timestamp(ticks: u64, resol: TsResol) -> (u64, u32) {
     let exp: u8 = resol.exponent
     if !resol.is_binary {
         if exp == 0 {
             return (ticks, 0)
         }
-        let denom: u64 = pow10_u64(exp)
-        let sec: u64 = ticks / denom
-        let rem: u64 = ticks % denom
+        let sec: u64 = ticks / resol.dec_denom
+        let rem: u64 = ticks % resol.dec_denom
         let nsec_u64: u64 = if exp <= 9 {
-            rem * pow10_u64(9 - exp)
+            rem * resol.dec_nsec_mul
         } else {
-            rem / pow10_u64(exp - 9)
+            rem / resol.dec_nsec_div
         }
         let clamped: u64 = if nsec_u64 >= NSEC_PER_SEC { NSEC_PER_SEC - 1 } else { nsec_u64 }
         return (sec, clamped.to_u32())
@@ -116,20 +177,18 @@ priv fn decode_timestamp(ticks: u64, resol: TsResol) -> (u64, u32) {
 }
 
 priv fn parse_idb_tsresol(data: [u8], opt_start: u64, opt_end: u64, is_le: bool) -> Result<TsResol, wasmshark.types.ParseError> {
-    let resol: TsResol = TsResol {
-        is_binary: false,
-        exponent: DEFAULT_DECIMAL_EXP,
-    }
+    let resol: TsResol = make_decimal_tsresol(DEFAULT_DECIMAL_EXP)
     let pos: u64 = opt_start
     while pos < opt_end {
         let rem: u64 = opt_end - pos
         if rem < 4 {
             return .Err(.CorruptHeader)
         }
-        let .Some(opt_code) = read_u16(data, pos, is_le) else {
+        let opt_blk: BlockSlice = BlockSlice { base: pos, is_le: is_le }
+        let .Some(opt_code) = block_u16(data, opt_blk, 0) else {
             return .Err(.CorruptHeader)
         }
-        let .Some(opt_len) = read_u16(data, pos + 2, is_le) else {
+        let .Some(opt_len) = block_u16(data, opt_blk, 2) else {
             return .Err(.CorruptHeader)
         }
         if opt_code == OPT_ENDOFOPT {
@@ -153,14 +212,12 @@ priv fn parse_idb_tsresol(data: [u8], opt_start: u64, opt_end: u64, is_le: bool)
                 if exp > MAX_BINARY_EXP {
                     return .Err(.InvalidTimestamp)
                 }
+                resol = make_binary_tsresol(exp)
             } else {
                 if exp > MAX_DECIMAL_EXP {
                     return .Err(.InvalidTimestamp)
                 }
-            }
-            resol = TsResol {
-                is_binary: is_bin,
-                exponent: exp,
+                resol = make_decimal_tsresol(exp)
             }
         }
         pos = pos + 4 + padded_len
@@ -183,6 +240,7 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
         return .Err(.InvalidMagic)
     }
 
+    let max_u32_u64: u64 = std.u32.MAX.to_u64()
     let packets: Vec<wasmshark.types.PacketMeta> = []
     let interfaces: Vec<InterfaceDesc> = []
     let has_section: bool = false
@@ -196,9 +254,6 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
     while offset < data.len() {
         let rem: u64 = data.len() - offset
         if rem < MIN_BLOCK_LEN.to_u64() {
-            if !has_section {
-                return .Err(.TooShort)
-            }
             truncated = true
             break
         }
@@ -210,9 +265,6 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
 
         if raw_type_le == BLOCK_TYPE_SHB {
             let .Some(bom_le) = wasmshark.types.read_u32_le(data, offset + 8) else {
-                if !has_section {
-                    return .Err(.TooShort)
-                }
                 truncated = true
                 break
             }
@@ -224,7 +276,8 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
                 return .Err(.InvalidMagic)
             }
 
-            let .Some(shb_total_len) = read_u32(data, offset + 4, next_le) else {
+            let shb_blk: BlockSlice = BlockSlice { base: offset, is_le: next_le }
+            let .Some(shb_total_len) = block_u32(data, shb_blk, 4) else {
                 return .Err(.TooShort)
             }
             if shb_total_len < MIN_SHB_LEN || (shb_total_len & 3) != 0 {
@@ -239,17 +292,17 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
                 break
             }
 
-            let .Some(trailing_shb_len) = read_u32(data, offset + shb_len_u64 - 4, next_le) else {
+            let .Some(trailing_shb_len) = block_u32(data, shb_blk, shb_len_u64 - 4) else {
                 return .Err(.CorruptHeader)
             }
             if trailing_shb_len != shb_total_len {
                 return .Err(.CorruptHeader)
             }
 
-            let .Some(ver_major) = read_u16(data, offset + 12, next_le) else {
+            let .Some(ver_major) = block_u16(data, shb_blk, 12) else {
                 return .Err(.CorruptHeader)
             }
-            let .Some(_ver_minor) = read_u16(data, offset + 14, next_le) else {
+            let .Some(_ver_minor) = block_u16(data, shb_blk, 14) else {
                 return .Err(.CorruptHeader)
             }
             if ver_major != 1 {
@@ -263,15 +316,12 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
             continue
         }
 
-        if !has_section {
-            return .Err(.InvalidMagic)
-        }
-
-        let .Some(block_type) = read_u32(data, offset, section_le) else {
+        let blk: BlockSlice = BlockSlice { base: offset, is_le: section_le }
+        let .Some(block_type) = block_u32(data, blk, 0) else {
             truncated = true
             break
         }
-        let .Some(block_total_len) = read_u32(data, offset + 4, section_le) else {
+        let .Some(block_total_len) = block_u32(data, blk, 4) else {
             truncated = true
             break
         }
@@ -294,7 +344,7 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
             break
         }
 
-        let .Some(trailing_len) = read_u32(data, offset + block_len_u64 - 4, section_le) else {
+        let .Some(trailing_len) = block_u32(data, blk, block_len_u64 - 4) else {
             return .Err(.CorruptHeader)
         }
         if trailing_len != block_total_len {
@@ -302,10 +352,10 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
         }
 
         if block_type == BLOCK_TYPE_IDB {
-            let .Some(link_type) = read_u16(data, offset + 8, section_le) else {
+            let .Some(link_type) = block_u16(data, blk, 8) else {
                 return .Err(.CorruptHeader)
             }
-            let .Some(snaplen) = read_u32(data, offset + 12, section_le) else {
+            let .Some(snaplen) = block_u32(data, blk, 12) else {
                 return .Err(.CorruptHeader)
             }
             let opt_start: u64 = offset + 16
@@ -324,23 +374,23 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
                 has_primary_link_type = true
             }
         } else if block_type == BLOCK_TYPE_EPB {
-            let .Some(interface_id) = read_u32(data, offset + 8, section_le) else {
+            let .Some(interface_id) = block_u32(data, blk, 8) else {
                 return .Err(.CorruptHeader)
             }
             let iface_idx: u64 = interface_id.to_u64()
             if iface_idx >= interfaces.len() {
                 return .Err(.CorruptHeader)
             }
-            let .Some(ts_high) = read_u32(data, offset + 12, section_le) else {
+            let .Some(ts_high) = block_u32(data, blk, 12) else {
                 return .Err(.CorruptHeader)
             }
-            let .Some(ts_low) = read_u32(data, offset + 16, section_le) else {
+            let .Some(ts_low) = block_u32(data, blk, 16) else {
                 return .Err(.CorruptHeader)
             }
-            let .Some(cap_len) = read_u32(data, offset + 20, section_le) else {
+            let .Some(cap_len) = block_u32(data, blk, 20) else {
                 return .Err(.CorruptHeader)
             }
-            let .Some(orig_len) = read_u32(data, offset + 24, section_le) else {
+            let .Some(orig_len) = block_u32(data, blk, 24) else {
                 return .Err(.CorruptHeader)
             }
 
@@ -351,7 +401,7 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
             }
 
             let data_offset_u64: u64 = offset + 28
-            if data_offset_u64 > MAX_U32_U64 {
+            if data_offset_u64 > max_u32_u64 {
                 truncated = true
                 break
             }
@@ -370,7 +420,7 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
                 link_type: iface.link_type.to_u32(),
                 interface_id: interface_id,
             })
-            if index == 4_294_967_295 {
+            if index == std.u32.MAX {
                 if offset + block_len_u64 < data.len() {
                     truncated = true
                 }
@@ -381,7 +431,7 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
             if interfaces.len() == 0 {
                 return .Err(.CorruptHeader)
             }
-            let .Some(orig_len) = read_u32(data, offset + 8, section_le) else {
+            let .Some(orig_len) = block_u32(data, blk, 8) else {
                 return .Err(.CorruptHeader)
             }
             let iface0: InterfaceDesc = interfaces[0]
@@ -396,7 +446,7 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
             }
 
             let data_offset_u64: u64 = offset + 12
-            if data_offset_u64 > MAX_U32_U64 {
+            if data_offset_u64 > max_u32_u64 {
                 truncated = true
                 break
             }
@@ -411,7 +461,7 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
                 link_type: iface0.link_type.to_u32(),
                 interface_id: 0,
             })
-            if index == 4_294_967_295 {
+            if index == std.u32.MAX {
                 if offset + block_len_u64 < data.len() {
                     truncated = true
                 }

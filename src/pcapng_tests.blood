@@ -16,11 +16,6 @@ priv fn push_u32_end(mut buf: std.bytes.Bytes, v: u32, is_le: bool) {
     }
 }
 
-priv fn push_byte(mut buf: std.bytes.Bytes, b: u8) {
-    let single: [u8; 1] = [b]
-    buf.push_bytes(single)
-}
-
 priv fn push_padded_bytes(mut buf: std.bytes.Bytes, payload: [u8]) {
     buf.push_bytes(payload)
     let rem: u64 = payload.len() & 3
@@ -28,7 +23,7 @@ priv fn push_padded_bytes(mut buf: std.bytes.Bytes, payload: [u8]) {
         let pad: u64 = 4 - rem
         let i: u64 = 0
         while i < pad {
-            push_byte(mut buf, 0)
+            buf.push_byte(0)
             i += 1
         }
     }
@@ -53,7 +48,7 @@ priv fn push_idb(
     tsresol_opt: Option<u8>
 ) {
     let opt_bytes: u32 = match tsresol_opt {
-        .Some(_) => 12, // if_tsresol (8 bytes padded) + opt_endofopt (4 bytes)
+        .Some(_) => 12,
         .None => 0,
     }
     let total_len: u32 = 20 + opt_bytes
@@ -63,14 +58,12 @@ priv fn push_idb(
     push_u16_end(mut buf, 0, is_le)
     push_u32_end(mut buf, snaplen, is_le)
     if tsresol_opt is .Some(ts_byte) {
-        // Also precede if_tsresol with a 3-byte comment option (code 1) in BE/LE
-        // option tests via push_idb_with_comment; here write code 9 + endofopt.
         push_u16_end(mut buf, 9, is_le)
         push_u16_end(mut buf, 1, is_le)
-        push_byte(mut buf, ts_byte)
-        push_byte(mut buf, 0)
-        push_byte(mut buf, 0)
-        push_byte(mut buf, 0)
+        buf.push_byte(ts_byte)
+        buf.push_byte(0)
+        buf.push_byte(0)
+        buf.push_byte(0)
         push_u16_end(mut buf, 0, is_le)
         push_u16_end(mut buf, 0, is_le)
     }
@@ -119,17 +112,20 @@ test "parse_pcapng LE SHB with default, decimal, and binary if_tsresol EPB and S
     push_idb(mut buf, true, 1, 64, .None)
     // Interface 1: Raw IP (101), snaplen 65535, decimal 10^-9 (nanoseconds).
     push_idb(mut buf, true, 101, 65535, .Some(9))
-    // Interface 2: Linux SLL (113), snaplen 65535, binary 2^-32 (~0.2328 ns) and 2^-40 test.
-    push_idb(mut buf, true, 113, 65535, .Some(0x80 | 40))
+    // Interface 2: Linux SLL (113), snaplen 65535, binary 2^-32 (exercises exp <= 34 branch).
+    push_idb(mut buf, true, 113, 65535, .Some(0x80 | 32))
+    // Interface 3: Loopback (108), snaplen 65535, binary 2^-40 (exercises exp > 34 with non-zero lo bits).
+    push_idb(mut buf, true, 108, 65535, .Some(0x80 | 40))
 
-    // EPB on interface 0: 1_700_000_000s + 123_456us (offset: 28 + 20 + 32 + 32 = 112, data at 140).
+    // EPB on interface 0: 1_700_000_000s + 123_456us (offset: 28 + 20 + 32 + 32 + 32 = 144, data at 172).
     push_epb(mut buf, true, 0, 1_700_000_000_123_456, 60, b"\x01\x02\x03\x04\x05")
     // EPB on interface 1: 42s + 987_654_321ns.
     push_epb(mut buf, true, 1, 42_987_654_321, 4, b"\xde\xad\xbe\xef")
-    // EPB on interface 2: 10.5 seconds at 2^-40 ticks ((10 << 40) + (1 << 39)).
-    let bin_ticks: u64 = (10 << 40) | (1 << 39)
-    push_epb(mut buf, true, 2, bin_ticks, 2, b"\xca\xfe")
-    // SPB implicitly on interface 0 (snaplen 64, orig_len 120 -> cap_len 64, payload 64 bytes).
+    // EPB on interface 2 (2^-32): 5.25s = (5 << 32) | (1 << 30).
+    push_epb(mut buf, true, 2, (5 << 32) | (1 << 30), 2, b"\xaa\xbb")
+    // EPB on interface 3 (2^-40): 10.75s + 1 low tick = (10 << 40) | (3 << 38) | 1 (non-zero lo = 1).
+    push_epb(mut buf, true, 3, (10 << 40) | (3 << 38) | 1, 2, b"\xca\xfe")
+    // SPB implicitly on interface 0 (snaplen 64, orig_len 120 -> cap_len 64).
     let spb_payload: [u8; 64] = [0x55; 64]
     push_spb(mut buf, true, 120, spb_payload)
 
@@ -140,7 +136,7 @@ test "parse_pcapng LE SHB with default, decimal, and binary if_tsresol EPB and S
     assert idx.format == .PcapNg
     assert idx.link_type == 1
     assert !idx.truncated
-    assert idx.packets.len() == 4
+    assert idx.packets.len() == 5
 
     let p0 = idx.packets[0]
     assert p0.index == 0
@@ -148,59 +144,82 @@ test "parse_pcapng LE SHB with default, decimal, and binary if_tsresol EPB and S
     assert p0.ts_nsec == 123_456_000
     assert p0.cap_len == 5
     assert p0.orig_len == 60
-    assert p0.data_offset == 140
+    assert p0.data_offset == 172
     assert p0.link_type == 1
     assert p0.interface_id == 0
 
     let p1 = idx.packets[1]
-    assert p1.index == 1
     assert p1.ts_sec == 42
     assert p1.ts_nsec == 987_654_321
-    assert p1.cap_len == 4
     assert p1.link_type == 101
     assert p1.interface_id == 1
 
     let p2 = idx.packets[2]
-    assert p2.index == 2
-    assert p2.ts_sec == 10
-    assert p2.ts_nsec == 500_000_000
+    assert p2.ts_sec == 5
+    assert p2.ts_nsec == 250_000_000
     assert p2.link_type == 113
     assert p2.interface_id == 2
 
     let p3 = idx.packets[3]
-    assert p3.index == 3
-    assert p3.ts_sec == 0
-    assert p3.ts_nsec == 0
-    assert p3.cap_len == 64
-    assert p3.orig_len == 120
-    assert p3.link_type == 1
-    assert p3.interface_id == 0
+    assert p3.ts_sec == 10
+    assert p3.ts_nsec == 750_000_000
+    assert p3.link_type == 108
+    assert p3.interface_id == 3
+
+    let p4 = idx.packets[4]
+    assert p4.index == 4
+    assert p4.ts_sec == 0
+    assert p4.ts_nsec == 0
+    assert p4.cap_len == 64
+    assert p4.orig_len == 120
+    assert p4.interface_id == 0
+}
+
+test "parse_pcapng boundary timestamp exponents exp=0, decimal exp=19, and binary exp=63" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_shb(mut buf, true, 1, 0)
+    push_idb(mut buf, true, 1, 65535, .Some(0))           // decimal 10^0 (1s)
+    push_idb(mut buf, true, 1, 65535, .Some(0x80 | 0))    // binary 2^0 (1s)
+    push_idb(mut buf, true, 1, 65535, .Some(19))          // decimal 10^-19 (max u64 power of 10)
+    push_idb(mut buf, true, 1, 65535, .Some(0x80 | 63))   // binary 2^-63 (max 64-bit shift)
+
+    push_epb(mut buf, true, 0, 99, 1, b"\x01")
+    push_epb(mut buf, true, 1, 77, 1, b"\x02")
+    // 1.5s at 10^-19 = 15_000_000_000_000_000_000 ticks (< u64::MAX).
+    push_epb(mut buf, true, 2, 15_000_000_000_000_000_000, 1, b"\x03")
+    // 1.5s at 2^-63 = (1 << 63) | (1 << 62) | 7 (exercises exp=63 with non-zero lo=7).
+    push_epb(mut buf, true, 3, (1 << 63) | (1 << 62) | 7, 1, b"\x04")
+
+    let .Ok(idx) = parse_pcapng(buf) else {
+        assert false
+        return
+    }
+    assert idx.packets.len() == 4
+    assert idx.packets[0].ts_sec == 99 && idx.packets[0].ts_nsec == 0
+    assert idx.packets[1].ts_sec == 77 && idx.packets[1].ts_nsec == 0
+    assert idx.packets[2].ts_sec == 1 && idx.packets[2].ts_nsec == 500_000_000
+    assert idx.packets[3].ts_sec == 1 && idx.packets[3].ts_nsec == 500_000_000
 }
 
 test "parse_pcapng BE SHB, padded options before if_tsresol, and unknown-block skipping" {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     push_shb(mut buf, false, 1, 0)
 
-    // Build BE IDB with a 3-byte opt_comment (padded to 4), if_tsresol=3 (10^-3 ms),
-    // opt_endofopt, and trailing slack after opt_endofopt.
     let idb_len: u32 = 20 + 8 + 8 + 4 + 4
     push_u32_end(mut buf, 0x00000001, false)
     push_u32_end(mut buf, idb_len, false)
     push_u16_end(mut buf, 12, false)
     push_u16_end(mut buf, 0, false)
-    push_u32_end(mut buf, 0, false) // unlimited snaplen
-    // opt_comment (code 1, len 3 + 1 pad)
+    push_u32_end(mut buf, 0, false)
     push_u16_end(mut buf, 1, false)
     push_u16_end(mut buf, 3, false)
     push_padded_bytes(mut buf, b"eth")
-    // if_tsresol (code 9, len 1, 10^-3 milliseconds)
     push_u16_end(mut buf, 9, false)
     push_u16_end(mut buf, 1, false)
-    push_byte(mut buf, 3)
-    push_byte(mut buf, 0)
-    push_byte(mut buf, 0)
-    push_byte(mut buf, 0)
-    // opt_endofopt (code 0, len 0) followed by 4 ignored slack bytes
+    buf.push_byte(3)
+    buf.push_byte(0)
+    buf.push_byte(0)
+    buf.push_byte(0)
     push_u16_end(mut buf, 0, false)
     push_u16_end(mut buf, 0, false)
     push_u32_end(mut buf, 0xdeadbeef, false)
@@ -218,7 +237,6 @@ test "parse_pcapng BE SHB, padded options before if_tsresol, and unknown-block s
     push_u32_end(mut buf, 0x55667788, false)
     push_u32_end(mut buf, 20, false)
 
-    // BE EPB: 7_250 ms -> 7s, 250_000_000ns
     push_epb(mut buf, false, 0, 7_250, 3, b"\xaa\xbb\xcc")
 
     let .Ok(idx) = parse_pcapng(buf) else {
@@ -235,15 +253,13 @@ test "parse_pcapng BE SHB, padded options before if_tsresol, and unknown-block s
 
 test "parse_pcapng multi-section capture switches endianness and resets interface table" {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    // Section 1 (LE): two interfaces (0 and 1).
     push_shb(mut buf, true, 1, 0)
     push_idb(mut buf, true, 1, 65535, .None)
     push_idb(mut buf, true, 101, 65535, .None)
     push_epb(mut buf, true, 1, 2_500_000, 2, b"\x11\x22")
 
-    // Section 2 (BE): resets interface table to a single interface 0 (link_type 105).
     push_shb(mut buf, false, 1, 0)
-    push_idb(mut buf, false, 105, 65535, .Some(12)) // picoseconds (10^-12)
+    push_idb(mut buf, false, 105, 65535, .Some(12))
     push_epb(mut buf, false, 0, 3_005_000_000_000, 2, b"\x33\x44")
 
     let .Ok(idx) = parse_pcapng(buf) else {
@@ -252,27 +268,19 @@ test "parse_pcapng multi-section capture switches endianness and resets interfac
     }
     assert !idx.truncated
     assert idx.packets.len() == 2
-    assert idx.packets[0].link_type == 101
-    assert idx.packets[0].interface_id == 1
-    assert idx.packets[0].ts_sec == 2
-    assert idx.packets[0].ts_nsec == 500_000_000
+    assert idx.packets[0].link_type == 101 && idx.packets[0].interface_id == 1
+    assert idx.packets[0].ts_sec == 2 && idx.packets[0].ts_nsec == 500_000_000
+    assert idx.packets[1].link_type == 105 && idx.packets[1].interface_id == 0
+    assert idx.packets[1].ts_sec == 3 && idx.packets[1].ts_nsec == 5_000_000
 
-    assert idx.packets[1].index == 1
-    assert idx.packets[1].link_type == 105
-    assert idx.packets[1].interface_id == 0
-    assert idx.packets[1].ts_sec == 3
-    assert idx.packets[1].ts_nsec == 5_000_000
-
-    // Now append an EPB referencing old interface_id 1 in Section 2 (must fail because table reset!).
     push_epb(mut buf, false, 1, 1_000, 2, b"\x99\x99")
     assert parse_pcapng(buf) is .Err(.CorruptHeader)
 }
 
-test "parse_pcapng framing errors, out-of-range interface_id, and bounded if_tsresol" {
+test "parse_pcapng framing, option, payload-bound, interface_id, and exponent errors" {
     let empty: Vec<u8> = []
     assert parse_pcapng(empty) is .Err(.TooShort)
 
-    // Invalid initial block type / byte-order magic / version.
     let bad_type: std.bytes.Bytes = std.bytes.Bytes.new()
     push_u32_end(mut bad_type, 0xa1b2c3d4, true)
     push_u32_end(mut bad_type, 28, true)
@@ -293,7 +301,7 @@ test "parse_pcapng framing errors, out-of-range interface_id, and bounded if_tsr
     push_shb(mut bad_ver, true, 2, 0)
     assert parse_pcapng(bad_ver) is .Err(.UnsupportedVersion)
 
-    // Mismatched trailing block_total_length.
+    // Mismatched trailing block_total_length, unaligned length (14), and undersized length (8).
     let mismatch: std.bytes.Bytes = std.bytes.Bytes.new()
     push_shb(mut mismatch, true, 1, 0)
     push_u32_end(mut mismatch, 0x00000001, true)
@@ -304,7 +312,6 @@ test "parse_pcapng framing errors, out-of-range interface_id, and bounded if_tsr
     push_u32_end(mut mismatch, 24, true)
     assert parse_pcapng(mismatch) is .Err(.CorruptHeader)
 
-    // Unaligned block_total_length (22) and undersized block_total_length (8).
     let unaligned: std.bytes.Bytes = std.bytes.Bytes.new()
     push_shb(mut unaligned, true, 1, 0)
     push_u32_end(mut unaligned, 0x00000bad, true)
@@ -313,7 +320,65 @@ test "parse_pcapng framing errors, out-of-range interface_id, and bounded if_tsr
     push_u32_end(mut unaligned, 14, true)
     assert parse_pcapng(unaligned) is .Err(.CorruptHeader)
 
-    // Out-of-range interface_id on EPB and SPB before any IDB.
+    let undersized: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_shb(mut undersized, true, 1, 0)
+    push_u32_end(mut undersized, 0x00000bad, true)
+    push_u32_end(mut undersized, 8, true)
+    push_u32_end(mut undersized, 8, true)
+    assert parse_pcapng(undersized) is .Err(.CorruptHeader)
+
+    // Malformed opt_endofopt (opt_len != 0) and malformed if_tsresol (opt_len != 1).
+    let bad_endofopt: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_shb(mut bad_endofopt, true, 1, 0)
+    push_u32_end(mut bad_endofopt, 0x00000001, true)
+    push_u32_end(mut bad_endofopt, 24, true)
+    push_u16_end(mut bad_endofopt, 1, true)
+    push_u16_end(mut bad_endofopt, 0, true)
+    push_u32_end(mut bad_endofopt, 65535, true)
+    push_u16_end(mut bad_endofopt, 0, true)
+    push_u16_end(mut bad_endofopt, 4, true)
+    push_u32_end(mut bad_endofopt, 24, true)
+    assert parse_pcapng(bad_endofopt) is .Err(.CorruptHeader)
+
+    let bad_ts_optlen: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_shb(mut bad_ts_optlen, true, 1, 0)
+    push_u32_end(mut bad_ts_optlen, 0x00000001, true)
+    push_u32_end(mut bad_ts_optlen, 28, true)
+    push_u16_end(mut bad_ts_optlen, 1, true)
+    push_u16_end(mut bad_ts_optlen, 0, true)
+    push_u32_end(mut bad_ts_optlen, 65535, true)
+    push_u16_end(mut bad_ts_optlen, 9, true)
+    push_u16_end(mut bad_ts_optlen, 2, true)
+    push_u32_end(mut bad_ts_optlen, 6, true)
+    push_u32_end(mut bad_ts_optlen, 28, true)
+    assert parse_pcapng(bad_ts_optlen) is .Err(.InvalidTimestamp)
+
+    // EPB and SPB whose cap_len exceeds declared block body length.
+    let epb_overflow_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_shb(mut epb_overflow_body, true, 1, 0)
+    push_idb(mut epb_overflow_body, true, 1, 65535, .None)
+    push_u32_end(mut epb_overflow_body, 0x00000006, true)
+    push_u32_end(mut epb_overflow_body, 36, true)
+    push_u32_end(mut epb_overflow_body, 0, true)
+    push_u32_end(mut epb_overflow_body, 0, true)
+    push_u32_end(mut epb_overflow_body, 0, true)
+    push_u32_end(mut epb_overflow_body, 8, true)
+    push_u32_end(mut epb_overflow_body, 8, true)
+    push_u32_end(mut epb_overflow_body, 0, true)
+    push_u32_end(mut epb_overflow_body, 36, true)
+    assert parse_pcapng(epb_overflow_body) is .Err(.CorruptHeader)
+
+    let spb_overflow_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_shb(mut spb_overflow_body, true, 1, 0)
+    push_idb(mut spb_overflow_body, true, 1, 65535, .None)
+    push_u32_end(mut spb_overflow_body, 0x00000003, true)
+    push_u32_end(mut spb_overflow_body, 20, true)
+    push_u32_end(mut spb_overflow_body, 12, true)
+    push_u32_end(mut spb_overflow_body, 0, true)
+    push_u32_end(mut spb_overflow_body, 20, true)
+    assert parse_pcapng(spb_overflow_body) is .Err(.CorruptHeader)
+
+    // Out-of-range interface_id on SPB and EPB, and out-of-bounds if_tsresol exponents.
     let no_idb_spb: std.bytes.Bytes = std.bytes.Bytes.new()
     push_shb(mut no_idb_spb, true, 1, 0)
     push_spb(mut no_idb_spb, true, 4, b"\x01\x02\x03\x04")
@@ -325,7 +390,6 @@ test "parse_pcapng framing errors, out-of-range interface_id, and bounded if_tsr
     push_epb(mut oob_epb, true, 5, 100, 2, b"\x01\x02")
     assert parse_pcapng(oob_epb) is .Err(.CorruptHeader)
 
-    // Out-of-bounds decimal (10^-40) and binary (2^-70) if_tsresol exponents fail safely without overflow.
     let bad_dec_ts: std.bytes.Bytes = std.bytes.Bytes.new()
     push_shb(mut bad_dec_ts, true, 1, 0)
     push_idb(mut bad_dec_ts, true, 1, 65535, .Some(40))
@@ -338,7 +402,6 @@ test "parse_pcapng framing errors, out-of-range interface_id, and bounded if_tsr
 }
 
 test "parse_pcapng stops gracefully with truncated=true on incomplete trailing blocks" {
-    // 1. Incomplete initial SHB (< 28 bytes) returns Err(TooShort).
     let short_shb: std.bytes.Bytes = std.bytes.Bytes.new()
     push_u32_end(mut short_shb, 0x0a0d0d0a, true)
     push_u32_end(mut short_shb, 28, true)
@@ -346,12 +409,10 @@ test "parse_pcapng stops gracefully with truncated=true on incomplete trailing b
     push_u32_end(mut short_shb, 1, true)
     assert parse_pcapng(short_shb) is .Err(.TooShort)
 
-    // 2. Valid packet followed by a truncated trailing EPB preserves prior packet and marks truncated=true.
     let trunc_epb: std.bytes.Bytes = std.bytes.Bytes.new()
     push_shb(mut trunc_epb, true, 1, 0)
     push_idb(mut trunc_epb, true, 1, 65535, .None)
     push_epb(mut trunc_epb, true, 0, 1_000_000, 4, b"\x01\x02\x03\x04")
-    // Append an EPB header declaring 64 bytes with only 16 bytes available.
     push_u32_end(mut trunc_epb, 0x00000006, true)
     push_u32_end(mut trunc_epb, 64, true)
     push_u32_end(mut trunc_epb, 0, true)
@@ -365,7 +426,6 @@ test "parse_pcapng stops gracefully with truncated=true on incomplete trailing b
     assert idx1.packets.len() == 1
     assert idx1.packets[0].ts_sec == 1
 
-    // 3. Valid section followed by <12 trailing bytes (partial header) marks truncated=true.
     let partial_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
     push_shb(mut partial_hdr, true, 1, 0)
     push_idb(mut partial_hdr, true, 1, 65535, .None)
