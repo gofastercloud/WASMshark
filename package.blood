@@ -1,3 +1,18 @@
+// Note: Blood v0.0.23 requires declaring exported and C-linked FFI symbols in
+// `package.blood` (`blood guide ffi`) to compile `@export` WASM32 entry points.
 Package {
     name: "wasmshark"
+    ffi: Ffi {
+        symbols: [
+            "alloc",
+            "dealloc",
+            "parse_capture",
+            "result_ptr",
+            "result_len",
+            "wasmshark_rt_*",
+        ]
+        common: Link {
+            c_sources: ["src/wasm_abi_state.c"]
+        }
+    }
 }

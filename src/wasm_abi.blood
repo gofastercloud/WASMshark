@@ -1,0 +1,228 @@
+namespace wasmshark.wasm_abi
+
+// Freestanding WASM32 linear-memory ABI for WASMshark.
+// Note: Ticket #29 Exclusions prohibit modifying `src/types.blood`,
+// `src/pcap.blood`, or `src/pcapng.blood`, so format auto-detection reuses
+// the container magic constants exported by `wasmshark.pcap` and
+// `wasmshark.pcapng` directly without duplication.
+//
+// Binary Result Buffer Layout (little-endian):
+//   Header (16 bytes):
+//     [0..4]   status: u32       (0 = OK; 1..=8 = deterministic STATUS_* error code)
+//     [4..8]   format: u32       (0 = Unknown, 1 = Pcap, 2 = PcapNg)
+//     [8..12]  packet_count: u32 (number of 36-byte packet index records)
+//     [12..16] flags: u32        (bit 0 = 1 when stream had trailing truncation)
+//
+//   Packet Record (36 bytes x packet_count):
+//     [0..4]   index: u32
+//     [4..12]  ts_sec: u64
+//     [12..16] ts_nsec: u32
+//     [16..20] cap_len: u32
+//     [20..24] orig_len: u32
+//     [24..28] data_offset: u32
+//     [28..32] link_type: u32
+//     [32..36] interface_id: u32
+
+pub const HEADER_LEN: u32 = 16
+pub const RECORD_LEN: u32 = 36
+
+pub const STATUS_OK: u32 = 0
+pub const STATUS_NULL_OR_EMPTY: u32 = 1
+pub const STATUS_TOO_SHORT: u32 = 2
+pub const STATUS_INVALID_MAGIC: u32 = 3
+pub const STATUS_UNSUPPORTED_VERSION: u32 = 4
+pub const STATUS_INVALID_TIMESTAMP: u32 = 5
+pub const STATUS_CORRUPT_HEADER: u32 = 6
+pub const STATUS_ALLOC_FAILED: u32 = 7
+pub const STATUS_OUT_OF_BOUNDS: u32 = 8
+
+pub const FORMAT_UNKNOWN: u32 = 0
+pub const FORMAT_PCAP: u32 = 1
+pub const FORMAT_PCAPNG: u32 = 2
+
+pub const FLAG_TRUNCATED: u32 = 1
+
+const MAX_SERIALISED_PACKETS: u64 = 119_304_646
+
+priv extern service AbiRt {
+    fn rt_alloc(len: u32) -> u32 = "wasmshark_rt_alloc"
+    fn rt_dealloc(ptr: u32, len: u32) = "wasmshark_rt_dealloc"
+    fn rt_read_magic_le(ptr: u32, len: u32) -> u64 = "wasmshark_rt_read_magic_le"
+    fn rt_copy_in(src_ptr: u32, @ptr mut dst: [u8], len: u32) -> u32 = "wasmshark_rt_copy_in"
+    fn rt_publish_result(@ptr src: [u8], len: u32) -> u32 = "wasmshark_rt_publish_result"
+    fn rt_result_ptr() -> u32 = "wasmshark_rt_result_ptr"
+    fn rt_result_len() -> u32 = "wasmshark_rt_result_len"
+}
+
+priv fn format_to_code(fmt: wasmshark.types.CaptureFormat) -> u32 {
+    match fmt {
+        .Pcap => FORMAT_PCAP,
+        .PcapNg => FORMAT_PCAPNG,
+    }
+}
+
+priv fn parse_error_to_status(err: wasmshark.types.ParseError) -> u32 {
+    match err {
+        .TooShort => STATUS_TOO_SHORT,
+        .InvalidMagic => STATUS_INVALID_MAGIC,
+        .UnsupportedVersion => STATUS_UNSUPPORTED_VERSION,
+        .InvalidTimestamp => STATUS_INVALID_TIMESTAMP,
+        .CorruptHeader => STATUS_CORRUPT_HEADER,
+    }
+}
+
+priv fn detect_magic_format(magic_le: u32) -> Option<wasmshark.types.CaptureFormat> {
+    if magic_le == wasmshark.pcapng.BLOCK_TYPE_SHB {
+        .Some(.PcapNg)
+    } else if magic_le == wasmshark.pcap.MAGIC_LE_USEC ||
+        magic_le == wasmshark.pcap.MAGIC_BE_USEC ||
+        magic_le == wasmshark.pcap.MAGIC_LE_NSEC ||
+        magic_le == wasmshark.pcap.MAGIC_BE_NSEC {
+        .Some(.Pcap)
+    } else {
+        .None
+    }
+}
+
+priv fn encode_error_header(status: u32, format: u32) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HEADER_LEN.to_u64())
+    out.push_u32_le(status)
+    out.push_u32_le(format)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out
+}
+
+/// Serialises a parsed `CaptureIndex` into the deterministic 16-byte header +
+/// `36 * packet_count` little-endian binary result format.
+pub fn encode_capture_index(idx: wasmshark.types.CaptureIndex) -> Result<std.bytes.Bytes, u32> {
+    let count_u64: u64 = idx.packets.len()
+    if count_u64 > MAX_SERIALISED_PACKETS {
+        return .Err(STATUS_ALLOC_FAILED)
+    }
+    let total_bytes: u64 = HEADER_LEN.to_u64() + (count_u64 * RECORD_LEN.to_u64())
+    let flags: u32 = if idx.truncated { FLAG_TRUNCATED } else { 0 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    out.push_u32_le(STATUS_OK)
+    out.push_u32_le(format_to_code(idx.format))
+    out.push_u32_le(count_u64.to_u32())
+    out.push_u32_le(flags)
+
+    for pkt in idx.packets {
+        out.push_u32_le(pkt.index)
+        out.push_u64_le(pkt.ts_sec)
+        out.push_u32_le(pkt.ts_nsec)
+        out.push_u32_le(pkt.cap_len)
+        out.push_u32_le(pkt.orig_len)
+        out.push_u32_le(pkt.data_offset)
+        out.push_u32_le(pkt.link_type)
+        out.push_u32_le(pkt.interface_id)
+    }
+    .Ok(out)
+}
+
+priv fn publish_bytes(buf: std.bytes.Bytes, status: u32) -> u32 needs { AbiRt } {
+    let view_bytes: [u8] = buf.view_of()
+    let ok: u32 = AbiRt.rt_publish_result(view_bytes, view_bytes.len().to_u32())
+    if ok == 0 {
+        STATUS_ALLOC_FAILED
+    } else {
+        status
+    }
+}
+
+priv fn publish_error(status: u32, format: u32) -> u32 needs { AbiRt } {
+    let hdr: std.bytes.Bytes = encode_error_header(status, format)
+    publish_bytes(hdr, status)
+}
+
+priv fn parse_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
+    if ptr == 0 || len == 0 {
+        return publish_error(STATUS_NULL_OR_EMPTY, FORMAT_UNKNOWN)
+    }
+    let packed_magic: u64 = AbiRt.rt_read_magic_le(ptr, len)
+    let tag: u64 = packed_magic >> 32
+    if tag == 0 {
+        return publish_error(STATUS_OUT_OF_BOUNDS, FORMAT_UNKNOWN)
+    }
+    if tag == 2 {
+        return publish_error(STATUS_TOO_SHORT, FORMAT_UNKNOWN)
+    }
+
+    let magic_le: u32 = (packed_magic & 0xffff_ffff).to_u32()
+    let .Some(detected_fmt) = detect_magic_format(magic_le) else {
+        return publish_error(STATUS_INVALID_MAGIC, FORMAT_UNKNOWN)
+    }
+
+    let fmt_code: u32 = format_to_code(detected_fmt)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(len.to_u64())
+    let dst: [u8] = raw.slice_mut(0, len.to_u64())
+    let copy_ok: u32 = AbiRt.rt_copy_in(ptr, mut dst, len)
+    if copy_ok == 0 {
+        return publish_error(STATUS_OUT_OF_BOUNDS, fmt_code)
+    }
+
+    let parsed: Result<wasmshark.types.CaptureIndex, wasmshark.types.ParseError> = match detected_fmt {
+        .Pcap => wasmshark.pcap.parse_pcap(raw),
+        .PcapNg => wasmshark.pcapng.parse_pcapng(raw),
+    }
+
+    match parsed {
+        .Ok(idx) => {
+            match encode_capture_index(idx) {
+                .Ok(encoded) => publish_bytes(encoded, STATUS_OK),
+                .Err(err_code) => publish_error(err_code, fmt_code),
+            }
+        }
+        .Err(parse_err) => publish_error(parse_error_to_status(parse_err), fmt_code),
+    }
+}
+
+/// Allocates `len` bytes in WASM linear memory, returning 0 on zero-length or OOM.
+@export("alloc")
+pub fn alloc(len: u32) -> u32 {
+    if len == 0 {
+        return 0
+    }
+    provide { AbiRt } {
+        AbiRt.rt_alloc(len)
+    }
+}
+
+/// Releases a linear-memory region previously returned by `alloc` or `result_ptr`.
+@export("dealloc")
+pub fn dealloc(ptr: u32, len: u32) {
+    if ptr == 0 || len == 0 {
+        return
+    }
+    provide { AbiRt } {
+        AbiRt.rt_dealloc(ptr, len)
+    }
+}
+
+/// Auto-detects `.pcap` or `.pcapng` capture bytes at `[ptr, ptr + len)`, parses
+/// packet index metadata without trapping, serialises the little-endian result
+/// buffer retrievable via `result_ptr()` / `result_len()`, and returns `0` on
+/// success or a deterministic non-zero `STATUS_*` code on failure.
+@export("parse_capture")
+pub fn parse_capture(ptr: u32, len: u32) -> u32 {
+    provide { AbiRt } {
+        parse_capture_impl(ptr, len)
+    }
+}
+
+/// Returns the linear-memory byte offset of the most recent serialised result buffer.
+@export("result_ptr")
+pub fn result_ptr() -> u32 {
+    provide { AbiRt } {
+        AbiRt.rt_result_ptr()
+    }
+}
+
+/// Returns the byte length of the most recent serialised result buffer.
+@export("result_len")
+pub fn result_len() -> u32 {
+    provide { AbiRt } {
+        AbiRt.rt_result_len()
+    }
+}

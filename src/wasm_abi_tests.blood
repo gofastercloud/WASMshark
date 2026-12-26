@@ -1,0 +1,255 @@
+namespace wasmshark.wasm_abi
+
+priv extern service TestMemRt {
+    fn rt_write_span(dst_ptr: u32, @ptr src: [u8], len: u32) -> u32 = "wasmshark_rt_write_span"
+    fn rt_copy_in(src_ptr: u32, @ptr mut dst: [u8], len: u32) -> u32 = "wasmshark_rt_copy_in"
+}
+
+priv fn write_linear_bytes(ptr: u32, data: [u8]) needs { TestMemRt } {
+    assert ptr != 0
+    let ok: u32 = TestMemRt.rt_write_span(ptr, data, data.len().to_u32())
+    assert ok == 1
+}
+
+priv fn copy_linear_bytes(rptr: u32, rlen: u32) -> std.bytes.Bytes needs { TestMemRt } {
+    assert rptr != 0
+    assert rlen >= HEADER_LEN
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(rlen.to_u64())
+    let dst: [u8] = out.slice_mut(0, rlen.to_u64())
+    let ok: u32 = TestMemRt.rt_copy_in(rptr, mut dst, rlen)
+    assert ok == 1
+    out
+}
+
+priv fn build_sample_pcap_le() -> std.bytes.Bytes {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u32_le(0xa1b2c3d4)
+    buf.push_u16_le(2)
+    buf.push_u16_le(4)
+    buf.push_u32_le(0)
+    buf.push_u32_le(0)
+    buf.push_u32_le(65535)
+    buf.push_u32_le(1)
+    // Packet 0: ts=1700000000s + 123456us, cap=4, orig=64, offset=24+16=40
+    buf.push_u32_le(1_700_000_000)
+    buf.push_u32_le(123_456)
+    buf.push_u32_le(4)
+    buf.push_u32_le(64)
+    buf.push_bytes(b"\xde\xad\xbe\xef")
+    // Packet 1: ts=1700000002s + 500us, cap=2, orig=60, offset=44+16=60
+    buf.push_u32_le(1_700_000_002)
+    buf.push_u32_le(500)
+    buf.push_u32_le(2)
+    buf.push_u32_le(60)
+    buf.push_bytes(b"\xca\xfe")
+    buf
+}
+
+priv fn build_sample_pcapng_le() -> std.bytes.Bytes {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    // SHB (28 bytes)
+    buf.push_u32_le(0x0a0d0d0a)
+    buf.push_u32_le(28)
+    buf.push_u32_le(0x1a2b3c4d)
+    buf.push_u16_le(1)
+    buf.push_u16_le(0)
+    buf.push_u64_le(0xffff_ffff_ffff_ffff)
+    buf.push_u32_le(28)
+    // IDB 0: Ethernet (link_type=1), 20 bytes
+    buf.push_u32_le(0x00000001)
+    buf.push_u32_le(20)
+    buf.push_u16_le(1)
+    buf.push_u16_le(0)
+    buf.push_u32_le(65535)
+    buf.push_u32_le(20)
+    // IDB 1: Raw IP (link_type=101), 20 bytes
+    buf.push_u32_le(0x00000001)
+    buf.push_u32_le(20)
+    buf.push_u16_le(101)
+    buf.push_u16_le(0)
+    buf.push_u32_le(65535)
+    buf.push_u32_le(20)
+    // EPB on interface 1: ts=5_250_000us (5s, 250_000_000ns), cap=3, orig=42, padded=4 -> 36 bytes
+    // Offset of EPB is 28 + 20 + 20 = 68; data_offset = 68 + 28 = 96
+    let ticks: u64 = 5_250_000
+    buf.push_u32_le(0x00000006)
+    buf.push_u32_le(36)
+    buf.push_u32_le(1)
+    buf.push_u32_le((ticks >> 32).to_u32())
+    buf.push_u32_le((ticks & 0xffff_ffff).to_u32())
+    buf.push_u32_le(3)
+    buf.push_u32_le(42)
+    buf.push_bytes(b"\x11\x22\x33\x00")
+    buf.push_u32_le(36)
+    buf
+}
+
+test "wasm_abi auto-detects pcap and serialises 16+36*N binary layout" {
+    provide { TestMemRt } {
+        let pcap: std.bytes.Bytes = build_sample_pcap_le()
+        let in_len: u32 = pcap.len().to_u32()
+        let in_ptr: u32 = alloc(in_len)
+        write_linear_bytes(in_ptr, pcap)
+
+        let status: u32 = parse_capture(in_ptr, in_len)
+        dealloc(in_ptr, in_len)
+
+        assert status == STATUS_OK
+        assert result_len() == HEADER_LEN + (2 * RECORD_LEN)
+
+        let res: std.bytes.Bytes = copy_linear_bytes(result_ptr(), result_len())
+        assert wasmshark.types.read_u32_le(res, 0) == .Some(STATUS_OK)
+        assert wasmshark.types.read_u32_le(res, 4) == .Some(FORMAT_PCAP)
+        assert wasmshark.types.read_u32_le(res, 8) == .Some(2)
+        assert wasmshark.types.read_u32_le(res, 12) == .Some(0)
+
+        // Record 0 at byte offset 16
+        assert wasmshark.types.read_u32_le(res, 16) == .Some(0)
+        assert wasmshark.types.read_u64_le(res, 20) == .Some(1_700_000_000)
+        assert wasmshark.types.read_u32_le(res, 28) == .Some(123_456_000)
+        assert wasmshark.types.read_u32_le(res, 32) == .Some(4)
+        assert wasmshark.types.read_u32_le(res, 36) == .Some(64)
+        assert wasmshark.types.read_u32_le(res, 40) == .Some(40)
+        assert wasmshark.types.read_u32_le(res, 44) == .Some(1)
+        assert wasmshark.types.read_u32_le(res, 48) == .Some(0)
+
+        // Record 1 at byte offset 52
+        assert wasmshark.types.read_u32_le(res, 52) == .Some(1)
+        assert wasmshark.types.read_u64_le(res, 56) == .Some(1_700_000_002)
+        assert wasmshark.types.read_u32_le(res, 64) == .Some(500_000)
+        assert wasmshark.types.read_u32_le(res, 68) == .Some(2)
+        assert wasmshark.types.read_u32_le(res, 72) == .Some(60)
+        assert wasmshark.types.read_u32_le(res, 76) == .Some(60)
+        assert wasmshark.types.read_u32_le(res, 80) == .Some(1)
+        assert wasmshark.types.read_u32_le(res, 84) == .Some(0)
+    }
+}
+
+test "wasm_abi auto-detects pcapng and encodes interface_id and link_type" {
+    provide { TestMemRt } {
+        let ng: std.bytes.Bytes = build_sample_pcapng_le()
+        let in_len: u32 = ng.len().to_u32()
+        let in_ptr: u32 = alloc(in_len)
+        write_linear_bytes(in_ptr, ng)
+
+        let status: u32 = parse_capture(in_ptr, in_len)
+        dealloc(in_ptr, in_len)
+
+        assert status == STATUS_OK
+        assert result_len() == HEADER_LEN + RECORD_LEN
+
+        let res: std.bytes.Bytes = copy_linear_bytes(result_ptr(), result_len())
+        assert wasmshark.types.read_u32_le(res, 0) == .Some(STATUS_OK)
+        assert wasmshark.types.read_u32_le(res, 4) == .Some(FORMAT_PCAPNG)
+        assert wasmshark.types.read_u32_le(res, 8) == .Some(1)
+        assert wasmshark.types.read_u32_le(res, 12) == .Some(0)
+
+        assert wasmshark.types.read_u32_le(res, 16) == .Some(0)
+        assert wasmshark.types.read_u64_le(res, 20) == .Some(5)
+        assert wasmshark.types.read_u32_le(res, 28) == .Some(250_000_000)
+        assert wasmshark.types.read_u32_le(res, 32) == .Some(3)
+        assert wasmshark.types.read_u32_le(res, 36) == .Some(42)
+        assert wasmshark.types.read_u32_le(res, 40) == .Some(96)
+        assert wasmshark.types.read_u32_le(res, 44) == .Some(101)
+        assert wasmshark.types.read_u32_le(res, 48) == .Some(1)
+
+        // Caller-side dealloc of result buffer must not double-free on subsequent parse_capture.
+        dealloc(result_ptr(), result_len())
+        assert result_ptr() == 0
+        assert result_len() == 0
+    }
+}
+
+test "wasm_abi sets FLAG_TRUNCATED on truncated pcap and pcapng streams" {
+    provide { TestMemRt } {
+        let pcap: std.bytes.Bytes = build_sample_pcap_le()
+        pcap.push_u32_le(1_700_000_009)
+        pcap.push_u32_le(0)
+        let p_len: u32 = pcap.len().to_u32()
+        let p_ptr: u32 = alloc(p_len)
+        write_linear_bytes(p_ptr, pcap)
+        assert parse_capture(p_ptr, p_len) == STATUS_OK
+        dealloc(p_ptr, p_len)
+
+        let p_res: std.bytes.Bytes = copy_linear_bytes(result_ptr(), result_len())
+        assert wasmshark.types.read_u32_le(p_res, 8) == .Some(2)
+        assert wasmshark.types.read_u32_le(p_res, 12) == .Some(FLAG_TRUNCATED)
+
+        let ng: std.bytes.Bytes = build_sample_pcapng_le()
+        ng.push_u32_le(0x00000006)
+        ng.push_u16_le(36)
+        let ng_len: u32 = ng.len().to_u32()
+        let ng_ptr: u32 = alloc(ng_len)
+        write_linear_bytes(ng_ptr, ng)
+        assert parse_capture(ng_ptr, ng_len) == STATUS_OK
+        dealloc(ng_ptr, ng_len)
+
+        let ng_res: std.bytes.Bytes = copy_linear_bytes(result_ptr(), result_len())
+        assert wasmshark.types.read_u32_le(ng_res, 4) == .Some(FORMAT_PCAPNG)
+        assert wasmshark.types.read_u32_le(ng_res, 8) == .Some(1)
+        assert wasmshark.types.read_u32_le(ng_res, 12) == .Some(FLAG_TRUNCATED)
+    }
+}
+
+test "wasm_abi handles null, empty, out-of-bounds, bad magic, and malformed headers without traps" {
+    provide { TestMemRt } {
+        assert alloc(0) == 0
+        dealloc(0, 0)
+        dealloc(0, 64)
+
+        assert parse_capture(0, 64) == STATUS_NULL_OR_EMPTY
+        assert result_len() == HEADER_LEN
+        let err0: std.bytes.Bytes = copy_linear_bytes(result_ptr(), result_len())
+        assert wasmshark.types.read_u32_le(err0, 0) == .Some(STATUS_NULL_OR_EMPTY)
+
+        let tiny_ptr: u32 = alloc(3)
+        write_linear_bytes(tiny_ptr, b"\x0a\x0d\x0d")
+        assert parse_capture(tiny_ptr, 0) == STATUS_NULL_OR_EMPTY
+        assert parse_capture(tiny_ptr, 3) == STATUS_TOO_SHORT
+        dealloc(tiny_ptr, 3)
+
+        // Out-of-bounds / wrapping 32-bit pointer must fail safely without trapping.
+        assert parse_capture(0xffff_fff0, 64) == STATUS_OUT_OF_BOUNDS
+
+        // Unknown 4-byte magic.
+        let bad_magic_ptr: u32 = alloc(18)
+        write_linear_bytes(bad_magic_ptr, b"NOT_A_CAPTURE_FILE")
+        assert parse_capture(bad_magic_ptr, 18) == STATUS_INVALID_MAGIC
+        dealloc(bad_magic_ptr, 18)
+        let bad_hdr: std.bytes.Bytes = copy_linear_bytes(result_ptr(), result_len())
+        assert wasmshark.types.read_u32_le(bad_hdr, 0) == .Some(STATUS_INVALID_MAGIC)
+        assert wasmshark.types.read_u32_le(bad_hdr, 4) == .Some(FORMAT_UNKNOWN)
+
+        // Truncated 10-byte classic pcap header (valid BE nanosecond magic, < 24 bytes).
+        let short_pcap: std.bytes.Bytes = std.bytes.Bytes.new()
+        short_pcap.push_u32_le(0x4d3cb2a1)
+        short_pcap.push_bytes(b"\x00\x02\x00\x04\x00\x00")
+        let sp_ptr: u32 = alloc(10)
+        write_linear_bytes(sp_ptr, short_pcap)
+        assert parse_capture(sp_ptr, 10) == STATUS_TOO_SHORT
+        dealloc(sp_ptr, 10)
+
+        // Unsupported pcap major version (3.0).
+        let bad_ver: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_ver.push_u32_le(0xa1b2c3d4)
+        bad_ver.push_u16_le(3)
+        bad_ver.push_u16_le(0)
+        bad_ver.push_u64_le(0)
+        bad_ver.push_u32_le(65535)
+        bad_ver.push_u32_le(1)
+        let bv_ptr: u32 = alloc(24)
+        write_linear_bytes(bv_ptr, bad_ver)
+        assert parse_capture(bv_ptr, 24) == STATUS_UNSUPPORTED_VERSION
+        dealloc(bv_ptr, 24)
+
+        // Corrupt pcapng SHB block total length (not 4-byte aligned).
+        let corrupt_ng: std.bytes.Bytes = std.bytes.Bytes.new()
+        corrupt_ng.push_u32_le(0x0a0d0d0a)
+        corrupt_ng.push_u32_le(30)
+        corrupt_ng.push_u32_le(0x1a2b3c4d)
+        let cng_ptr: u32 = alloc(12)
+        write_linear_bytes(cng_ptr, corrupt_ng)
+        assert parse_capture(cng_ptr, 12) == STATUS_CORRUPT_HEADER
+        dealloc(cng_ptr, 12)
+    }
+}
