@@ -773,6 +773,7 @@ body {
   width: 100%;
   min-height: 360px;
   display: block;
+  touch-action: none;
 }
 
 .viz3d-hover-hud {

@@ -6,6 +6,7 @@ import {
   type SceneEngineResult,
   type ScenePickResult,
 } from '../engine/sceneEngine.ts';
+import type { CameraPresetContext } from '../engine/cameraPresets.ts';
 import {
   computeSceneFilterMask,
   computeWaterfallFilterMask,
@@ -267,6 +268,28 @@ export function createViz3dViewport(
     }
   };
 
+  const buildPresetContext = (): CameraPresetContext =>
+    mode === 'waterfall'
+      ? {
+          waterfallPoints: waterfallLayer.getWorldPoints(),
+          waterfallBounds: waterfallLayer.getWorldBounds(),
+          selectedCenter: lastSelectedCenter,
+          selectedRadius: 12,
+        }
+      : {
+          graph,
+          selectedCenter: lastSelectedCenter,
+          selectedRadius: 12,
+        };
+
+  const frameWaterfallOverview = (): void => {
+    if (engine.status !== 'ready' || mode !== 'waterfall') return;
+    engine.flyToPreset('overview', {
+      waterfallPoints: waterfallLayer.getWorldPoints(),
+      waterfallBounds: waterfallLayer.getWorldBounds(),
+    });
+  };
+
   const applyMode = (nextMode: Viz3dMode): void => {
     if (disposed) return;
     mode = nextMode;
@@ -276,6 +299,9 @@ export function createViz3dViewport(
       engine.setLayer(mode === 'constellation' ? constellationLayer : waterfallLayer);
       engine.setColorMode(colorMode);
       engine.applyFilterMask(activeMask);
+      if (mode === 'waterfall') {
+        frameWaterfallOverview();
+      }
     }
   };
 
@@ -299,11 +325,7 @@ export function createViz3dViewport(
     onColorModeChange: (nextColor) => applyColorMode(nextColor),
     onCameraPreset: (preset) => {
       if (engine.status === 'ready') {
-        engine.flyToPreset(preset, {
-          graph,
-          selectedCenter: lastSelectedCenter,
-          selectedRadius: 12,
-        });
+        engine.flyToPreset(preset, buildPresetContext());
       }
     },
     onPlaybackChange: (pb) => {
@@ -337,6 +359,9 @@ export function createViz3dViewport(
   syncLayerContents();
   if (engine.status === 'ready') {
     engine.setLayer(mode === 'constellation' ? constellationLayer : waterfallLayer);
+    if (mode === 'waterfall') {
+      frameWaterfallOverview();
+    }
   }
 
   return {
@@ -351,6 +376,9 @@ export function createViz3dViewport(
       waterfallScene = buildWaterfallLayout(packets);
       syncLayerContents();
       applyDisplayFilter(activeFilterExpr);
+      if (mode === 'waterfall') {
+        frameWaterfallOverview();
+      }
     },
     applyDisplayFilter,
     setMode: applyMode,

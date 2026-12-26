@@ -67,6 +67,11 @@ describe('dark-room CSS & CSP-safe favicon regression', () => {
     expect(canvasBlock).toMatch(/display\s*:\s*block\s*;/);
   });
 
+  it('sets touch-action: none on .viz3d-canvas to prevent mobile scroll conflict', () => {
+    const canvasBlock = extractRuleBlock(stylesCss, '.viz3d-canvas');
+    expect(canvasBlock).toMatch(/touch-action\s*:\s*none\s*;/);
+  });
+
   it('applies a shared 9-column CSS grid to .packet-table-header and .packet-row', () => {
     const sharedGridMatch = stylesCss.match(
       /\.packet-table-header\s*,\s*\.packet-row\s*\{([^}]*)\}/m,
