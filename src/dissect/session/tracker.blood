@@ -1,10 +1,10 @@
-namespace wasmshark.dissect.session
+namespace wireglass.dissect.session
 
 /// IP address union supporting both IPv4 and IPv6 endpoints.
 @derive(Copy, Eq, Show)
 pub enum IpAddr {
-    V4(wasmshark.dissect.l2l3.Ipv4Addr)
-    V6(wasmshark.dissect.l2l3.Ipv6Addr)
+    V4(wireglass.dissect.l2l3.Ipv4Addr)
+    V6(wireglass.dissect.l2l3.Ipv6Addr)
 }
 
 /// Packet direction relative to the session's first observed packet (initiator).
@@ -181,7 +181,7 @@ pub struct TcpObservation {
     pub seq: u32,
     pub ack: u32,
     pub payload_len: u32,
-    pub flags: wasmshark.dissect.l4.TcpFlags,
+    pub flags: wireglass.dissect.l4.TcpFlags,
 }
 
 /// Input metadata for a single observed packet.

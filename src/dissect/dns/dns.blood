@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.dns
+namespace wireglass.dissect.dns
 
 /// Fixed size of an RFC 1035 DNS message header in bytes.
 pub const DNS_HEADER_LEN: u64 = 12
@@ -106,8 +106,8 @@ pub struct DnsQuestion {
 
 /// Parsed RDATA for supported DNS resource record types.
 pub enum DnsRdata {
-    A(wasmshark.dissect.l2l3.Ipv4Addr)
-    AAAA(wasmshark.dissect.l2l3.Ipv6Addr)
+    A(wireglass.dissect.l2l3.Ipv4Addr)
+    AAAA(wireglass.dissect.l2l3.Ipv6Addr)
     CNAME(str)
     TXT(str)
     HTTPS { priority: u16, target: str, svc_params_len: u64, svc_params: Vec<u8> }
@@ -142,7 +142,7 @@ pub struct DnsMessage {
     pub anomalies: DnsAnomalies,
 }
 
-priv fn dns_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> DnsError {
+priv fn dns_from_cursor_err(err: wireglass.dissect.cursor.CursorError) -> DnsError {
     match err {
         .Truncated { needed, available } => .Truncated { needed, available },
         .Overflow => .MalformedHeader,
@@ -229,16 +229,16 @@ priv struct DnsNameState {
 }
 
 priv fn dns_name_cur_pos(
-    r: wasmshark.dissect.cursor.ByteReader,
-    jump_r: wasmshark.dissect.cursor.ByteReader,
+    r: wireglass.dissect.cursor.ByteReader,
+    jump_r: wireglass.dissect.cursor.ByteReader,
     s: DnsNameState,
 ) -> u64 {
     if s.jumped { jump_r.pos() } else { s.base_offset + r.pos() }
 }
 
 priv fn dns_name_next_u8(
-    mut r: wasmshark.dissect.cursor.ByteReader,
-    mut jump_r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
+    mut jump_r: wireglass.dissect.cursor.ByteReader,
     s: DnsNameState,
 ) -> u8 fails { DnsError } {
     if s.jumped {
@@ -250,8 +250,8 @@ priv fn dns_name_next_u8(
 /// Validates and follows an RFC 1035 compression pointer, rejecting targets
 /// inside the header, out of bounds, forward, or revisiting prior jump offsets.
 priv fn dns_name_follow_pointer(
-    mut r: wasmshark.dissect.cursor.ByteReader,
-    mut jump_r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
+    mut jump_r: wireglass.dissect.cursor.ByteReader,
     mut s: DnsNameState,
     tag: u8,
     cur_pos: u64,
@@ -274,8 +274,8 @@ priv fn dns_name_follow_pointer(
 }
 
 priv fn dns_name_append_label(
-    mut r: wasmshark.dissect.cursor.ByteReader,
-    mut jump_r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
+    mut jump_r: wireglass.dissect.cursor.ByteReader,
     mut s: DnsNameState,
     label_len: u64,
     mut out: std.bytes.Bytes,
@@ -303,11 +303,11 @@ priv fn dns_name_append_label(
 /// compression pointers in `msg` with strict hop, cycle, and 255-octet length guards.
 priv fn read_dns_name_at(
     msg: [u8],
-    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
     base_offset: u64,
     mut anomalies: DnsAnomalies,
 ) -> str fails { DnsError } {
-    let jump_r = wasmshark.dissect.cursor.ByteReader.new(msg)
+    let jump_r = wireglass.dissect.cursor.ByteReader.new(msg)
     let s = DnsNameState {
         msg_len: msg.len(),
         base_offset,
@@ -351,7 +351,7 @@ priv fn read_dns_name_at(
 
 priv fn read_dns_name(
     msg: [u8],
-    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
     mut anomalies: DnsAnomalies,
 ) -> str fails { DnsError } {
     read_dns_name_at(msg, mut r, 0, mut anomalies)?
@@ -359,7 +359,7 @@ priv fn read_dns_name(
 
 priv fn read_rdata_name(
     msg: [u8],
-    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    mut rdata_r: wireglass.dissect.cursor.ByteReader,
     rtype: u16,
     rdata_start: u64,
     mut anomalies: DnsAnomalies,
@@ -371,7 +371,7 @@ priv fn read_rdata_name(
 }
 
 priv fn parse_rdata_a(
-    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    mut rdata_r: wireglass.dissect.cursor.ByteReader,
     rtype: u16,
     rdlength: u16,
 ) -> DnsRdata fails { DnsError } {
@@ -382,11 +382,11 @@ priv fn parse_rdata_a(
     let b1 = rdata_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
     let b2 = rdata_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
     let b3 = rdata_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
-    .A(wasmshark.dissect.l2l3.Ipv4Addr { b0, b1, b2, b3 })
+    .A(wireglass.dissect.l2l3.Ipv4Addr { b0, b1, b2, b3 })
 }
 
 priv fn parse_rdata_aaaa(
-    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    mut rdata_r: wireglass.dissect.cursor.ByteReader,
     rtype: u16,
     rdlength: u16,
 ) -> DnsRdata fails { DnsError } {
@@ -395,12 +395,12 @@ priv fn parse_rdata_aaaa(
     }
     let hi = rdata_r.read_u64_be() catch { e => fail dns_from_cursor_err(e) }
     let lo = rdata_r.read_u64_be() catch { e => fail dns_from_cursor_err(e) }
-    .AAAA(wasmshark.dissect.l2l3.Ipv6Addr { hi, lo })
+    .AAAA(wireglass.dissect.l2l3.Ipv6Addr { hi, lo })
 }
 
 priv fn parse_rdata_cname(
     msg: [u8],
-    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    mut rdata_r: wireglass.dissect.cursor.ByteReader,
     rtype: u16,
     rdata_start: u64,
     rdlen: u64,
@@ -414,7 +414,7 @@ priv fn parse_rdata_cname(
 }
 
 priv fn parse_rdata_txt(
-    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    mut rdata_r: wireglass.dissect.cursor.ByteReader,
     rdlen: u64,
 ) -> DnsRdata fails { DnsError } {
     let txt_buf = std.bytes.Bytes.new()
@@ -431,7 +431,7 @@ priv fn parse_rdata_txt(
 
 priv fn parse_rdata_svcb(
     msg: [u8],
-    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    mut rdata_r: wireglass.dissect.cursor.ByteReader,
     rtype: u16,
     rdlength: u16,
     rdata_start: u64,
@@ -459,7 +459,7 @@ priv fn parse_rdata_svcb(
 
 priv fn parse_rr_rdata(
     msg: [u8],
-    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
     rtype: u16,
     rdlength: u16,
     mut anomalies: DnsAnomalies,
@@ -491,7 +491,7 @@ priv fn parse_rr_rdata(
 
 /// Parses an RFC 1035 DNS message (header, questions, answer RRs, and anomalies).
 pub fn parse_dns(data: [u8]) -> DnsMessage fails { DnsError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     if r.remaining() < DNS_HEADER_LEN {
         fail .Truncated { needed: DNS_HEADER_LEN, available: r.remaining() }
     }

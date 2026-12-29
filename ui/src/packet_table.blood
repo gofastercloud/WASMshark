@@ -1,6 +1,6 @@
 /// Pure-Blood virtualised Wireglass packet table, sorting, filtering, selection,
 /// and posture telemetry styled with `bordersquirrel_design` (BDS) on 1P `pkg/ui`.
-namespace wasmshark.ui
+namespace wireglass.ui
 
 /// Maximum rows realised inside a single packet table paint pass.
 pub const PACKET_TABLE_MAX_VISIBLE: u64 = 40

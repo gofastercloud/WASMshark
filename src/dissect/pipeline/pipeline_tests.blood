@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.pipeline
+namespace wireglass.dissect.pipeline
 
 priv fn test_sip_key() -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
@@ -83,19 +83,19 @@ test "pipeline end-to-end Ethernet + VLAN -> IPv4 -> UDP -> DNS + session tracki
     dns.push_u16_be(1) // CLASS IN
 
     let frame = std.bytes.Bytes.new()
-    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_VLAN)
+    push_eth_header(mut frame, wireglass.dissect.l2l3.ETHERTYPE_VLAN)
     // VLAN 100 -> IPv4
     frame.push_u16_be(100)
-    frame.push_u16_be(wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
+    frame.push_u16_be(wireglass.dissect.l2l3.ETHERTYPE_IPV4)
     let dns_len = dns.len().to_u16()
-    push_ipv4_header(mut frame, 20 + 8 + dns_len, wasmshark.dissect.l2l3.IP_PROTO_UDP)
+    push_ipv4_header(mut frame, 20 + 8 + dns_len, wireglass.dissect.l2l3.IP_PROTO_UDP)
     push_udp_header(mut frame, 53535, 53, dns_len)
     frame.push_bytes(dns.view_of())
 
-    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let tracker = wireglass.dissect.session.SessionTracker.with_key(test_sip_key())
     let summary = dissect_packet(
         frame.view_of(),
-        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        wireglass.dissect.l2l3.LINKTYPE_ETHERNET,
         1_000_000,
         mut tracker,
     )
@@ -106,7 +106,7 @@ test "pipeline end-to-end Ethernet + VLAN -> IPv4 -> UDP -> DNS + session tracki
         return
     }
     assert link.vlan_count == 1
-    assert link.ethertype == wasmshark.dissect.l2l3.ETHERTYPE_IPV4
+    assert link.ethertype == wireglass.dissect.l2l3.ETHERTYPE_IPV4
 
     assert summary.network is .Ipv4(_)
     assert summary.transport is .Udp(_)
@@ -129,7 +129,7 @@ test "pipeline end-to-end Ethernet + VLAN -> IPv4 -> UDP -> DNS + session tracki
 test "pipeline end-to-end IPv6 -> UDP -> QUIC Initial + session tracking" {
     let quic = std.bytes.Bytes.new()
     quic.push_byte(0xC3) // Long header Initial
-    quic.push_u32_be(wasmshark.dissect.quic.QUIC_VERSION_1)
+    quic.push_u32_be(wireglass.dissect.quic.QUIC_VERSION_1)
     quic.push_byte(4)
     quic.push_bytes(b"\x11\x22\x33\x44") // DCID
     quic.push_byte(2)
@@ -140,15 +140,15 @@ test "pipeline end-to-end IPv6 -> UDP -> QUIC Initial + session tracking" {
 
     let quic_len = quic.len().to_u16()
     let frame = std.bytes.Bytes.new()
-    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV6)
-    push_ipv6_header(mut frame, 8 + quic_len, wasmshark.dissect.l2l3.IP_PROTO_UDP)
+    push_eth_header(mut frame, wireglass.dissect.l2l3.ETHERTYPE_IPV6)
+    push_ipv6_header(mut frame, 8 + quic_len, wireglass.dissect.l2l3.IP_PROTO_UDP)
     push_udp_header(mut frame, 49152, 443, quic_len)
     frame.push_bytes(quic.view_of())
 
-    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let tracker = wireglass.dissect.session.SessionTracker.with_key(test_sip_key())
     let summary = dissect_packet(
         frame.view_of(),
-        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        wireglass.dissect.l2l3.LINKTYPE_ETHERNET,
         2_000_000,
         mut tracker,
     )
@@ -170,15 +170,15 @@ test "pipeline end-to-end IPv6 -> UDP -> QUIC Initial + session tracking" {
 test "pipeline end-to-end IPv4 -> TCP -> HTTP/1.1 + bidirectional session" {
     let http_req = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n"
     let frame = std.bytes.Bytes.new()
-    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
-    push_ipv4_header(mut frame, 20 + 20 + http_req.len().to_u16(), wasmshark.dissect.l2l3.IP_PROTO_TCP)
+    push_eth_header(mut frame, wireglass.dissect.l2l3.ETHERTYPE_IPV4)
+    push_ipv4_header(mut frame, 20 + 20 + http_req.len().to_u16(), wireglass.dissect.l2l3.IP_PROTO_TCP)
     push_tcp_header(mut frame, 50000, 80, 100, 1, 0x18) // PSH+ACK
     frame.push_bytes(http_req)
 
-    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let tracker = wireglass.dissect.session.SessionTracker.with_key(test_sip_key())
     let summary = dissect_packet(
         frame.view_of(),
-        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        wireglass.dissect.l2l3.LINKTYPE_ETHERNET,
         10_000,
         mut tracker,
     )
@@ -197,18 +197,18 @@ test "pipeline end-to-end IPv4 -> TCP -> HTTP/1.1 + bidirectional session" {
 
 test "pipeline end-to-end IPv4 -> ICMP Echo Request" {
     let frame = std.bytes.Bytes.new()
-    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
-    push_ipv4_header(mut frame, 20 + 8, wasmshark.dissect.l2l3.IP_PROTO_ICMP)
+    push_eth_header(mut frame, wireglass.dissect.l2l3.ETHERTYPE_IPV4)
+    push_ipv4_header(mut frame, 20 + 8, wireglass.dissect.l2l3.IP_PROTO_ICMP)
     frame.push_byte(8) // Echo Request
     frame.push_byte(0)
     frame.push_u16_be(0x1234)
     frame.push_u16_be(0x0001) // id
     frame.push_u16_be(0x0002) // seq
 
-    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let tracker = wireglass.dissect.session.SessionTracker.with_key(test_sip_key())
     let summary = dissect_packet(
         frame.view_of(),
-        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        wireglass.dissect.l2l3.LINKTYPE_ETHERNET,
         500,
         mut tracker,
     )
@@ -225,15 +225,15 @@ test "pipeline partial-dissection resilience preserves L2-L4 when L7 is truncate
     // Valid Ethernet + IPv4 + UDP(53), but truncated DNS payload (only 4 bytes)
     let bad_dns = b"\x12\x34\x01\x00"
     let frame = std.bytes.Bytes.new()
-    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
-    push_ipv4_header(mut frame, 20 + 8 + 4, wasmshark.dissect.l2l3.IP_PROTO_UDP)
+    push_eth_header(mut frame, wireglass.dissect.l2l3.ETHERTYPE_IPV4)
+    push_ipv4_header(mut frame, 20 + 8 + 4, wireglass.dissect.l2l3.IP_PROTO_UDP)
     push_udp_header(mut frame, 12345, 53, 4)
     frame.push_bytes(bad_dns)
 
-    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let tracker = wireglass.dissect.session.SessionTracker.with_key(test_sip_key())
     let summary = dissect_packet(
         frame.view_of(),
-        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        wireglass.dissect.l2l3.LINKTYPE_ETHERNET,
         999,
         mut tracker,
     )
@@ -251,14 +251,14 @@ test "pipeline partial-dissection resilience preserves L2-L4 when L7 is truncate
 test "pipeline partial-dissection resilience preserves L2-L3 when L4 TCP is truncated" {
     // Valid Ethernet + IPv4, but only 8 bytes of TCP header
     let frame = std.bytes.Bytes.new()
-    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
-    push_ipv4_header(mut frame, 20 + 8, wasmshark.dissect.l2l3.IP_PROTO_TCP)
+    push_eth_header(mut frame, wireglass.dissect.l2l3.ETHERTYPE_IPV4)
+    push_ipv4_header(mut frame, 20 + 8, wireglass.dissect.l2l3.IP_PROTO_TCP)
     frame.push_bytes(b"\x00\x50\x01\xBB\x00\x00\x00\x01")
 
-    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let tracker = wireglass.dissect.session.SessionTracker.with_key(test_sip_key())
     let summary = dissect_packet(
         frame.view_of(),
-        wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        wireglass.dissect.l2l3.LINKTYPE_ETHERNET,
         100,
         mut tracker,
     )
@@ -273,21 +273,21 @@ test "pipeline partial-dissection resilience preserves L2-L3 when L4 TCP is trun
 }
 
 test "pipeline zero-panic on empty and out-of-bounds PacketMeta" {
-    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
-    let empty_summary = dissect_packet(b"", wasmshark.dissect.l2l3.LINKTYPE_ETHERNET, 0, mut tracker)
+    let tracker = wireglass.dissect.session.SessionTracker.with_key(test_sip_key())
+    let empty_summary = dissect_packet(b"", wireglass.dissect.l2l3.LINKTYPE_ETHERNET, 0, mut tracker)
     assert empty_summary.link.is_none()
     assert empty_summary.diagnostics.len() == 1
     assert empty_summary.diagnostics[0].layer == .Link
     assert empty_summary.diagnostics[0].kind == .Truncated
 
-    let bad_meta = wasmshark.types.PacketMeta {
+    let bad_meta = wireglass.types.PacketMeta {
         index: 0,
         ts_sec: 1,
         ts_nsec: 0,
         cap_len: 100,
         orig_len: 100,
         data_offset: 10,
-        link_type: wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        link_type: wireglass.dissect.l2l3.LINKTYPE_ETHERNET,
         interface_id: 0,
     }
     let oob_summary = dissect_packet_meta(bad_meta, b"\x00\x01\x02", mut tracker)
@@ -297,49 +297,49 @@ test "pipeline zero-panic on empty and out-of-bounds PacketMeta" {
 }
 
 test "pipeline LINKTYPE_LOOP enforces network byte order while LINKTYPE_NULL accepts LE" {
-    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let tracker = wireglass.dissect.session.SessionTracker.with_key(test_sip_key())
 
     // LINKTYPE_LOOP (108) with BE AF_INET (2) succeeds.
     let loop_be = std.bytes.Bytes.new()
     loop_be.push_u32_be(2)
-    push_ipv4_header(mut loop_be, 20, wasmshark.dissect.l2l3.IP_PROTO_ICMP)
-    let ok_be = dissect_packet(loop_be.view_of(), wasmshark.dissect.l2l3.LINKTYPE_LOOP, 10, mut tracker)
+    push_ipv4_header(mut loop_be, 20, wireglass.dissect.l2l3.IP_PROTO_ICMP)
+    let ok_be = dissect_packet(loop_be.view_of(), wireglass.dissect.l2l3.LINKTYPE_LOOP, 10, mut tracker)
     assert ok_be.link.is_some()
     assert ok_be.network is .Ipv4(_)
 
     // LINKTYPE_LOOP (108) with LE AF_INET (0x02000000) is rejected.
     let loop_le = std.bytes.Bytes.new()
     loop_le.push_u32_le(2)
-    push_ipv4_header(mut loop_le, 20, wasmshark.dissect.l2l3.IP_PROTO_ICMP)
-    let bad_le = dissect_packet(loop_le.view_of(), wasmshark.dissect.l2l3.LINKTYPE_LOOP, 10, mut tracker)
+    push_ipv4_header(mut loop_le, 20, wireglass.dissect.l2l3.IP_PROTO_ICMP)
+    let bad_le = dissect_packet(loop_le.view_of(), wireglass.dissect.l2l3.LINKTYPE_LOOP, 10, mut tracker)
     assert bad_le.link.is_none()
     assert bad_le.diagnostics.len() == 1
     assert bad_le.diagnostics[0].layer == .Link
     assert bad_le.diagnostics[0].kind == .Unsupported
 
     // LINKTYPE_NULL (0) with LE AF_INET (2) succeeds.
-    let ok_null = dissect_packet(loop_le.view_of(), wasmshark.dissect.l2l3.LINKTYPE_NULL, 10, mut tracker)
+    let ok_null = dissect_packet(loop_le.view_of(), wireglass.dissect.l2l3.LINKTYPE_NULL, 10, mut tracker)
     assert ok_null.link.is_some()
     assert ok_null.network is .Ipv4(_)
 }
 
 test "pipeline dissect_packet_meta saturates huge ts_sec without overflow trap" {
     let frame = std.bytes.Bytes.new()
-    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
-    push_ipv4_header(mut frame, 20 + 8, wasmshark.dissect.l2l3.IP_PROTO_UDP)
+    push_eth_header(mut frame, wireglass.dissect.l2l3.ETHERTYPE_IPV4)
+    push_ipv4_header(mut frame, 20 + 8, wireglass.dissect.l2l3.IP_PROTO_UDP)
     push_udp_header(mut frame, 4000, 5000, 0)
 
-    let meta = wasmshark.types.PacketMeta {
+    let meta = wireglass.types.PacketMeta {
         index: 0,
         ts_sec: std.u64.MAX,
         ts_nsec: 999_999_999,
         cap_len: frame.len().to_u32(),
         orig_len: frame.len().to_u32(),
         data_offset: 0,
-        link_type: wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        link_type: wireglass.dissect.l2l3.LINKTYPE_ETHERNET,
         interface_id: 0,
     }
-    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let tracker = wireglass.dissect.session.SessionTracker.with_key(test_sip_key())
     let summary = dissect_packet_meta(meta, frame.view_of(), mut tracker)
     assert summary.diagnostics.is_empty()
     let .Some(flow) = summary.flow else {

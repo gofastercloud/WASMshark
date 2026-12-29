@@ -12,7 +12,6 @@ Package {
             "dissect_capture",
             "result_ptr",
             "result_len",
-            "wasmshark_rt_*",
             // bandage-ignore-next-line new-access -- owner-approved wireglass_rt_* rename transition (#16)
             "wireglass_rt_*",
         ]

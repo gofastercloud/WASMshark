@@ -62,7 +62,7 @@ Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported to the repository maintainers via GitHub:
 
 - For sensitive reports or security-related concerns, use GitHub's private
-  reporting mechanisms on `gofastercloud/wasmshark` (such as GitHub Security
+  reporting mechanisms on `gofastercloud/wireglass` (such as GitHub Security
   Advisories for security issues) or contact the repository maintainers directly
   via GitHub without posting private personal details publicly.
 - For conduct concerns related to public issues or pull requests, reference the

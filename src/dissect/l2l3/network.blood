@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.l2l3
+namespace wireglass.dissect.l2l3
 
 /// Maximum number of IPv6 extension headers traversed per packet.
 pub const MAX_IPV6_EXT_HEADERS: u8 = 16
@@ -101,7 +101,7 @@ pub struct Ipv6Packet {
     pub payload: [u8],
 }
 
-priv fn net_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> NetworkError {
+priv fn net_from_cursor_err(err: wireglass.dissect.cursor.CursorError) -> NetworkError {
     match err {
         .Truncated { needed, available } => .Truncated { needed, available },
         .Overflow => .MalformedHeader,
@@ -110,7 +110,7 @@ priv fn net_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> Networ
     }
 }
 
-priv fn read_mac_net(mut r: wasmshark.dissect.cursor.ByteReader) -> MacAddr fails { NetworkError } {
+priv fn read_mac_net(mut r: wireglass.dissect.cursor.ByteReader) -> MacAddr fails { NetworkError } {
     let b0 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
     let b1 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
     let b2 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
@@ -120,7 +120,7 @@ priv fn read_mac_net(mut r: wasmshark.dissect.cursor.ByteReader) -> MacAddr fail
     MacAddr { b0, b1, b2, b3, b4, b5 }
 }
 
-priv fn read_ipv4_addr(mut r: wasmshark.dissect.cursor.ByteReader) -> Ipv4Addr fails { NetworkError } {
+priv fn read_ipv4_addr(mut r: wireglass.dissect.cursor.ByteReader) -> Ipv4Addr fails { NetworkError } {
     let b0 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
     let b1 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
     let b2 = r.read_u8() catch { e => fail net_from_cursor_err(e) }
@@ -128,7 +128,7 @@ priv fn read_ipv4_addr(mut r: wasmshark.dissect.cursor.ByteReader) -> Ipv4Addr f
     Ipv4Addr { b0, b1, b2, b3 }
 }
 
-priv fn read_ipv6_addr(mut r: wasmshark.dissect.cursor.ByteReader) -> Ipv6Addr fails { NetworkError } {
+priv fn read_ipv6_addr(mut r: wireglass.dissect.cursor.ByteReader) -> Ipv6Addr fails { NetworkError } {
     let hi = r.read_u64_be() catch { e => fail net_from_cursor_err(e) }
     let lo = r.read_u64_be() catch { e => fail net_from_cursor_err(e) }
     Ipv6Addr { hi, lo }
@@ -136,7 +136,7 @@ priv fn read_ipv6_addr(mut r: wasmshark.dissect.cursor.ByteReader) -> Ipv6Addr f
 
 /// Dissects an ARP packet with strict hardware/protocol address length validation (6 and 4).
 pub fn parse_arp(data: [u8]) -> ArpPacket fails { NetworkError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let htype = r.read_u16_be() catch { e => fail net_from_cursor_err(e) }
     let ptype = r.read_u16_be() catch { e => fail net_from_cursor_err(e) }
     let hlen = r.read_u8() catch { e => fail net_from_cursor_err(e) }
@@ -167,7 +167,7 @@ pub fn parse_arp(data: [u8]) -> ArpPacket fails { NetworkError } {
 
 /// Dissects an IPv4 packet, validating version/IHL and clamping total length to captured bytes.
 pub fn parse_ipv4(data: [u8]) -> Ipv4Packet fails { NetworkError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let ver_ihl = r.read_u8() catch { e => fail net_from_cursor_err(e) }
     let version = (ver_ihl >> 4) & 0x0F
     if version != 4 {
@@ -254,7 +254,7 @@ priv struct Ipv6ExtChain {
 }
 
 priv fn advance_ipv6_ext_header(
-    mut sub: wasmshark.dissect.cursor.ByteReader,
+    mut sub: wireglass.dissect.cursor.ByteReader,
     cur_proto: u8,
 ) -> u8 fails { NetworkError } {
     let next_hdr = sub.read_u8() catch { e => fail net_from_cursor_err(e) }
@@ -277,7 +277,7 @@ priv fn advance_ipv6_ext_header(
 }
 
 priv fn walk_ipv6_ext_headers(
-    mut sub: wasmshark.dissect.cursor.ByteReader,
+    mut sub: wireglass.dissect.cursor.ByteReader,
     next_header: u8,
 ) -> Ipv6ExtChain fails { NetworkError } {
     let cur_proto: u8 = next_header
@@ -294,7 +294,7 @@ priv fn walk_ipv6_ext_headers(
 
 /// Dissects an IPv6 packet and traverses up to `MAX_IPV6_EXT_HEADERS` extension headers.
 pub fn parse_ipv6(data: [u8]) -> Ipv6Packet fails { NetworkError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let ver_tc_fl = r.read_u32_be() catch { e => fail net_from_cursor_err(e) }
     let version = ((ver_tc_fl >> 28) & 0x0F).to_u8()
     if version != 6 {

@@ -1,4 +1,4 @@
-namespace wasmshark.security
+namespace wireglass.security
 
 /// Complete FoxIO JA4H HTTP request fingerprint with redacted cookie names.
 /// Raw cookie values and `ja4h_d_raw` are intentionally omitted so `Show` and
@@ -143,7 +143,7 @@ priv fn sort_strings(mut xs: Vec<str>) {
 pub fn compute_ja4h(
     method: str,
     version: str,
-    headers: [wasmshark.dissect.http.HttpHeader],
+    headers: [wireglass.dissect.http.HttpHeader],
 ) -> Ja4hFingerprint {
     let prefixes = build_cookie_cred_prefixes()
     let has_referer = false
@@ -210,7 +210,7 @@ pub fn compute_ja4h(
 
 /// Computes the JA4H fingerprint directly from a dissected `Http1Message`.
 /// For responses without a request method, uses `"00"` as the method prefix.
-pub fn compute_ja4h_from_http1(msg: wasmshark.dissect.http.Http1Message) -> Ja4hFingerprint {
+pub fn compute_ja4h_from_http1(msg: wireglass.dissect.http.Http1Message) -> Ja4hFingerprint {
     let m = msg.method ?? ""
     compute_ja4h(m, msg.version, msg.headers)
 }
@@ -219,7 +219,7 @@ pub fn compute_ja4h_from_http1(msg: wasmshark.dissect.http.Http1Message) -> Ja4h
 pub fn compute_ja4h_str(
     method: str,
     version: str,
-    headers: [wasmshark.dissect.http.HttpHeader],
+    headers: [wireglass.dissect.http.HttpHeader],
 ) -> str {
     compute_ja4h(method, version, headers).fingerprint
 }

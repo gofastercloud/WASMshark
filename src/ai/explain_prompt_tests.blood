@@ -1,4 +1,4 @@
-namespace wasmshark.ai
+namespace wireglass.ai
 
 test "sanitise_control_chars strips C0 C1 DEL bidi and collapses whitespace" {
     let raw = "GET\r\n\t\x1b[31m /ok\x00\x7f\u{0085}\u{202E}\u{200B}  now\n"
@@ -97,9 +97,9 @@ test "build_packet_capsule truncates oversized inputs under 250 units" {
 }
 
 test "build_packet_capsule_from_summary omits raw payload bytes" {
-    let summary = wasmshark.dissect.pipeline.make_summary(
+    let summary = wireglass.dissect.pipeline.make_summary(
         .None,
-        .Ipv4(wasmshark.dissect.pipeline.Ipv4Summary {
+        .Ipv4(wireglass.dissect.pipeline.Ipv4Summary {
             header_len: 20,
             dscp: 0,
             ecn: 0,
@@ -110,19 +110,19 @@ test "build_packet_capsule_from_summary omits raw payload bytes" {
             fragment_offset: 0,
             ttl: 64,
             protocol: 6,
-            src_ip: wasmshark.dissect.l2l3.Ipv4Addr { b0: 10, b1: 1, b2: 2, b3: 3 },
-            dst_ip: wasmshark.dissect.l2l3.Ipv4Addr { b0: 10, b1: 1, b2: 2, b3: 4 },
+            src_ip: wireglass.dissect.l2l3.Ipv4Addr { b0: 10, b1: 1, b2: 2, b3: 3 },
+            dst_ip: wireglass.dissect.l2l3.Ipv4Addr { b0: 10, b1: 1, b2: 2, b3: 4 },
             truncated: false,
             payload_len: 20,
         }),
-        .Tcp(wasmshark.dissect.pipeline.TcpSummary {
+        .Tcp(wireglass.dissect.pipeline.TcpSummary {
             src_port: 51000,
             dst_port: 80,
             seq: 1,
             ack: 1,
             data_offset: 5,
             header_len: 20,
-            flags: wasmshark.dissect.l4.TcpFlags {
+            flags: wireglass.dissect.l4.TcpFlags {
                 cwr: false,
                 ece: false,
                 urg: false,
@@ -134,7 +134,7 @@ test "build_packet_capsule_from_summary omits raw payload bytes" {
                 raw: 0x18,
             },
             window: 1024,
-            options: wasmshark.dissect.l4.TcpOptions {
+            options: wireglass.dissect.l4.TcpOptions {
                 mss: .None,
                 wscale: .None,
                 sack_permitted: false,
@@ -145,7 +145,7 @@ test "build_packet_capsule_from_summary omits raw payload bytes" {
             payload_len: 20,
         }),
         .None,
-        .Http1(wasmshark.dissect.pipeline.Http1Summary {
+        .Http1(wireglass.dissect.pipeline.Http1Summary {
             kind: .Request,
             method: .Some("GET"),
             target: .Some("/items?ref=sensitive-query-99"),
@@ -153,7 +153,7 @@ test "build_packet_capsule_from_summary omits raw payload bytes" {
             status_code: .None,
             reason: .None,
             headers: [
-                wasmshark.dissect.http.HttpHeader {
+                wireglass.dissect.http.HttpHeader {
                     name: "Authorization",
                     value: "hidden-header-value-88",
                 },
@@ -173,16 +173,16 @@ test "build_packet_capsule_from_summary omits raw payload bytes" {
 }
 
 test "build_stream_capsule_from_follow excludes chunk text" {
-    let diags = wasmshark.stream.StreamDiagnostics.empty()
+    let diags = wireglass.stream.StreamDiagnostics.empty()
     diags.rst_seen = true
     diags.retransmit_count = 2
-    let res = wasmshark.stream.FollowStreamResult {
+    let res = wireglass.stream.FollowStreamResult {
         protocol: .Tls,
         c2s_len: 512,
         s2c_len: 1024,
         diagnostics: diags,
         chunks: [
-            wasmshark.stream.StreamChunk {
+            wireglass.stream.StreamChunk {
                 dir: .ClientToServer,
                 label: "C->S",
                 text: "RAW_PAYLOAD_MUST_NOT_LEAK_777",
@@ -190,7 +190,7 @@ test "build_stream_capsule_from_follow excludes chunk text" {
             },
         ],
         http: .None,
-        tls: .Some(wasmshark.stream.TlsStreamSummary {
+        tls: .Some(wireglass.stream.TlsStreamSummary {
             record_count: 4,
             client_sni: .Some("api.example.test"),
             alpn: .Some("h2"),

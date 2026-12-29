@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// Unified TLS/QUIC dissection, JA4/JA4S fingerprinting, and PQC posture result.
 @derive(Eq, Show, std.Json)
@@ -27,7 +27,7 @@ pub struct TlsSessionAnalysis {
 
 /// Unified L2-L7 pipeline summary augmented with optional TLS/QUIC dissection.
 pub struct PipelineTlsSummary {
-    pub packet: wasmshark.dissect.pipeline.PacketSummary,
+    pub packet: wireglass.dissect.pipeline.PacketSummary,
     pub tls: Option<TlsDissectionResult>,
 }
 
@@ -231,7 +231,7 @@ pub fn dissect_quic_initial_protected(
 
 priv fn extract_l7_slice(
     data: [u8],
-    summary: wasmshark.dissect.pipeline.PacketSummary,
+    summary: wireglass.dissect.pipeline.PacketSummary,
 ) -> Option<[u8]> {
     let .Some(link) = summary.link else { return .None }
     let l3_start = link.header_len
@@ -291,16 +291,16 @@ priv fn extract_l7_slice(
     }
 }
 
-/// Runs the L2-L7 WASMshark dissector pipeline and enriches TCP/TLS or UDP/QUIC packets
+/// Runs the L2-L7 Wireglass dissector pipeline and enriches TCP/TLS or UDP/QUIC packets
 /// with unified TLS/QUIC dissection, JA4/JA4S fingerprints, and PQC posture.
 pub fn dissect_packet_with_tls(
     data: [u8],
     link_type: u32,
     timestamp_ns: u64,
-    mut tracker: wasmshark.dissect.session.SessionTracker,
+    mut tracker: wireglass.dissect.session.SessionTracker,
     now_unix_seconds: i64,
 ) -> PipelineTlsSummary {
-    let packet = wasmshark.dissect.pipeline.dissect_packet(
+    let packet = wireglass.dissect.pipeline.dissect_packet(
         data,
         link_type,
         timestamp_ns,
@@ -335,15 +335,15 @@ pub fn dissect_packet_with_tls(
 
 /// Runs `dissect_packet_meta` from the L2-L7 pipeline and enriches TLS/QUIC packets.
 pub fn dissect_packet_meta_with_tls(
-    meta: wasmshark.types.PacketMeta,
+    meta: wireglass.types.PacketMeta,
     capture_data: [u8],
-    mut tracker: wasmshark.dissect.session.SessionTracker,
+    mut tracker: wireglass.dissect.session.SessionTracker,
     now_unix_seconds: i64,
 ) -> PipelineTlsSummary {
     let start = meta.data_offset.to_u64()
     let len = meta.cap_len.to_u64()
     if start > capture_data.len() || len > capture_data.len() - start {
-        let packet = wasmshark.dissect.pipeline.dissect_packet_meta(
+        let packet = wireglass.dissect.pipeline.dissect_packet_meta(
             meta,
             capture_data,
             mut tracker,

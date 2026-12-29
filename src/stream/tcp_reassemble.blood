@@ -1,4 +1,4 @@
-namespace wasmshark.stream
+namespace wireglass.stream
 
 /// Aggregate memory cap across both reassembled directions and OOO queues (16 MiB).
 pub const MAX_STREAM_BYTES: u64 = 16_777_216
@@ -21,7 +21,7 @@ pub struct TcpSegmentInput {
     pub dir: Direction,
     pub seq: u32,
     pub ack: u32,
-    pub flags: wasmshark.dissect.l4.TcpFlags,
+    pub flags: wireglass.dissect.l4.TcpFlags,
     pub window: u16,
     pub ts_ns: u64,
     pub payload: Vec<u8>,
@@ -165,11 +165,11 @@ priv fn wrap_sub_u32(a: u32, b: u32) -> u32 {
 }
 
 priv fn seq_lt(a: u32, b: u32) -> bool {
-    wasmshark.dissect.session.seq_lt(a, b)
+    wireglass.dissect.session.seq_lt(a, b)
 }
 
 priv fn seq_gt(a: u32, b: u32) -> bool {
-    wasmshark.dissect.session.seq_gt(a, b)
+    wireglass.dissect.session.seq_gt(a, b)
 }
 
 priv fn seq_ge(a: u32, b: u32) -> bool {

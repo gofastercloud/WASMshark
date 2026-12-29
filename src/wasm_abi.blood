@@ -1,6 +1,6 @@
-namespace wasmshark.wasm_abi
+namespace wireglass.wasm_abi
 
-// Freestanding WASM32 linear-memory ABI for WASMshark.
+// Freestanding WASM32 linear-memory ABI for Wireglass.
 // Binary Result Layout (LE): 16-byte header (status, format, packet_count, flags)
 // followed by packet_count * 36-byte packet index records.
 
@@ -27,23 +27,23 @@ pub const FLAG_TRUNCATED: u32 = 1
 const MAX_SERIALISED_PACKETS: u64 = 119_304_646
 
 priv extern service AbiRt {
-    fn rt_alloc(len: u32) -> u32 = "wasmshark_rt_alloc"
-    fn rt_dealloc(ptr: u32, len: u32) = "wasmshark_rt_dealloc"
-    fn rt_read_magic_le(ptr: u32, len: u32) -> u64 = "wasmshark_rt_read_magic_le"
-    fn rt_copy_in(src_ptr: u32, @ptr mut dst: [u8], len: u32) -> u32 = "wasmshark_rt_copy_in"
-    fn rt_publish_result(@ptr src: [u8], len: u32) -> u32 = "wasmshark_rt_publish_result"
-    fn rt_result_ptr() -> u32 = "wasmshark_rt_result_ptr"
-    fn rt_result_len() -> u32 = "wasmshark_rt_result_len"
+    fn rt_alloc(len: u32) -> u32 = "wireglass_rt_alloc"
+    fn rt_dealloc(ptr: u32, len: u32) = "wireglass_rt_dealloc"
+    fn rt_read_magic_le(ptr: u32, len: u32) -> u64 = "wireglass_rt_read_magic_le"
+    fn rt_copy_in(src_ptr: u32, @ptr mut dst: [u8], len: u32) -> u32 = "wireglass_rt_copy_in"
+    fn rt_publish_result(@ptr src: [u8], len: u32) -> u32 = "wireglass_rt_publish_result"
+    fn rt_result_ptr() -> u32 = "wireglass_rt_result_ptr"
+    fn rt_result_len() -> u32 = "wireglass_rt_result_len"
 }
 
-priv fn format_to_code(fmt: wasmshark.types.CaptureFormat) -> u32 {
+priv fn format_to_code(fmt: wireglass.types.CaptureFormat) -> u32 {
     match fmt {
         .Pcap => FORMAT_PCAP,
         .PcapNg => FORMAT_PCAPNG,
     }
 }
 
-priv fn parse_error_to_status(err: wasmshark.types.ParseError) -> u32 {
+priv fn parse_error_to_status(err: wireglass.types.ParseError) -> u32 {
     match err {
         .TooShort => STATUS_TOO_SHORT,
         .InvalidMagic => STATUS_INVALID_MAGIC,
@@ -71,13 +71,13 @@ priv fn format_code_to_str(fmt_code: u32) -> str {
     "unknown"
 }
 
-priv fn detect_magic_format(magic_le: u32) -> Option<wasmshark.types.CaptureFormat> {
-    if magic_le == wasmshark.pcapng.BLOCK_TYPE_SHB {
+priv fn detect_magic_format(magic_le: u32) -> Option<wireglass.types.CaptureFormat> {
+    if magic_le == wireglass.pcapng.BLOCK_TYPE_SHB {
         .Some(.PcapNg)
-    } else if magic_le == wasmshark.pcap.MAGIC_LE_USEC ||
-        magic_le == wasmshark.pcap.MAGIC_BE_USEC ||
-        magic_le == wasmshark.pcap.MAGIC_LE_NSEC ||
-        magic_le == wasmshark.pcap.MAGIC_BE_NSEC {
+    } else if magic_le == wireglass.pcap.MAGIC_LE_USEC ||
+        magic_le == wireglass.pcap.MAGIC_BE_USEC ||
+        magic_le == wireglass.pcap.MAGIC_LE_NSEC ||
+        magic_le == wireglass.pcap.MAGIC_BE_NSEC {
         .Some(.Pcap)
     } else {
         .None
@@ -102,7 +102,7 @@ priv fn validate_packet_count(count: u64) -> Result<u64, u32> {
 
 /// Serialises a parsed `CaptureIndex` into the deterministic 16-byte header +
 /// `36 * packet_count` little-endian binary result format.
-pub fn encode_capture_index(idx: wasmshark.types.CaptureIndex) -> Result<std.bytes.Bytes, u32> {
+pub fn encode_capture_index(idx: wireglass.types.CaptureIndex) -> Result<std.bytes.Bytes, u32> {
     let count_u64: u64 = idx.packets.len()
     let total_bytes: u64 = match validate_packet_count(count_u64) {
         .Ok(n) => n,
@@ -162,7 +162,7 @@ priv fn publish_json_error(status: u32, fmt_code: u32) -> u32 needs { AbiRt } {
 priv struct ParsedCaptureInput {
     pub fmt_code: u32,
     pub raw: std.bytes.Bytes,
-    pub index: wasmshark.types.CaptureIndex,
+    pub index: wireglass.types.CaptureIndex,
 }
 
 @derive(Copy)
@@ -193,9 +193,9 @@ priv fn read_and_parse_capture(ptr: u32, len: u32) -> Result<ParsedCaptureInput,
     if AbiRt.rt_copy_in(ptr, mut dst, len) == 0 {
         return .Err(CaptureReadError { status: STATUS_OUT_OF_BOUNDS, fmt_code })
     }
-    let parsed: Result<wasmshark.types.CaptureIndex, wasmshark.types.ParseError> = match detected_fmt {
-        .Pcap => wasmshark.pcap.parse_pcap(raw),
-        .PcapNg => wasmshark.pcapng.parse_pcapng(raw),
+    let parsed: Result<wireglass.types.CaptureIndex, wireglass.types.ParseError> = match detected_fmt {
+        .Pcap => wireglass.pcap.parse_pcap(raw),
+        .PcapNg => wireglass.pcapng.parse_pcapng(raw),
     }
     match parsed {
         .Ok(index) => .Ok(ParsedCaptureInput { fmt_code, raw, index }),
@@ -214,10 +214,10 @@ priv fn parse_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
 }
 
 priv fn build_packet_flow_json(
-    flow: Option<wasmshark.dissect.pipeline.FlowInfo>,
+    flow: Option<wireglass.dissect.pipeline.FlowInfo>,
     pkt_rst: bool,
-    mut seen_flows: std.SecureMap<wasmshark.dissect.session.FlowKey, bool>,
-    mut flow_keys: Vec<wasmshark.dissect.session.FlowKey>,
+    mut seen_flows: std.SecureMap<wireglass.dissect.session.FlowKey, bool>,
+    mut flow_keys: Vec<wireglass.dissect.session.FlowKey>,
     sip_key: std.crypto.SipKey,
 ) -> Option<PacketFlowJson> {
     let .Some(f) = flow else { return .None }
@@ -230,7 +230,7 @@ priv fn build_packet_flow_json(
         .ResponderToInitiator => "responder_to_initiator",
     }
     .Some(PacketFlowJson {
-        flow_id: wasmshark.dissect.session.session_id_for_key(f.key, sip_key),
+        flow_id: wireglass.dissect.session.session_id_for_key(f.key, sip_key),
         direction: dir_str,
         tcp_retransmission: f.tcp_retransmission,
         tcp_rst: pkt_rst,
@@ -238,16 +238,16 @@ priv fn build_packet_flow_json(
 }
 
 priv fn dissect_one_packet(
-    meta: wasmshark.types.PacketMeta,
+    meta: wireglass.types.PacketMeta,
     raw_view: [u8],
-    mut tracker: wasmshark.dissect.session.SessionTracker,
-    mut seen_flows: std.SecureMap<wasmshark.dissect.session.FlowKey, bool>,
-    mut flow_keys: Vec<wasmshark.dissect.session.FlowKey>,
-    mut tls_map: std.SecureMap<wasmshark.dissect.session.FlowKey, FlowTlsState>,
+    mut tracker: wireglass.dissect.session.SessionTracker,
+    mut seen_flows: std.SecureMap<wireglass.dissect.session.FlowKey, bool>,
+    mut flow_keys: Vec<wireglass.dissect.session.FlowKey>,
+    mut tls_map: std.SecureMap<wireglass.dissect.session.FlowKey, FlowTlsState>,
     sip_key: std.crypto.SipKey,
 ) -> DissectedPacketJson {
     let ts_sec = safe_ts_i64(meta.ts_sec)
-    let res = wasmshark.tls.dissect_packet_meta_with_tls(meta, raw_view, mut tracker, ts_sec)
+    let res = wireglass.tls.dissect_packet_meta_with_tls(meta, raw_view, mut tracker, ts_sec)
     let link_json: Option<LinkJson> = if res.packet.link is .Some(l) { .Some(convert_link(l)) } else { .None }
     let net_json = convert_network(res.packet.network)
     let tr_json = convert_transport(res.packet.transport)
@@ -276,13 +276,13 @@ priv fn dissect_one_packet(
 }
 
 priv fn build_session_json(
-    key: wasmshark.dissect.session.FlowKey,
-    sess: wasmshark.dissect.session.Session,
-    tls_map: std.SecureMap<wasmshark.dissect.session.FlowKey, FlowTlsState>,
+    key: wireglass.dissect.session.FlowKey,
+    sess: wireglass.dissect.session.Session,
+    tls_map: std.SecureMap<wireglass.dissect.session.FlowKey, FlowTlsState>,
     sip_key: std.crypto.SipKey,
 ) -> DissectedSessionJson {
     DissectedSessionJson {
-        flow_id: wasmshark.dissect.session.session_id_for_key(key, sip_key),
+        flow_id: wireglass.dissect.session.session_id_for_key(key, sip_key),
         proto: key.proto,
         initiator_ip: format_ip(sess.initiator_ip), initiator_port: sess.initiator_port,
         responder_ip: format_ip(sess.responder_ip), responder_port: sess.responder_port,
@@ -310,10 +310,10 @@ priv fn dissect_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
         0x57, 0x41, 0x53, 0x4d, 0x53, 0x48, 0x41, 0x52,
         0x4b, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31,
     ])
-    let tracker = wasmshark.dissect.session.SessionTracker.with_key(sip_key)
-    let flow_keys: Vec<wasmshark.dissect.session.FlowKey> = []
-    let seen_flows = std.SecureMap.with_key<wasmshark.dissect.session.FlowKey, bool>(sip_key)
-    let tls_map = std.SecureMap.with_key<wasmshark.dissect.session.FlowKey, FlowTlsState>(sip_key)
+    let tracker = wireglass.dissect.session.SessionTracker.with_key(sip_key)
+    let flow_keys: Vec<wireglass.dissect.session.FlowKey> = []
+    let seen_flows = std.SecureMap.with_key<wireglass.dissect.session.FlowKey, bool>(sip_key)
+    let tls_map = std.SecureMap.with_key<wireglass.dissect.session.FlowKey, FlowTlsState>(sip_key)
     let raw_view: [u8] = parsed.raw.view_of()
     let packets_json: Vec<DissectedPacketJson> = Vec.with_capacity<DissectedPacketJson>(parsed.index.packets.len())
     for meta in parsed.index.packets {
@@ -371,18 +371,18 @@ test "MAX_SERIALISED_PACKETS enforces 512 MiB u32 record bound" {
 test "MAX_CERT_CHAIN_LEN caps merged flow certificates at 32" {
     assert MAX_CERT_CHAIN_LEN == 32
     let sip_key = std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
-    let tls_map = std.SecureMap.with_key<wasmshark.dissect.session.FlowKey, FlowTlsState>(sip_key)
-    let ip = wasmshark.dissect.session.IpAddr.V4(wasmshark.dissect.l2l3.Ipv4Addr { b0: 10, b1: 0, b2: 0, b3: 1 })
-    let key = wasmshark.dissect.session.FlowKey { ip_a: ip, port_a: 1234, ip_b: ip, port_b: 443, proto: 6 }
-    let ts = wasmshark.tls.X509Timestamp { unix_seconds: 0, raw: "" }
-    let cert = wasmshark.tls.X509Certificate {
+    let tls_map = std.SecureMap.with_key<wireglass.dissect.session.FlowKey, FlowTlsState>(sip_key)
+    let ip = wireglass.dissect.session.IpAddr.V4(wireglass.dissect.l2l3.Ipv4Addr { b0: 10, b1: 0, b2: 0, b3: 1 })
+    let key = wireglass.dissect.session.FlowKey { ip_a: ip, port_a: 1234, ip_b: ip, port_b: 443, proto: 6 }
+    let ts = wireglass.tls.X509Timestamp { unix_seconds: 0, raw: "" }
+    let cert = wireglass.tls.X509Certificate {
         subject: "cn=test", issuer: "cn=ca", san: [], not_before: ts.clone(), not_after: ts,
         public_key_type: .Ecdsa, public_key_oid: "", signature_algorithm: .EcdsaSha256, signature_algorithm_oid: "",
     }
-    let certs: Vec<wasmshark.tls.X509Certificate> = []
+    let certs: Vec<wireglass.tls.X509Certificate> = []
     for _i in 0..35 { certs.push(cert.clone()) }
-    let posture = wasmshark.tls.analyze_session(.None, .None, [], .Tcp, 0).posture
-    let res = wasmshark.tls.TlsDissectionResult {
+    let posture = wireglass.tls.analyze_session(.None, .None, [], .Tcp, 0).posture
+    let res = wireglass.tls.TlsDissectionResult {
         transport: .Tcp, records: [], handshakes: [], client_hello: .None, server_hello: .None,
         hello_retry_request: .None, encrypted_extensions: .None, certificates: certs,
         ja4: .None, ja4s: .None, posture,

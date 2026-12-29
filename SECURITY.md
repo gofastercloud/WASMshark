@@ -32,8 +32,8 @@ Wireglass is a zero-upload, **zero-npm**, 100% pure-Blood `0.0.25` packet captur
 ### 1. Zero Ambient Capabilities & Supply-Chain Elimination
 
 - **Zero npm dependencies:** There is no `package.json`, `node_modules`, JavaScript bundler, Three.js runtime, or remote SmolLM2-135M/ONNX weight download anywhere in the repository.
-- **Zero ambient capabilities (`caps: []`):** Both the core package (`bordersquirrel_wireglass` in [`package.blood`](package.blood)) and the isolated UI package (`wasmshark.ui` in [`ui/package.blood`](ui/package.blood)) declare `caps: []`, eliminating ambient filesystem, network, clock, and process authority from the dissector core.
-- **Minimal freestanding C ABI shim:** `src/wasm_abi_state.c` is restricted strictly to declared `ffi.symbols` (`alloc`, `dealloc`, `parse_capture`, `dissect_capture`, `result_ptr`, `result_len`, `wasmshark_rt_*`) and enforces overflow-safe linear-memory span checks (`valid_span`). No libc I/O or OS syscalls are linked into `dist/wireglass.wasm`.
+- **Zero ambient capabilities (`caps: []`):** Both the core package (`bordersquirrel_wireglass` in [`package.blood`](package.blood)) and the isolated UI package (`bordersquirrel_wireglass_ui` in [`ui/package.blood`](ui/package.blood)) declare `caps: []`, eliminating ambient filesystem, network, clock, and process authority from the dissector core.
+- **Minimal freestanding C ABI shim:** `src/wasm_abi_state.c` is restricted strictly to declared `ffi.symbols` (`alloc`, `dealloc`, `parse_capture`, `dissect_capture`, `result_ptr`, `result_len`, `wireglass_rt_*`) and enforces overflow-safe linear-memory span checks (`valid_span`). No libc I/O or OS syscalls are linked into `dist/wireglass.wasm`.
 
 ### 2. Untrusted `.pcap` / `.pcapng` Parser Hardening
 

@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// Encodes a DER TLV with definite short or long length.
 priv fn der_tlv(tag: u8, val: [u8]) -> std.bytes.Bytes {
@@ -66,7 +66,7 @@ priv fn build_cert_fixture(
     // signature AlgorithmIdentifier
     tbs.push_bytes(der_alg_id(sig_oid))
     // issuer
-    tbs.push_bytes(der_dn_cn_org(issuer_cn, "WasmShark CA"))
+    tbs.push_bytes(der_dn_cn_org(issuer_cn, "Wireglass CA"))
     // validity
     let val_inner = std.bytes.Bytes.new()
     val_inner.push_bytes(der_tlv(nb_tag, std.bytes.of_str(nb_str)))
@@ -153,7 +153,7 @@ test "classical RSA X.509 certificate in TLS 1.2 Certificate message with SANs" 
     assert !parsed.is_tls13
     assert parsed.certificates.len() == 1
     let cert = parsed.certificates[0]
-    assert cert.issuer == "CN=Root CA, O=WasmShark CA"
+    assert cert.issuer == "CN=Root CA, O=Wireglass CA"
     assert cert.subject == "CN=api.example.com, O=Example Org"
     assert cert.public_key_type == .Rsa
     assert cert.signature_algorithm == .RsaSha256
@@ -337,7 +337,7 @@ priv fn build_cert_with_nested_sig_params(wrappers: u64) -> std.bytes.Bytes {
     tbs.push_bytes(der_tlv(0xA0, der_tlv(0x02, b"\x02")))
     tbs.push_bytes(der_tlv(0x02, b"\x01\x02\x03"))
     tbs.push_bytes(sig_alg)
-    tbs.push_bytes(der_dn_cn_org("CA", "WasmShark CA"))
+    tbs.push_bytes(der_dn_cn_org("CA", "Wireglass CA"))
     let val_inner = std.bytes.Bytes.new()
     val_inner.push_bytes(der_tlv(0x17, std.bytes.of_str("250101000000Z")))
     val_inner.push_bytes(der_tlv(0x17, std.bytes.of_str("260101000000Z")))

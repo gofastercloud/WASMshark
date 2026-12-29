@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.l4
+namespace wireglass.dissect.l4
 
 /// Structured errors returned by the TCP dissector.
 @derive(Copy, Eq, Show)
@@ -77,7 +77,7 @@ pub struct TcpSegment {
     pub payload: [u8],
 }
 
-priv fn tcp_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> TcpError {
+priv fn tcp_from_cursor_err(err: wireglass.dissect.cursor.CursorError) -> TcpError {
     match err {
         .Truncated { needed, available } => .Truncated { needed, available },
         .Overflow => .MalformedHeader,
@@ -93,7 +93,7 @@ priv fn check_tcp_opt_len(kind: u8, len: u8, expected: u8) fails { TcpError } {
 }
 
 priv fn apply_tcp_option(
-    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
     kind: u8,
     len: u8,
     data_len: u64,
@@ -128,7 +128,7 @@ priv fn apply_tcp_option(
     opts.unknown_count += 1
 }
 
-priv fn parse_tcp_options(mut r: wasmshark.dissect.cursor.ByteReader) -> TcpOptions fails { TcpError } {
+priv fn parse_tcp_options(mut r: wireglass.dissect.cursor.ByteReader) -> TcpOptions fails { TcpError } {
     let opts = TcpOptions.empty()
     while !r.is_empty() {
         let kind = r.read_u8() catch { e => fail tcp_from_cursor_err(e) }
@@ -162,7 +162,7 @@ pub fn parse_tcp(data: [u8]) -> TcpSegment fails { TcpError } {
         fail .Truncated { needed: 20, available: total_len }
     }
 
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let src_port = r.read_u16_be() catch { e => fail tcp_from_cursor_err(e) }
     let dst_port = r.read_u16_be() catch { e => fail tcp_from_cursor_err(e) }
     let seq = r.read_u32_be() catch { e => fail tcp_from_cursor_err(e) }

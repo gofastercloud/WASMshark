@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 priv fn hex_bytes_vec(hex: str) -> Vec<u8> {
     let b = std.bytes.Bytes.new()

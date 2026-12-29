@@ -1,7 +1,7 @@
 /// WCAG AAA contrast, swatch parity, accessibility toggle, and headless scene tests
-/// for WASMShark's BorderSquirrel Design System integration (pure 1P `pkg/color` + `pkg/ui`,
+/// for Wireglass's BorderSquirrel Design System integration (pure 1P `pkg/color` + `pkg/ui`,
 /// zero wall-clock sleeps).
-namespace wasmshark.ui
+namespace wireglass.ui
 
 @derive(Copy, Eq)
 priv enum TestMsg {
@@ -13,7 +13,7 @@ priv enum TestMsg {
 
 @derive(Copy)
 priv struct CockpitModel {
-    target: BdsTarget = .WasmShark
+    target: BdsTarget = .Wireglass
     prefs: CockpitPrefs = CockpitPrefs {}
     primary_clicks: u64 = 0
     secondary_clicks: u64 = 0
@@ -24,7 +24,7 @@ impl ui.App<TestMsg> for CockpitModel {
         let t = cockpit_theme(s.target, s.prefs)
         let samples: [f32; 4] = [2.4, 3.8, 3.1, 4.2]
         cockpit_shell(mut v, "shell", s.target, s.prefs, t) { mut v =>
-            cockpit_header(mut v, "hdr", s.target, "WASMShark Cockpit", "Pure-Blood 0.0.25", "Live", .Success, t)
+            cockpit_header(mut v, "hdr", s.target, "Wireglass Cockpit", "Pure-Blood 0.0.25", "Live", .Success, t)
             cockpit_a11y_toggles(mut v, "a11y", s.prefs, t, .ToggleMotion, .ToggleContrast)
             cockpit_target_chips(mut v, "targets", s.target, t)
             let spec = MetricSpec { kicker: "FRAME P95", value: "4.2 ms", note: "Nominal", role: .Success }
@@ -72,7 +72,7 @@ priv fn color_close(a: color.Rgba, b: color.Rgba, tol: f32) -> bool {
 }
 
 test "canonical contrast invariants pass for all targets" {
-    let targets: [BdsTarget; 4] = [.Playground, .JugularWebUi, .WasmShark, .Pacemaker]
+    let targets: [BdsTarget; 4] = [.Playground, .JugularWebUi, .Wireglass, .Pacemaker]
     for target in targets {
         let t = bds_theme(target)
         assert(t.is_dark())
@@ -88,7 +88,7 @@ test "canonical contrast invariants pass for all targets" {
 
 test "high contrast mode meets strict WCAG AAA across all UI roles" {
     let hc_prefs = CockpitPrefs { high_contrast: true }
-    let t = cockpit_theme(.WasmShark, hc_prefs)
+    let t = cockpit_theme(.Wireglass, hc_prefs)
     assert(t.is_dark())
     assert(t.high_contrast)
     assert(high_contrast_ok(t))
@@ -120,14 +120,14 @@ test "oklch swatch palette matches canonical hex references" {
 test "target secondary accents and ids match contract" {
     assert(BdsTarget.Playground.id() == "bordersquirrel-playground-noir")
     assert(BdsTarget.JugularWebUi.id() == "jugular-webui-noir")
-    assert(BdsTarget.WasmShark.id() == "wasmshark-bds-obsidian")
+    assert(BdsTarget.Wireglass.id() == "wireglass-bds-obsidian")
     assert(BdsTarget.Pacemaker.id() == "pacemaker-webui-noir")
-    assert(target_secondary_accent(.WasmShark) == cyan_core())
+    assert(target_secondary_accent(.Wireglass) == cyan_core())
     assert(target_secondary_accent(.Pacemaker) == telemetry_pacing())
 }
 
 test "theme json round trips through BdsThemeDocument" {
-    let json = bds_theme_json(.WasmShark)
+    let json = bds_theme_json(.Wireglass)
     assert(json.contains("ironbark-obsidian"))
     assert(json.contains("Dark") || json.contains("dark"))
     let doc = bds_theme_from_json(json)?
@@ -154,7 +154,7 @@ test "typography scale, brand motif, and motion prefs obey contract" {
     assert(!spec.monogram_path.is_empty())
     assert(!spec.tail_divider_path.is_empty())
     assert(spec.monogram_viewbox == "0 0 24 24")
-    assert(bds_island_spec(.WasmShark).mount_id == "bds-wasmshark-island")
+    assert(bds_island_spec(.Wireglass).mount_id == "bds-wireglass-island")
 
     let reduced = CockpitPrefs { reduced_motion: true, high_contrast: true }
     let adjusted = brand_spec_for(reduced)
@@ -162,7 +162,7 @@ test "typography scale, brand motif, and motion prefs obey contract" {
     assert(adjusted.watermark_opacity == 0.0)
     assert(reduced.motion_pref() == .Reduced)
     assert((CockpitPrefs {}).motion_pref() == .Full)
-    let t_red = cockpit_theme(.WasmShark, reduced)
+    let t_red = cockpit_theme(.Wireglass, reduced)
     assert(t_red.scroll_behavior == .Instant)
 }
 

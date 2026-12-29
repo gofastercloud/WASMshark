@@ -1,14 +1,14 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
-/// QUIC protocol version constants (re-exported from `wasmshark.dissect.quic`).
+/// QUIC protocol version constants (re-exported from `wireglass.dissect.quic`).
 pub const QUIC_VERSION_NEGOTIATION: u32 = 0x00000000
-pub const QUIC_VERSION_1: u32 = wasmshark.dissect.quic.QUIC_VERSION_1
-pub const QUIC_VERSION_2: u32 = wasmshark.dissect.quic.QUIC_VERSION_2
+pub const QUIC_VERSION_1: u32 = wireglass.dissect.quic.QUIC_VERSION_1
+pub const QUIC_VERSION_2: u32 = wireglass.dissect.quic.QUIC_VERSION_2
 
-/// QUIC frame type constants (re-exported from `wasmshark.dissect.quic`).
-pub const QUIC_FRAME_PADDING: u64 = wasmshark.dissect.quic.FRAME_PADDING
-pub const QUIC_FRAME_PING: u64 = wasmshark.dissect.quic.FRAME_PING
-pub const QUIC_FRAME_CRYPTO: u64 = wasmshark.dissect.quic.FRAME_CRYPTO
+/// QUIC frame type constants (re-exported from `wireglass.dissect.quic`).
+pub const QUIC_FRAME_PADDING: u64 = wireglass.dissect.quic.FRAME_PADDING
+pub const QUIC_FRAME_PING: u64 = wireglass.dissect.quic.FRAME_PING
+pub const QUIC_FRAME_CRYPTO: u64 = wireglass.dissect.quic.FRAME_CRYPTO
 
 /// Maximum QUIC connection ID length for QUIC v1/v2 (RFC 9000 Section 17.2).
 pub const MAX_QUIC_CID_LEN: u64 = 20
@@ -17,7 +17,7 @@ pub const MAX_QUIC_CID_LEN: u64 = 20
 pub const MAX_CRYPTO_BUFFER_SIZE: u64 = 65536
 
 /// Maximum number of CRYPTO frames decoded from a single packet payload.
-pub const MAX_CRYPTO_FRAMES: u64 = wasmshark.dissect.quic.MAX_QUIC_FRAMES
+pub const MAX_CRYPTO_FRAMES: u64 = wireglass.dissect.quic.MAX_QUIC_FRAMES
 
 /// Structured errors returned by the QUIC header, varint, AEAD, and CRYPTO dissectors.
 @derive(Copy, Eq, Show, std.Json)
@@ -79,9 +79,9 @@ pub struct QuicCryptoFrame {
     pub data: Vec<u8>,
 }
 
-/// Maps `wasmshark.dissect.quic.QuicError` into `wasmshark.tls.QuicError` without
+/// Maps `wireglass.dissect.quic.QuicError` into `wireglass.tls.QuicError` without
 /// fabricating placeholder zeros for unit variants.
-pub fn map_dissect_quic_err(err: wasmshark.dissect.quic.QuicError, input: [u8]) -> QuicError {
+pub fn map_dissect_quic_err(err: wireglass.dissect.quic.QuicError, input: [u8]) -> QuicError {
     match err {
         .Truncated { needed, available } => .Truncated { needed, available },
         .NotLongHeader => {
@@ -103,7 +103,7 @@ pub fn map_dissect_quic_err(err: wasmshark.dissect.quic.QuicError, input: [u8]) 
     }
 }
 
-priv fn convert_packet_type(t: wasmshark.dissect.quic.QuicPacketType) -> QuicLongPacketType {
+priv fn convert_packet_type(t: wireglass.dissect.quic.QuicPacketType) -> QuicLongPacketType {
     match t {
         .Initial => .Initial,
         .ZeroRtt => .ZeroRtt,
@@ -113,16 +113,16 @@ priv fn convert_packet_type(t: wasmshark.dissect.quic.QuicPacketType) -> QuicLon
     }
 }
 
-/// Decodes an RFC 9000 Section 16 variable-length integer from `r` via `wasmshark.dissect.quic`.
-pub fn decode_varint(mut r: wasmshark.dissect.cursor.ByteReader) -> u64 fails { QuicError } {
-    wasmshark.dissect.quic.read_varint(mut r) catch {
+/// Decodes an RFC 9000 Section 16 variable-length integer from `r` via `wireglass.dissect.quic`.
+pub fn decode_varint(mut r: wireglass.dissect.cursor.ByteReader) -> u64 fails { QuicError } {
+    wireglass.dissect.quic.read_varint(mut r) catch {
         err => fail map_dissect_quic_err(err, b"")
     }
 }
 
 /// Decodes a single RFC 9000 variable-length integer from `data`, rejecting trailing bytes.
 pub fn parse_varint(data: [u8]) -> u64 fails { QuicError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let v = decode_varint(mut r)?
     if !r.is_empty() {
         fail .TrailingBytes { remaining: r.remaining() }
@@ -130,9 +130,9 @@ pub fn parse_varint(data: [u8]) -> u64 fails { QuicError } {
     v
 }
 
-/// Parses a QUIC Long Header from `data` via `wasmshark.dissect.quic`.
+/// Parses a QUIC Long Header from `data` via `wireglass.dissect.quic`.
 pub fn parse_long_header(data: [u8]) -> QuicLongHeader fails { QuicError } {
-    let raw = wasmshark.dissect.quic.parse_quic_long_header(data) catch {
+    let raw = wireglass.dissect.quic.parse_quic_long_header(data) catch {
         err => fail map_dissect_quic_err(err, data)
     }
     QuicLongHeader {
@@ -144,9 +144,9 @@ pub fn parse_long_header(data: [u8]) -> QuicLongHeader fails { QuicError } {
     }
 }
 
-/// Parses an unprotected QUIC Initial packet (RFC 9000 Section 17.2.2) via `wasmshark.dissect.quic`.
+/// Parses an unprotected QUIC Initial packet (RFC 9000 Section 17.2.2) via `wireglass.dissect.quic`.
 pub fn parse_initial_packet(data: [u8]) -> QuicInitialPacket fails { QuicError } {
-    let raw = wasmshark.dissect.quic.parse_quic_long_header(data) catch {
+    let raw = wireglass.dissect.quic.parse_quic_long_header(data) catch {
         err => fail map_dissect_quic_err(err, data)
     }
     if raw.packet_type != .Initial {
@@ -178,9 +178,9 @@ pub fn parse_initial_packet(data: [u8]) -> QuicInitialPacket fails { QuicError }
 }
 
 /// Extracts QUIC `CRYPTO` (`0x06`) frames from an unprotected Initial packet payload
-/// via `wasmshark.dissect.quic`.
+/// via `wireglass.dissect.quic`.
 pub fn parse_crypto_frames(payload: [u8]) -> Vec<QuicCryptoFrame> fails { QuicError } {
-    let raw_frames = wasmshark.dissect.quic.parse_crypto_frames(payload) catch {
+    let raw_frames = wireglass.dissect.quic.parse_crypto_frames(payload) catch {
         err => fail map_dissect_quic_err(err, payload)
     }
     let frames: Vec<QuicCryptoFrame> = Vec.with_capacity(raw_frames.len())

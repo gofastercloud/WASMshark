@@ -1,7 +1,7 @@
 /// Deterministic unit and headless `ui.Scene` tests for the pure-Blood Wireglass
 /// cockpit, virtualised packet table, and compact AI capsule drawer.
 /// Zero wall-clock sleeps; zero `pub` items.
-namespace wasmshark.ui
+namespace wireglass.ui
 
 priv fn marker_root() -> ui.Id {
     ui.key("shell").child("content").child("target-marker")
@@ -203,7 +203,7 @@ test "cockpit renders all tabs and dispatches interactions in headless scene" {
     assert(app.prefs.reduced_motion)
     scene.input(mut app, .Activate { id: contrast_id })
     assert(app.prefs.high_contrast)
-    assert(high_contrast_ok(cockpit_theme(.WasmShark, app.prefs)))
+    assert(high_contrast_ok(cockpit_theme(.Wireglass, app.prefs)))
     scene.input(mut app, .Activate { id: color_id })
     assert(app.color_mode == .Protocol)
 

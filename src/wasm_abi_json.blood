@@ -1,6 +1,6 @@
-namespace wasmshark.wasm_abi
+namespace wireglass.wasm_abi
 
-// JSON Data Transfer Objects (DTOs) for the WASMshark `dissect_capture` ABI.
+// JSON Data Transfer Objects (DTOs) for the Wireglass `dissect_capture` ABI.
 
 @derive(std.Json)
 priv struct DissectErrorJson {
@@ -241,14 +241,14 @@ priv struct DiagnosticJson {
 
 @derive(std.Json)
 priv struct TlsSummaryJson {
-    pub transport: wasmshark.tls.Ja4Transport,
-    pub ja4: Option<wasmshark.tls.Ja4Fingerprint>,
-    pub ja4s: Option<wasmshark.tls.Ja4sFingerprint>,
-    pub posture: wasmshark.tls.PostureReport,
+    pub transport: wireglass.tls.Ja4Transport,
+    pub ja4: Option<wireglass.tls.Ja4Fingerprint>,
+    pub ja4s: Option<wireglass.tls.Ja4sFingerprint>,
+    pub posture: wireglass.tls.PostureReport,
     pub sni: Option<str>,
     pub alpn: Option<str>,
-    pub tls_version: Option<wasmshark.tls.TlsVersion>,
-    pub pqc_key_exchange: Option<wasmshark.tls.PqcKemGroup>,
+    pub tls_version: Option<wireglass.tls.TlsVersion>,
+    pub pqc_key_exchange: Option<wireglass.tls.PqcKemGroup>,
     pub certificate_count: u64,
 }
 

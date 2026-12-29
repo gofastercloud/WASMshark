@@ -1,4 +1,4 @@
-namespace wasmshark.ai
+namespace wireglass.ai
 
 /// Default finite request timeout in milliseconds (30 seconds).
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000
@@ -51,7 +51,7 @@ pub struct HttpHeader {
 
 /// Returns true when a header name may carry authentication or session material.
 priv fn is_sensitive_header_name(name: str) -> bool {
-    let lower = wasmshark.filter.to_lower_ascii(name)
+    let lower = wireglass.filter.to_lower_ascii(name)
     lower == "authorization"
         || lower == "proxy-authorization"
         || lower == "cookie"
@@ -326,7 +326,7 @@ priv fn wipe_sensitive_headers(mut req: HttpRequest) {
 }
 
 priv fn is_json_content_type(ct: str) -> bool {
-    let lower = wasmshark.filter.to_lower_ascii(ct)
+    let lower = wireglass.filter.to_lower_ascii(ct)
     let semi = lower.find(";") catch { NotFound => lower.len() }
     let media = lower[0..semi].trim()
     media == "application/json"

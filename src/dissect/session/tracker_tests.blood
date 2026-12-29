@@ -1,20 +1,20 @@
-namespace wasmshark.dissect.session
+namespace wireglass.dissect.session
 
 priv fn test_sip_key() -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
 }
 
 priv fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
-    .V4(wasmshark.dissect.l2l3.Ipv4Addr { b0: a, b1: b, b2: c, b3: d })
+    .V4(wireglass.dissect.l2l3.Ipv4Addr { b0: a, b1: b, b2: c, b3: d })
 }
 
-priv fn tcp_flags(syn: bool, ack: bool, fin: bool, rst: bool) -> wasmshark.dissect.l4.TcpFlags {
+priv fn tcp_flags(syn: bool, ack: bool, fin: bool, rst: bool) -> wireglass.dissect.l4.TcpFlags {
     let raw: u8 =
         (if syn { 0x02 } else { 0 }) |
         (if ack { 0x10 } else { 0 }) |
         (if fin { 0x01 } else { 0 }) |
         (if rst { 0x04 } else { 0 })
-    wasmshark.dissect.l4.TcpFlags.from_byte(raw)
+    wireglass.dissect.l4.TcpFlags.from_byte(raw)
 }
 
 test "canonical_flow_key and session_id_for_key are direction-invariant" {
@@ -32,8 +32,8 @@ test "canonical_flow_key and session_id_for_key are direction-invariant" {
     assert k_fwd != k_udp
 
     // IPv6 symmetry
-    let v6_a = IpAddr.V6(wasmshark.dissect.l2l3.Ipv6Addr { hi: 0x20010db800000000, lo: 1 })
-    let v6_b = IpAddr.V6(wasmshark.dissect.l2l3.Ipv6Addr { hi: 0xfe80000000000000, lo: 2 })
+    let v6_a = IpAddr.V6(wireglass.dissect.l2l3.Ipv6Addr { hi: 0x20010db800000000, lo: 1 })
+    let v6_b = IpAddr.V6(wireglass.dissect.l2l3.Ipv6Addr { hi: 0xfe80000000000000, lo: 2 })
     assert canonical_flow_key(v6_a, v6_b, 6, 8080, 80) == canonical_flow_key(v6_b, v6_a, 6, 80, 8080)
 }
 

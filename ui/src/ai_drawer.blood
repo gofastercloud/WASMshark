@@ -1,7 +1,7 @@
 /// Pure-Blood compact AI capsule and expandable right-edge drawer for Wireglass.
 /// Enforces collapsed-by-default presentation, explicit opt-in, and zero-payload
 /// redacted telemetry capsules per ADR-002 and SDR-002.
-namespace wasmshark.ui
+namespace wireglass.ui
 
 /// Default logical width of the expandable Wireglass AI drawer.
 pub const AI_DRAWER_WIDTH_PT: f32 = 380.0

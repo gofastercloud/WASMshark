@@ -1,4 +1,4 @@
-namespace wasmshark.ai
+namespace wireglass.ai
 
 /// Canonical OpenAI-compatible chat completions endpoint suffix.
 pub const CHAT_COMPLETIONS_PATH: str = "/v1/chat/completions"
@@ -112,7 +112,7 @@ priv fn scan_url_chars(raw: str) fails { EndpointError } {
 
 priv fn split_scheme(raw: str) -> (EndpointScheme, str) fails { EndpointError } {
     let sep = raw.find("://") catch { NotFound => fail .InvalidScheme }
-    let s = wasmshark.filter.to_lower_ascii(raw[0..sep].clone())
+    let s = wireglass.filter.to_lower_ascii(raw[0..sep].clone())
     let scheme = if s == "http" { EndpointScheme.Http } else if s == "https" { EndpointScheme.Https } else { fail .InvalidScheme }
     (scheme, raw[(sep + 3)..raw.len()].clone())
 }
@@ -289,7 +289,7 @@ pub fn classify_host(raw_host: str) -> HostClass fails { EndpointError } {
     for i in 0..raw_host.len() {
         if is_space_or_ctl(raw_host.byte(i)) { fail .InvalidHost }
     }
-    let lower = wasmshark.filter.to_lower_ascii(raw_host)
+    let lower = wireglass.filter.to_lower_ascii(raw_host)
     if lower.contains(":") {
         if lower.ends_with(".") { fail .InvalidHost }
         return classify_ipv6(lower)?
@@ -319,7 +319,7 @@ priv fn normalise_base_path(raw_path: str) -> str fails { EndpointError } {
     if raw_path.contains("//") || raw_path.contains("/../") || raw_path.ends_with("/..") {
         fail .InvalidPath
     }
-    let lower = wasmshark.filter.to_lower_ascii(raw_path)
+    let lower = wireglass.filter.to_lower_ascii(raw_path)
     if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
         fail .InvalidPath
     }
@@ -338,7 +338,7 @@ pub fn parse_base_url(raw: str) -> ParsedEndpoint fails { EndpointError } {
     let (authority, raw_path) = split_authority_and_path(rest)
     let (raw_host, port) = parse_authority(authority, default_port)?
     let host_class = classify_host(raw_host)?
-    let lower = wasmshark.filter.to_lower_ascii(raw_host)
+    let lower = wireglass.filter.to_lower_ascii(raw_host)
     let host = if lower.contains(":") { lower } else { strip_single_trailing_dot(lower) }
     let base_path = normalise_base_path(raw_path)?
     ParsedEndpoint { scheme, host, port, base_path, host_class }

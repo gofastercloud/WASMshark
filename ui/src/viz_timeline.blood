@@ -1,6 +1,6 @@
 /// Pure-Blood GPU traffic timeline & anomaly scrub strip styled with BDS
 /// (`bordersquirrel_design` Ironbark & Obsidian D65 OKLCH accents).
-namespace wasmshark.ui
+namespace wireglass.ui
 
 /// Maximum time buckets projected, painted, and hit-tested per frame.
 pub const TIMELINE_MAX_BUCKETS: u64 = 128

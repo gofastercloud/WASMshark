@@ -1,6 +1,6 @@
 /// Pure-Blood GPU time-strata waterfall visualisation styled with BDS
 /// (`bordersquirrel_design` Ironbark & Obsidian D65 OKLCH accents).
-namespace wasmshark.ui
+namespace wireglass.ui
 
 /// Maximum waterfall packets projected, painted, and hit-tested per frame.
 pub const WATERFALL_MAX_POINTS: u64 = 20

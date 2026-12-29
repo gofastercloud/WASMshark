@@ -1,4 +1,4 @@
-namespace wasmshark.pcapng
+namespace wireglass.pcapng
 
 const BLOCK_TYPE_SHB: u32 = 0x0a0d0d0a
 const BLOCK_TYPE_IDB: u32 = 0x00000001
@@ -37,7 +37,7 @@ priv struct InterfaceDesc { pub link_type: u16, pub snaplen: u32, pub ts_resol: 
 priv struct BlockSlice { pub base: u64, pub is_le: bool }
 
 priv struct PcapNgState {
-    pub packets: Vec<wasmshark.types.PacketMeta>, pub interfaces: Vec<InterfaceDesc>,
+    pub packets: Vec<wireglass.types.PacketMeta>, pub interfaces: Vec<InterfaceDesc>,
     pub has_section: bool, pub section_le: bool,
     pub primary_link_type: u32, pub has_primary_link_type: bool,
     pub index: u32, pub truncated: bool,
@@ -45,12 +45,12 @@ priv struct PcapNgState {
 
 priv fn block_u16(data: [u8], blk: BlockSlice, rel: u64) -> Option<u16> {
     if rel > data.len() || blk.base > data.len() - rel { return .None }
-    wasmshark.types.read_u16_endian(data, blk.base + rel, blk.is_le)
+    wireglass.types.read_u16_endian(data, blk.base + rel, blk.is_le)
 }
 
 priv fn block_u32(data: [u8], blk: BlockSlice, rel: u64) -> Option<u32> {
     if rel > data.len() || blk.base > data.len() - rel { return .None }
-    wasmshark.types.read_u32_endian(data, blk.base + rel, blk.is_le)
+    wireglass.types.read_u32_endian(data, blk.base + rel, blk.is_le)
 }
 
 priv fn pad4(n: u64) -> u64 {
@@ -108,7 +108,7 @@ priv fn decode_timestamp(ticks: u64, resol: TsResol) -> (u64, u32) {
     (sec, clamped.to_u32())
 }
 
-priv fn decode_tsresol_byte(raw: u8) -> Result<TsResol, wasmshark.types.ParseError> {
+priv fn decode_tsresol_byte(raw: u8) -> Result<TsResol, wireglass.types.ParseError> {
     let is_bin = (raw & 0x80) != 0
     let exp = raw & 0x7f
     if is_bin {
@@ -120,7 +120,7 @@ priv fn decode_tsresol_byte(raw: u8) -> Result<TsResol, wasmshark.types.ParseErr
     }
 }
 
-priv fn parse_idb_tsresol(data: [u8], opt_start: u64, opt_end: u64, is_le: bool) -> Result<TsResol, wasmshark.types.ParseError> {
+priv fn parse_idb_tsresol(data: [u8], opt_start: u64, opt_end: u64, is_le: bool) -> Result<TsResol, wireglass.types.ParseError> {
     let resol = make_decimal_tsresol(DEFAULT_DECIMAL_EXP)
     let pos = opt_start
     while pos < opt_end {
@@ -154,7 +154,7 @@ priv fn check_block_framing(
     min_len: u32,
     rem: u64,
     first_shb: bool,
-) -> Result<Option<u64>, wasmshark.types.ParseError> {
+) -> Result<Option<u64>, wireglass.types.ParseError> {
     if total_len < min_len || (total_len & 3) != 0 {
         return .Err(.CorruptHeader)
     }
@@ -184,8 +184,8 @@ priv fn parse_shb(
     offset: u64,
     rem: u64,
     mut state: PcapNgState,
-) -> Result<Option<u64>, wasmshark.types.ParseError> {
-    let .Some(bom_le) = wasmshark.types.read_u32_le(data, offset + 8) else {
+) -> Result<Option<u64>, wireglass.types.ParseError> {
+    let .Some(bom_le) = wireglass.types.read_u32_le(data, offset + 8) else {
         return .Ok(.None)
     }
     let next_le = if bom_le == BYTE_ORDER_MAGIC_LE {
@@ -223,11 +223,11 @@ priv fn push_packet_checked(
     next_offset: u64,
     data_len: u64,
 ) -> bool {
-    if data_offset_u64 > std.u32.MAX_U64 || state.packets.len() >= wasmshark.types.MAX_PACKETS {
+    if data_offset_u64 > std.u32.MAX_U64 || state.packets.len() >= wireglass.types.MAX_PACKETS {
         state.truncated = true
         return true
     }
-    state.packets.push(wasmshark.types.PacketMeta {
+    state.packets.push(wireglass.types.PacketMeta {
         index: state.index, ts_sec, ts_nsec, cap_len, orig_len,
         data_offset: data_offset_u64.to_u32(), link_type, interface_id,
     })
@@ -244,7 +244,7 @@ priv fn parse_idb_block(
     blk: BlockSlice,
     block_len_u64: u64,
     mut state: PcapNgState,
-) -> Result<(), wasmshark.types.ParseError> {
+) -> Result<(), wireglass.types.ParseError> {
     let .Some(link_type) = block_u16(data, blk, 8) else { return .Err(.CorruptHeader) }
     let .Some(snaplen) = block_u32(data, blk, 12) else { return .Err(.CorruptHeader) }
     let ts_resol = match parse_idb_tsresol(data, blk.base + 16, blk.base + block_len_u64 - 4, blk.is_le) {
@@ -264,7 +264,7 @@ priv fn parse_epb_block(
     blk: BlockSlice,
     block_len_u64: u64,
     mut state: PcapNgState,
-) -> Result<bool, wasmshark.types.ParseError> {
+) -> Result<bool, wireglass.types.ParseError> {
     let .Some(interface_id) = block_u32(data, blk, 8) else { return .Err(.CorruptHeader) }
     let iface_idx = interface_id.to_u64()
     if iface_idx >= state.interfaces.len() { return .Err(.CorruptHeader) }
@@ -289,7 +289,7 @@ priv fn parse_spb_block(
     blk: BlockSlice,
     block_len_u64: u64,
     mut state: PcapNgState,
-) -> Result<bool, wasmshark.types.ParseError> {
+) -> Result<bool, wireglass.types.ParseError> {
     if state.interfaces.is_empty() { return .Err(.CorruptHeader) }
     let .Some(orig_len) = block_u32(data, blk, 8) else { return .Err(.CorruptHeader) }
     let iface0 = state.interfaces[0]
@@ -308,7 +308,7 @@ priv fn step_non_shb(
     offset: u64,
     rem: u64,
     mut state: PcapNgState,
-) -> Result<Option<u64>, wasmshark.types.ParseError> {
+) -> Result<Option<u64>, wireglass.types.ParseError> {
     let blk = BlockSlice { base: offset, is_le: state.section_le }
     let .Some(block_type) = block_u32(data, blk, 0) else { return .Ok(.None) }
     let .Some(total_len) = block_u32(data, blk, 4) else { return .Ok(.None) }
@@ -340,9 +340,9 @@ priv fn step_non_shb(
 /// Parses a `.pcapng` byte buffer into a `CaptureIndex`, supporting multi-section
 /// captures (LE and BE SHBs), per-section interface tables with `if_tsresol`,
 /// EPB/SPB blocks, strict 4-byte framing, unknown-block skipping, and truncation.
-pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshark.types.ParseError> {
+pub fn parse_pcapng(data: [u8]) -> Result<wireglass.types.CaptureIndex, wireglass.types.ParseError> {
     if data.len() < MIN_BLOCK_LEN.to_u64() { return .Err(.TooShort) }
-    let .Some(first_type) = wasmshark.types.read_u32_le(data, 0) else { return .Err(.TooShort) }
+    let .Some(first_type) = wireglass.types.read_u32_le(data, 0) else { return .Err(.TooShort) }
     if first_type != BLOCK_TYPE_SHB { return .Err(.InvalidMagic) }
 
     let state = PcapNgState {
@@ -362,7 +362,7 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
             state.truncated = true
             break
         }
-        let .Some(raw_type_le) = wasmshark.types.read_u32_le(data, offset) else {
+        let .Some(raw_type_le) = wireglass.types.read_u32_le(data, offset) else {
             state.truncated = true
             break
         }
@@ -381,7 +381,7 @@ pub fn parse_pcapng(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshar
         }
     }
 
-    .Ok(wasmshark.types.CaptureIndex {
+    .Ok(wireglass.types.CaptureIndex {
         format: .PcapNg,
         link_type: state.primary_link_type,
         packets: state.packets,

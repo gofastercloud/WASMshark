@@ -1,4 +1,4 @@
-namespace wasmshark.pcapng
+namespace wireglass.pcapng
 
 priv fn push_u16_end(mut buf: std.bytes.Bytes, v: u16, is_le: bool) {
     if is_le {

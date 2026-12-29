@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 priv fn make_test_client_hello(
     legacy_ver: u16,

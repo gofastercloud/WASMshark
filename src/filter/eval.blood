@@ -1,4 +1,4 @@
-namespace wasmshark.filter
+namespace wireglass.filter
 
 /// Optional flow/TLS/ASN enrichment merged into a `PacketRecord`.
 @derive(Eq, Show)
@@ -18,7 +18,7 @@ pub fn PacketEnrichment.empty() -> PacketEnrichment {
     }
 }
 
-priv fn posture_label(p: wasmshark.tls.QuantumPosture) -> str {
+priv fn posture_label(p: wireglass.tls.QuantumPosture) -> str {
     match p {
         .PQC_PROTECTED => "pqc",
         .PQC_OFFERED_CLASSICAL_SELECTED => "offered",
@@ -27,7 +27,7 @@ priv fn posture_label(p: wasmshark.tls.QuantumPosture) -> str {
     }
 }
 
-priv fn tls_ver_label(v: Option<wasmshark.tls.TlsVersion>) -> str {
+priv fn tls_ver_label(v: Option<wireglass.tls.TlsVersion>) -> str {
     let .Some(ver) = v else { return "" }
     match ver {
         .Tls10 => "TLSv1.0", .Tls11 => "TLSv1.1", .Tls12 => "TLSv1.2",
@@ -36,7 +36,7 @@ priv fn tls_ver_label(v: Option<wasmshark.tls.TlsVersion>) -> str {
 }
 
 /// Builds a `PacketEnrichment` from a `TlsDissectionResult`.
-pub fn PacketEnrichment.from_tls(t: wasmshark.tls.TlsDissectionResult) -> PacketEnrichment {
+pub fn PacketEnrichment.from_tls(t: wireglass.tls.TlsDissectionResult) -> PacketEnrichment {
     let e = PacketEnrichment.empty()
     e.has_tls = true
     if t.ja4 is .Some(j) { e.tls_ja4 = j.fingerprint.clone() }
@@ -109,7 +109,7 @@ priv fn apply_enrichment(mut rec: PacketRecord, e: PacketEnrichment) {
     rec.tls_posture = e.tls_posture.clone()
 }
 
-priv fn apply_network(mut rec: PacketRecord, net: wasmshark.dissect.pipeline.NetworkSummary) {
+priv fn apply_network(mut rec: PacketRecord, net: wireglass.dissect.pipeline.NetworkSummary) {
     match net {
         .None => {}
         .Arp(_) => { rec.has_arp = true; rec.proto = "arp" }
@@ -127,7 +127,7 @@ priv fn apply_network(mut rec: PacketRecord, net: wasmshark.dissect.pipeline.Net
     }
 }
 
-priv fn apply_transport(mut rec: PacketRecord, tr: wasmshark.dissect.pipeline.TransportSummary) {
+priv fn apply_transport(mut rec: PacketRecord, tr: wireglass.dissect.pipeline.TransportSummary) {
     match tr {
         .None => {}
         .Tcp(t) => {
@@ -145,7 +145,7 @@ priv fn apply_transport(mut rec: PacketRecord, tr: wasmshark.dissect.pipeline.Tr
     }
 }
 
-priv fn apply_app(mut rec: PacketRecord, app: wasmshark.dissect.pipeline.AppSummary) {
+priv fn apply_app(mut rec: PacketRecord, app: wireglass.dissect.pipeline.AppSummary) {
     match app {
         .None => {}
         .Http2Preface => { rec.has_http = true; rec.proto = "http" }
@@ -171,7 +171,7 @@ priv fn apply_app(mut rec: PacketRecord, app: wasmshark.dissect.pipeline.AppSumm
 
 /// Converts a `PacketSummary` plus optional `PacketEnrichment` into a `PacketRecord`.
 pub fn PacketRecord.from_summary_enriched(
-    s: wasmshark.dissect.pipeline.PacketSummary,
+    s: wireglass.dissect.pipeline.PacketSummary,
     frame_len: u64,
     enrich: PacketEnrichment,
 ) -> PacketRecord {
@@ -189,12 +189,12 @@ pub fn PacketRecord.from_summary_enriched(
 }
 
 /// Converts a `PacketSummary` into a `PacketRecord` with session and flow fields populated.
-pub fn PacketRecord.from_summary(s: wasmshark.dissect.pipeline.PacketSummary, frame_len: u64) -> PacketRecord {
+pub fn PacketRecord.from_summary(s: wireglass.dissect.pipeline.PacketSummary, frame_len: u64) -> PacketRecord {
     PacketRecord.from_summary_enriched(s, frame_len, PacketEnrichment.empty())
 }
 
 /// Converts a `PipelineTlsSummary` into a `PacketRecord` with all TLS enrichment populated.
-pub fn PacketRecord.from_pipeline_tls(ps: wasmshark.tls.PipelineTlsSummary, frame_len: u64) -> PacketRecord {
+pub fn PacketRecord.from_pipeline_tls(ps: wireglass.tls.PipelineTlsSummary, frame_len: u64) -> PacketRecord {
     let enrich = if ps.tls is .Some(t) { PacketEnrichment.from_tls(t) } else { PacketEnrichment.empty() }
     PacketRecord.from_summary_enriched(ps.packet, frame_len, enrich)
 }

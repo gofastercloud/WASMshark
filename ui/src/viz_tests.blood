@@ -1,6 +1,6 @@
 /// Deterministic unit and headless GPU-canvas tests for pure-Blood BDS
 /// visualisations (constellation, waterfall, timeline, hex). Zero wall-clock sleeps.
-namespace wasmshark.ui
+namespace wireglass.ui
 
 @derive(Copy, Eq)
 priv enum VizTestMsg {
@@ -78,7 +78,7 @@ priv fn make_timeline_fixture(count: u64) -> Vec<TimelineBucket> {
 
 impl ui.App<VizTestMsg> for VizTestModel {
     fn draw(s: VizTestModel, mut v: ui.View<VizTestMsg>) {
-        let t = cockpit_theme(.WasmShark, s.prefs)
+        let t = cockpit_theme(.Wireglass, s.prefs)
         let wf = make_waterfall_batch(12)
         let wf_layout = WaterfallLayout { width: 400.0, height: 180.0, lanes: 4, max_bytes: 1500, selected_index: .Some(2) }
         let (rings, nodes, conduits) = make_constellation_fixture()
@@ -87,7 +87,7 @@ impl ui.App<VizTestMsg> for VizTestModel {
         let tl_spec = TimelineViewSpec { width: 400.0, height: 100.0, cursor_norm: 0.4, selected_bucket: .Some(4) }
         let raw_bytes: Vec<u8> = [0, 10, 65, 66, 67, 250, 128, 0, 72, 84, 84, 80, 47, 49, 46, 49]
         let hex_layout = HexGridLayout { width: 400.0, height: 96.0, selected: .Some(HexSpan { start: 2, end: 5 }) }
-        cockpit_shell(mut v, "viz-shell", .WasmShark, s.prefs, t) { mut v =>
+        cockpit_shell(mut v, "viz-shell", .Wireglass, s.prefs, t) { mut v =>
             waterfall_view(mut v, "wf", wf.view_of(), wf_layout, .Posture, s.prefs)
             constellation_view(mut v, "const", rings.view_of(), nodes.view_of(), conduits.view_of(), cam, .Posture, s.prefs, .Some(20))
             timeline_view(mut v, "tl", buckets.view_of(), tl_spec, s.prefs)

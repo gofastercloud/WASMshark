@@ -1,4 +1,4 @@
-namespace wasmshark.types
+namespace wireglass.types
 
 /// Maximum packet count matching the 512 MiB / 36-byte `u32` ABI record bound.
 pub const MAX_PACKETS: u64 = 119_304_646

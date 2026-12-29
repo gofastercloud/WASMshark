@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// Supported TLS 1.2 AEAD cipher suite identifiers (RFC 5288 / RFC 5289 / RFC 7905).
 pub const TLS_RSA_WITH_AES_128_GCM_SHA256: u16 = 0x009C

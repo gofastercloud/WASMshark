@@ -1,4 +1,4 @@
-namespace wasmshark.filter
+namespace wireglass.filter
 
 /// Logical connectives for composite filter AST nodes.
 @derive(Copy, Eq, Show)

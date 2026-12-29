@@ -1,4 +1,4 @@
-namespace wasmshark.stream
+namespace wireglass.stream
 
 priv fn seg(
     dir: Direction,
@@ -13,7 +13,7 @@ priv fn seg(
         dir,
         seq,
         ack,
-        flags: wasmshark.dissect.l4.TcpFlags.from_byte(flags_raw),
+        flags: wireglass.dissect.l4.TcpFlags.from_byte(flags_raw),
         window,
         ts_ns,
         payload: std.bytes.of_str(text),
@@ -33,7 +33,7 @@ priv fn seg_bytes(
         dir,
         seq,
         ack,
-        flags: wasmshark.dissect.l4.TcpFlags.from_byte(flags_raw),
+        flags: wireglass.dissect.l4.TcpFlags.from_byte(flags_raw),
         window,
         ts_ns,
         payload,

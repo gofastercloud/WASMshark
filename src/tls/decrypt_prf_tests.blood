@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 priv fn prf_hex_vec(hex: str) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
@@ -250,7 +250,7 @@ test "TLS 1.2 AES-GCM and ChaCha20-Poly1305 record decryption and rejection" {
     let h2 = std.bytes.Bytes.new()
     h2.push_bytes(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
     h2.push_u24_be(8)
-    h2.push_byte(wasmshark.dissect.http.HTTP2_FRAME_PING)
+    h2.push_byte(wireglass.dissect.http.HTTP2_FRAME_PING)
     h2.push_byte(0)
     h2.push_u32_be(0)
     h2.push_bytes(b"12345678")
@@ -273,7 +273,7 @@ test "TLS 1.2 AES-GCM and ChaCha20-Poly1305 record decryption and rejection" {
     assert h2s.saw_preface
     assert !DecryptedHttp2Stream.is_ai_exportable(h2s)
     assert h2s.frames.len() == 1
-    assert h2s.frames[0].header.frame_type == wasmshark.dissect.http.HTTP2_FRAME_PING
+    assert h2s.frames[0].header.frame_type == wireglass.dissect.http.HTTP2_FRAME_PING
     assert !h2s.frames[0].ai_exportable
     assert std.crypto.ct_eq(h2s.frames[0].payload.view_of(), b"12345678")
     DecryptedHttp2Stream.wipe(mut h2s)

@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.quic
+namespace wireglass.dissect.quic
 
 /// QUIC version 1 (RFC 9000).
 pub const QUIC_VERSION_1: u32 = 0x0000_0001
@@ -86,7 +86,7 @@ pub struct QuicPacket {
     pub crypto_frames: Vec<QuicCryptoFrame>,
 }
 
-priv fn quic_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> QuicError {
+priv fn quic_from_cursor_err(err: wireglass.dissect.cursor.CursorError) -> QuicError {
     match err {
         .Truncated { needed, available } => .Truncated { needed, available },
         .Overflow => .IntegerOverflow,
@@ -96,7 +96,7 @@ priv fn quic_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> QuicE
 }
 
 /// Decodes an RFC 9000 Section 16 variable-length integer from `r`.
-pub fn read_varint(mut r: wasmshark.dissect.cursor.ByteReader) -> u64 fails { QuicError } {
+pub fn read_varint(mut r: wireglass.dissect.cursor.ByteReader) -> u64 fails { QuicError } {
     let first = r.read_u8() catch { e => fail quic_from_cursor_err(e) }
     let prefix = (first >> 6) & 0x03
     let len: u64 = 1 << prefix.to_u64()
@@ -147,7 +147,7 @@ priv fn decode_packet_type(version: u32, type_bits: u8) -> QuicPacketType fails 
 /// Dissects a QUIC long-header packet (Initial, Handshake, 0-RTT) from `data`,
 /// validating CID lengths, Initial token bounds, and payload length bounds.
 pub fn parse_quic_long_header(data: [u8]) -> QuicLongHeader fails { QuicError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let first_byte = r.read_u8() catch { e => fail quic_from_cursor_err(e) }
     if (first_byte & 0x80) == 0 {
         fail .NotLongHeader
@@ -199,7 +199,7 @@ pub fn parse_quic_long_header(data: [u8]) -> QuicLongHeader fails { QuicError } 
     let payload_len = read_varint(mut r)?
     let pn_offset = r.pos()
     r.skip(payload_len) catch { e => fail quic_from_cursor_err(e) }
-    let packet_len = wasmshark.dissect.cursor.checked_add_u64(pn_offset, payload_len) catch {
+    let packet_len = wireglass.dissect.cursor.checked_add_u64(pn_offset, payload_len) catch {
         e => fail quic_from_cursor_err(e)
     }
     let payload = data[pn_offset..packet_len]
@@ -219,7 +219,7 @@ pub fn parse_quic_long_header(data: [u8]) -> QuicLongHeader fails { QuicError } 
     }
 }
 
-priv fn skip_ack_frame(mut r: wasmshark.dissect.cursor.ByteReader, has_ecn: bool) -> () fails { QuicError } {
+priv fn skip_ack_frame(mut r: wireglass.dissect.cursor.ByteReader, has_ecn: bool) -> () fails { QuicError } {
     let _largest = read_varint(mut r)?
     let _delay = read_varint(mut r)?
     let range_count = read_varint(mut r)?
@@ -244,7 +244,7 @@ priv fn skip_ack_frame(mut r: wasmshark.dissect.cursor.ByteReader, has_ecn: bool
 }
 
 priv fn skip_connection_close_frame(
-    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
     has_frame_type: bool,
 ) -> () fails { QuicError } {
     let _err_code = read_varint(mut r)?
@@ -258,7 +258,7 @@ priv fn skip_connection_close_frame(
 /// Extracts all `CRYPTO` frames from a plaintext QUIC packet payload slice
 /// (after packet number removal / decryption).
 pub fn parse_crypto_frames(payload: [u8]) -> Vec<QuicCryptoFrame> fails { QuicError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(payload)
+    let r = wireglass.dissect.cursor.ByteReader.new(payload)
     let frames: Vec<QuicCryptoFrame> = []
     let frame_count: u64 = 0
 
@@ -282,7 +282,7 @@ pub fn parse_crypto_frames(payload: [u8]) -> Vec<QuicCryptoFrame> fails { QuicEr
         } else if frame_type == FRAME_CRYPTO {
             let offset = read_varint(mut r)?
             let length = read_varint(mut r)?
-            let _end = wasmshark.dissect.cursor.checked_add_u64(offset, length) catch {
+            let _end = wireglass.dissect.cursor.checked_add_u64(offset, length) catch {
                 e => fail quic_from_cursor_err(e)
             }
             if _end > MAX_VARINT {

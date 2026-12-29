@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.http
+namespace wireglass.dissect.http
 
 /// Maximum byte length allowed for a single HTTP/1.1 start line or header line.
 pub const MAX_HTTP_LINE_LEN: u64 = 8192
@@ -77,7 +77,7 @@ pub struct Http2Frame {
     pub payload: [u8],
 }
 
-priv fn http_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> HttpError {
+priv fn http_from_cursor_err(err: wireglass.dissect.cursor.CursorError) -> HttpError {
     match err {
         .Truncated { needed, available } => .Truncated { needed, available },
         .Overflow => .MalformedStartLine,
@@ -87,7 +87,7 @@ priv fn http_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> HttpE
 }
 
 /// Reads a single LF-terminated (or CRLF-terminated) line up to `MAX_HTTP_LINE_LEN`.
-priv fn read_bounded_line(data: [u8], mut r: wasmshark.dissect.cursor.ByteReader) -> [u8] fails { HttpError } {
+priv fn read_bounded_line(data: [u8], mut r: wireglass.dissect.cursor.ByteReader) -> [u8] fails { HttpError } {
     let start = r.pos()
     if start >= data.len() {
         fail .Truncated { needed: 1, available: 0 }
@@ -243,7 +243,7 @@ priv fn parse_http1_start_line(start_line: [u8]) -> Http1StartLine fails { HttpE
 
 priv fn parse_http1_headers(
     data: [u8],
-    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
 ) -> Vec<HttpHeader> fails { HttpError } {
     let headers: Vec<HttpHeader> = []
     loop {
@@ -272,7 +272,7 @@ priv fn parse_http1_headers(
 
 /// Parses an HTTP/1.x request or response message (start line, bounded headers, body).
 pub fn parse_http1(data: [u8]) -> Http1Message fails { HttpError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let start = parse_http1_start_line(read_bounded_line(data, mut r)?)?
     let headers = parse_http1_headers(data, mut r)?
 
@@ -304,7 +304,7 @@ pub fn is_http2_preface(data: [u8]) -> bool {
 }
 
 priv fn read_http2_frame_header_from_reader(
-    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
 ) -> Http2FrameHeader fails { HttpError } {
     if r.remaining() < HTTP2_FRAME_HEADER_LEN {
         fail .Truncated { needed: HTTP2_FRAME_HEADER_LEN, available: r.remaining() }
@@ -322,13 +322,13 @@ priv fn read_http2_frame_header_from_reader(
 
 /// Parses a 9-byte HTTP/2 frame header.
 pub fn parse_http2_frame_header(data: [u8]) -> Http2FrameHeader fails { HttpError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     read_http2_frame_header_from_reader(mut r)?
 }
 
 /// Parses a 9-byte HTTP/2 frame header and its bounded `length`-byte payload.
 pub fn parse_http2_frame(data: [u8]) -> Http2Frame fails { HttpError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let header = read_http2_frame_header_from_reader(mut r)?
     let len = header.length.to_u64()
     if r.remaining() < len {

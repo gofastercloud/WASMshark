@@ -1,4 +1,4 @@
-namespace wasmshark.filter
+namespace wireglass.filter
 
 priv fn make_sample_tls_rec() -> PacketRecord {
     let rec = PacketRecord.empty()
@@ -150,23 +150,23 @@ test "tcp port fields are strictly gated on has_tcp (UDP/443 regression)" {
 }
 
 test "from_summary and from_summary_enriched populate session, tls, rtt, and asn" {
-    let src = wasmshark.dissect.l2l3.Ipv4Addr { b0: 10, b1: 0, b2: 1, b3: 5 }
-    let dst = wasmshark.dissect.l2l3.Ipv4Addr { b0: 1, b1: 1, b2: 1, b3: 1 }
-    let key = wasmshark.dissect.session.canonical_flow_key(.V4(src), .V4(dst), 6, 51432, 443)
-    let net: wasmshark.dissect.pipeline.NetworkSummary = .Ipv4(wasmshark.dissect.pipeline.Ipv4Summary {
+    let src = wireglass.dissect.l2l3.Ipv4Addr { b0: 10, b1: 0, b2: 1, b3: 5 }
+    let dst = wireglass.dissect.l2l3.Ipv4Addr { b0: 1, b1: 1, b2: 1, b3: 1 }
+    let key = wireglass.dissect.session.canonical_flow_key(.V4(src), .V4(dst), 6, 51432, 443)
+    let net: wireglass.dissect.pipeline.NetworkSummary = .Ipv4(wireglass.dissect.pipeline.Ipv4Summary {
         header_len: 20, dscp: 0, ecn: 0, total_len: 100, identification: 1,
         dont_fragment: true, more_fragments: false, fragment_offset: 0,
         ttl: 64, protocol: 6, src_ip: src, dst_ip: dst, truncated: false, payload_len: 80,
     })
-    let tr: wasmshark.dissect.pipeline.TransportSummary = .Tcp(wasmshark.dissect.pipeline.TcpSummary {
+    let tr: wireglass.dissect.pipeline.TransportSummary = .Tcp(wireglass.dissect.pipeline.TcpSummary {
         src_port: 51432, dst_port: 443, seq: 1, ack: 1, data_offset: 5, header_len: 20,
-        flags: wasmshark.dissect.l4.TcpFlags.from_byte(0x18),
-        window: 64240, options: wasmshark.dissect.l4.TcpOptions.empty(), payload_len: 60,
+        flags: wireglass.dissect.l4.TcpFlags.from_byte(0x18),
+        window: 64240, options: wireglass.dissect.l4.TcpOptions.empty(), payload_len: 60,
     })
-    let flow = wasmshark.dissect.pipeline.FlowInfo {
+    let flow = wireglass.dissect.pipeline.FlowInfo {
         key, direction: .InitiatorToResponder, tcp_retransmission: true,
     }
-    let summary = wasmshark.dissect.pipeline.make_summary(.None, net, tr, .Some(flow), .None, [])
+    let summary = wireglass.dissect.pipeline.make_summary(.None, net, tr, .Some(flow), .None, [])
 
     let enrich = PacketEnrichment {
         session: "",

@@ -1,4 +1,4 @@
-namespace wasmshark.ai
+namespace wireglass.ai
 
 /// Hard upper bound on estimated telemetry units (tokens) per prompt capsule.
 pub const MAX_CAPSULE_UNITS: u64 = 250
@@ -172,7 +172,7 @@ pub fn build_stream_capsule(input: StreamExplainInput) -> TelemetryCapsule {
     finalise_capsule(out)
 }
 
-priv fn format_tcp_flags(f: wasmshark.dissect.l4.TcpFlags) -> str {
+priv fn format_tcp_flags(f: wireglass.dissect.l4.TcpFlags) -> str {
     let s: str = ""
     if f.syn { s.push("S") }
     if f.ack { s.push("A") }
@@ -185,16 +185,16 @@ priv fn format_tcp_flags(f: wasmshark.dissect.l4.TcpFlags) -> str {
     s
 }
 
-priv fn extract_addrs(net: wasmshark.dissect.pipeline.NetworkSummary) -> (str, str) {
+priv fn extract_addrs(net: wireglass.dissect.pipeline.NetworkSummary) -> (str, str) {
     match net {
-        .Ipv4(v4) => (wasmshark.filter.fmt_ipv4(v4.src_ip), wasmshark.filter.fmt_ipv4(v4.dst_ip)),
-        .Ipv6(v6) => (wasmshark.filter.fmt_ipv6(v6.src_ip), wasmshark.filter.fmt_ipv6(v6.dst_ip)),
+        .Ipv4(v4) => (wireglass.filter.fmt_ipv4(v4.src_ip), wireglass.filter.fmt_ipv4(v4.dst_ip)),
+        .Ipv6(v6) => (wireglass.filter.fmt_ipv6(v6.src_ip), wireglass.filter.fmt_ipv6(v6.dst_ip)),
         .Arp(_) => ("arp", "arp"),
         .None => ("", ""),
     }
 }
 
-priv fn extract_l4(l4: wasmshark.dissect.pipeline.TransportSummary) -> (str, u16, u16, str) {
+priv fn extract_l4(l4: wireglass.dissect.pipeline.TransportSummary) -> (str, u16, u16, str) {
     match l4 {
         .Tcp(t) => ("TCP", t.src_port, t.dst_port, format_tcp_flags(t.flags)),
         .Udp(u) => ("UDP", u.src_port, u.dst_port, ""),
@@ -209,7 +209,7 @@ priv fn extract_l4(l4: wasmshark.dissect.pipeline.TransportSummary) -> (str, u16
     }
 }
 
-priv fn extract_app_detail(app: wasmshark.dissect.pipeline.AppSummary, mut anomalies: Vec<str>) -> (str, str) {
+priv fn extract_app_detail(app: wireglass.dissect.pipeline.AppSummary, mut anomalies: Vec<str>) -> (str, str) {
     match app {
         .Dns(d) => {
             if d.anomalies.nxdomain { anomalies.push("dns_nxdomain") }
@@ -249,7 +249,7 @@ priv fn extract_app_detail(app: wasmshark.dissect.pipeline.AppSummary, mut anoma
 pub fn build_packet_capsule_from_summary(
     frame_index: u32,
     frame_len: u32,
-    summary: wasmshark.dissect.pipeline.PacketSummary,
+    summary: wireglass.dissect.pipeline.PacketSummary,
 ) -> TelemetryCapsule {
     let (src_addr, dst_addr) = extract_addrs(summary.network)
     let (transport, src_port, dst_port, tcp_flags) = extract_l4(summary.transport)
@@ -284,7 +284,7 @@ pub fn build_stream_capsule_from_follow(
     client_addr: str,
     server_addr: str,
     server_port: u16,
-    res: wasmshark.stream.FollowStreamResult,
+    res: wireglass.stream.FollowStreamResult,
 ) -> TelemetryCapsule {
     let meta: Vec<str> = []
     let anomalies: Vec<str> = []

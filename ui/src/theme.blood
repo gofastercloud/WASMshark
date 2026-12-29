@@ -1,20 +1,20 @@
-/// WASMShark pure-Blood cockpit theme on 1P `pkg/color` and `pkg/ui`
+/// Wireglass pure-Blood cockpit theme on 1P `pkg/color` and `pkg/ui`
 /// following the BorderSquirrel Design System (Ironbark & Obsidian D65 OKLCH
 /// palette, typography scale, brand motifs, GPU palette, and a11y toggles).
-namespace wasmshark.ui
+namespace wireglass.ui
 
 /// Consumer application targets sharing the canonical BDS theme contract.
 @derive(Copy, Eq, Hash, Show)
-pub enum BdsTarget { Playground, JugularWebUi, WasmShark, Pacemaker }
+pub enum BdsTarget { Playground, JugularWebUi, Wireglass, Pacemaker }
 
 pub fn BdsTarget.id(target: BdsTarget) -> str {
-    match target { .Playground => "bordersquirrel-playground-noir", .JugularWebUi => "jugular-webui-noir", .WasmShark => "wasmshark-bds-obsidian", .Pacemaker => "pacemaker-webui-noir" }
+    match target { .Playground => "bordersquirrel-playground-noir", .JugularWebUi => "jugular-webui-noir", .Wireglass => "wireglass-bds-obsidian", .Pacemaker => "pacemaker-webui-noir" }
 }
 pub fn BdsTarget.label(target: BdsTarget) -> str {
-    match target { .Playground => "Playground", .JugularWebUi => "Jugular", .WasmShark => "WASMShark", .Pacemaker => "Pacemaker" }
+    match target { .Playground => "Playground", .JugularWebUi => "Jugular", .Wireglass => "Wireglass", .Pacemaker => "Pacemaker" }
 }
 pub fn BdsTarget.display_name(target: BdsTarget) -> str {
-    match target { .Playground => "BorderSquirrel Obsidian Noir", .JugularWebUi => "Jugular Autonomous Factory", .WasmShark => "WASMShark Telemetry Studio", .Pacemaker => "Pacemaker Cardiac Monitor" }
+    match target { .Playground => "BorderSquirrel Obsidian Noir", .JugularWebUi => "Jugular Autonomous Factory", .Wireglass => "Wireglass Telemetry Studio", .Pacemaker => "Pacemaker Cardiac Monitor" }
 }
 
 /// Accessibility preferences toggled inside the cockpit header or drawer.
@@ -143,7 +143,7 @@ pub fn palette_swatches() -> Vec<SwatchEntry> {
 
 // --- GPU Palette & Brand Motif Spec ---
 
-/// Synchronised linear RGBA palette for WASMShark constellation and waterfall shaders.
+/// Synchronised linear RGBA palette for Wireglass constellation and waterfall shaders.
 @derive(Eq)
 pub struct GpuPalette {
     pub clear_bg: color.Rgba, pub grid_line: color.Rgba, pub selection: color.Rgba
@@ -363,7 +363,7 @@ pub struct MetricSpec { pub kicker: str, pub value: str, pub note: str = "", pub
 pub struct EmptyPanelSpec { pub title: str, pub description: str, pub cta_label: str }
 
 pub fn bds_island_spec(target: BdsTarget) -> BdsIslandSpec {
-    let mount = match target { .Playground => "bds-playground-island", .JugularWebUi => "bds-jugular-island", .WasmShark => "bds-wasmshark-island", .Pacemaker => "bds-pacemaker-island" }
+    let mount = match target { .Playground => "bds-playground-island", .JugularWebUi => "bds-jugular-island", .Wireglass => "bds-wireglass-island", .Pacemaker => "bds-pacemaker-island" }
     BdsIslandSpec { target, mount_id: mount, width: 1024.0, height: 640.0, label: target.display_name() }
 }
 
@@ -486,7 +486,7 @@ pub fn cockpit_action_bar<Msg>(mut v: ui.View<Msg>, slot: str, primary_label: st
 }
 
 pub fn cockpit_target_chips<Msg>(mut v: ui.View<Msg>, slot: str, active: BdsTarget, t: BdsTheme) {
-    let targets: [BdsTarget; 4] = [.Playground, .JugularWebUi, .WasmShark, .Pacemaker]
+    let targets: [BdsTarget; 4] = [.Playground, .JugularWebUi, .Wireglass, .Pacemaker]
     let tt = t.token_theme()
     v.row(slot, ui.Box { gap: 6.0, align: .Center }) { mut v =>
         for target in targets { ui.kit.badge(mut v, target.id(), target.label(), if target == active { .Accent } else { .Neutral }, tt) }

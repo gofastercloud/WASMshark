@@ -1,6 +1,6 @@
 /// Pure-Blood GPU orbital ASN/host constellation visualisation styled with BDS
 /// (`bordersquirrel_design` Ironbark & Obsidian D65 OKLCH accents).
-namespace wasmshark.ui
+namespace wireglass.ui
 
 /// Maximum orbital ASN rings drawn per frame.
 pub const CONSTELLATION_MAX_RINGS: u64 = 12

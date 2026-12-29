@@ -1,4 +1,4 @@
-namespace wasmshark.filter
+namespace wireglass.filter
 
 /// Maximum input byte length accepted by the display-filter lexer.
 pub const MAX_FILTER_LENGTH: u64 = 8192
@@ -273,17 +273,17 @@ pub fn tokenize_filter(input: str) -> TokenizeResult {
 }
 
 /// Packs an IPv4 address into a big-endian 32-bit integer for CIDR matching.
-pub fn pack_ipv4(ip: wasmshark.dissect.l2l3.Ipv4Addr) -> u32 {
+pub fn pack_ipv4(ip: wireglass.dissect.l2l3.Ipv4Addr) -> u32 {
     (ip.b0.to_u32() << 24) | (ip.b1.to_u32() << 16) | (ip.b2.to_u32() << 8) | ip.b3.to_u32()
 }
 
 /// Formats an IPv4 address in dotted-quad notation.
-pub fn fmt_ipv4(ip: wasmshark.dissect.l2l3.Ipv4Addr) -> str {
+pub fn fmt_ipv4(ip: wireglass.dissect.l2l3.Ipv4Addr) -> str {
     "${ip.b0}.${ip.b1}.${ip.b2}.${ip.b3}"
 }
 
 /// Formats an IPv6 address in canonical full hexadecimal group notation.
-pub fn fmt_ipv6(ip: wasmshark.dissect.l2l3.Ipv6Addr) -> str {
+pub fn fmt_ipv6(ip: wireglass.dissect.l2l3.Ipv6Addr) -> str {
     let b = std.bytes.Bytes.with_capacity(39)
     let gs: [u16; 8] = [
         ((ip.hi >> 48) & 0xFFFF).to_u16(),
@@ -303,7 +303,7 @@ pub fn fmt_ipv6(ip: wasmshark.dissect.l2l3.Ipv6Addr) -> str {
 }
 
 /// Formats a session `IpAddr` (IPv4 or IPv6) as text.
-pub fn fmt_ip_addr(ip: wasmshark.dissect.session.IpAddr) -> str {
+pub fn fmt_ip_addr(ip: wireglass.dissect.session.IpAddr) -> str {
     match ip {
         .V4(v4) => fmt_ipv4(v4),
         .V6(v6) => fmt_ipv6(v6),

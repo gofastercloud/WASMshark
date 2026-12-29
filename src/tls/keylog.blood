@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// Maximum accepted SSLKEYLOGFILE input size (16 MiB).
 pub const MAX_KEYLOG_BYTES: u64 = 16_777_216

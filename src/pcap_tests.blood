@@ -1,4 +1,4 @@
-namespace wasmshark.pcap
+namespace wireglass.pcap
 
 priv fn push_header(mut buf: std.bytes.Bytes, magic_le: u32, is_le: bool, link_type: u32) {
     buf.push_u32_le(magic_le)
@@ -44,38 +44,38 @@ priv fn push_packet(
 
 test "byte readers LE and BE with bounds checks" {
     let buf: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
-    assert wasmshark.types.read_u16_le(buf, 0) == .Some(0x0201)
-    assert wasmshark.types.read_u16_be(buf, 0) == .Some(0x0102)
-    assert wasmshark.types.read_u16_endian(buf, 0, true) == .Some(0x0201)
-    assert wasmshark.types.read_u16_endian(buf, 0, false) == .Some(0x0102)
-    assert wasmshark.types.read_u32_le(buf, 0) == .Some(0x04030201)
-    assert wasmshark.types.read_u32_be(buf, 0) == .Some(0x01020304)
-    assert wasmshark.types.read_u32_endian(buf, 0, true) == .Some(0x04030201)
-    assert wasmshark.types.read_u32_endian(buf, 0, false) == .Some(0x01020304)
-    assert wasmshark.types.read_u64_le(buf, 0) == .Some(0x0807060504030201)
-    assert wasmshark.types.read_u64_be(buf, 0) == .Some(0x0102030405060708)
+    assert wireglass.types.read_u16_le(buf, 0) == .Some(0x0201)
+    assert wireglass.types.read_u16_be(buf, 0) == .Some(0x0102)
+    assert wireglass.types.read_u16_endian(buf, 0, true) == .Some(0x0201)
+    assert wireglass.types.read_u16_endian(buf, 0, false) == .Some(0x0102)
+    assert wireglass.types.read_u32_le(buf, 0) == .Some(0x04030201)
+    assert wireglass.types.read_u32_be(buf, 0) == .Some(0x01020304)
+    assert wireglass.types.read_u32_endian(buf, 0, true) == .Some(0x04030201)
+    assert wireglass.types.read_u32_endian(buf, 0, false) == .Some(0x01020304)
+    assert wireglass.types.read_u64_le(buf, 0) == .Some(0x0807060504030201)
+    assert wireglass.types.read_u64_be(buf, 0) == .Some(0x0102030405060708)
 
-    assert wasmshark.types.read_u16_le(buf, 7).is_none()
-    assert wasmshark.types.read_u32_le(buf, 5).is_none()
-    assert wasmshark.types.read_u64_le(buf, 1).is_none()
-    assert wasmshark.types.read_u64_be(buf, std.u64.MAX).is_none()
+    assert wireglass.types.read_u16_le(buf, 7).is_none()
+    assert wireglass.types.read_u32_le(buf, 5).is_none()
+    assert wireglass.types.read_u64_le(buf, 1).is_none()
+    assert wireglass.types.read_u64_be(buf, std.u64.MAX).is_none()
 }
 
 test "PacketMeta.timestamp_ns saturates instead of overflowing u64" {
-    assert wasmshark.types.MAX_PACKETS == 119_304_646
-    let normal = wasmshark.types.PacketMeta {
+    assert wireglass.types.MAX_PACKETS == 119_304_646
+    let normal = wireglass.types.PacketMeta {
         index: 0, ts_sec: 1_700_000_000, ts_nsec: 123_456_789,
         cap_len: 0, orig_len: 0, data_offset: 0, link_type: 1, interface_id: 0,
     }
     assert normal.timestamp_ns() == 1_700_000_000_123_456_789
 
-    let mul_overflow = wasmshark.types.PacketMeta {
+    let mul_overflow = wireglass.types.PacketMeta {
         index: 0, ts_sec: std.u64.MAX, ts_nsec: 0,
         cap_len: 0, orig_len: 0, data_offset: 0, link_type: 1, interface_id: 0,
     }
     assert mul_overflow.timestamp_ns() == std.u64.MAX
 
-    let add_overflow = wasmshark.types.PacketMeta {
+    let add_overflow = wireglass.types.PacketMeta {
         index: 0, ts_sec: 18_446_744_073, ts_nsec: 999_999_999,
         cap_len: 0, orig_len: 0, data_offset: 0, link_type: 1, interface_id: 0,
     }

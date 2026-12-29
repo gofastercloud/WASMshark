@@ -1,15 +1,15 @@
-namespace wasmshark.wasm_abi
+namespace wireglass.wasm_abi
 
 // Dissection summary conversion, formatting, and per-flow TLS aggregation.
 
 const MAX_CERT_CHAIN_LEN: u64 = 32
 
 priv struct FlowTlsState {
-    pub client_hello: Option<wasmshark.tls.ClientHello>,
-    pub server_hello: Option<wasmshark.tls.ServerHello>,
-    pub encrypted_extensions: Option<wasmshark.tls.EncryptedExtensions>,
-    pub certificates: Vec<wasmshark.tls.X509Certificate>,
-    pub transport: wasmshark.tls.Ja4Transport,
+    pub client_hello: Option<wireglass.tls.ClientHello>,
+    pub server_hello: Option<wireglass.tls.ServerHello>,
+    pub encrypted_extensions: Option<wireglass.tls.EncryptedExtensions>,
+    pub certificates: Vec<wireglass.tls.X509Certificate>,
+    pub transport: wireglass.tls.Ja4Transport,
     pub now_unix_seconds: i64,
 }
 
@@ -17,7 +17,7 @@ priv fn format_hex(bytes: [u8]) -> str {
     std.enc.hex_str(bytes)
 }
 
-priv fn format_mac(m: wasmshark.dissect.l2l3.MacAddr) -> str {
+priv fn format_mac(m: wireglass.dissect.l2l3.MacAddr) -> str {
     let b = std.bytes.Bytes.with_capacity(17)
     let octets: [u8; 6] = [m.b0, m.b1, m.b2, m.b3, m.b4, m.b5]
     for i in 0..6 {
@@ -27,11 +27,11 @@ priv fn format_mac(m: wasmshark.dissect.l2l3.MacAddr) -> str {
     b.to_str() catch { std.Malformed => "" }
 }
 
-priv fn format_ipv4(ip: wasmshark.dissect.l2l3.Ipv4Addr) -> str {
+priv fn format_ipv4(ip: wireglass.dissect.l2l3.Ipv4Addr) -> str {
     "${ip.b0}.${ip.b1}.${ip.b2}.${ip.b3}"
 }
 
-priv fn format_ipv6(ip: wasmshark.dissect.l2l3.Ipv6Addr) -> str {
+priv fn format_ipv6(ip: wireglass.dissect.l2l3.Ipv6Addr) -> str {
     let b = std.bytes.Bytes.with_capacity(39)
     let groups: [u16; 8] = [
         ((ip.hi >> 48) & 0xffff).to_u16(),
@@ -50,18 +50,18 @@ priv fn format_ipv6(ip: wasmshark.dissect.l2l3.Ipv6Addr) -> str {
     b.to_str() catch { std.Malformed => "" }
 }
 
-priv fn format_ip(ip: wasmshark.dissect.session.IpAddr) -> str {
+priv fn format_ip(ip: wireglass.dissect.session.IpAddr) -> str {
     match ip {
         .V4(v4) => format_ipv4(v4),
         .V6(v6) => format_ipv6(v6),
     }
 }
 
-priv fn convert_vlan(v: wasmshark.dissect.l2l3.VlanTag) -> VlanJson {
+priv fn convert_vlan(v: wireglass.dissect.l2l3.VlanTag) -> VlanJson {
     VlanJson { tpid: v.tpid, pcp: v.pcp, dei: v.dei, vid: v.vid }
 }
 
-priv fn convert_link(link: wasmshark.dissect.pipeline.LinkSummary) -> LinkJson {
+priv fn convert_link(link: wireglass.dissect.pipeline.LinkSummary) -> LinkJson {
     let kind = match link.kind {
         .Ethernet => "ethernet",
         .LinuxSll => "linux_sll",
@@ -77,7 +77,7 @@ priv fn convert_link(link: wasmshark.dissect.pipeline.LinkSummary) -> LinkJson {
     }
 }
 
-priv fn convert_network(net: wasmshark.dissect.pipeline.NetworkSummary) -> Option<NetworkJson> {
+priv fn convert_network(net: wireglass.dissect.pipeline.NetworkSummary) -> Option<NetworkJson> {
     match net {
         .None => .None,
         .Arp(a) => .Some(.Arp(ArpJson {
@@ -103,7 +103,7 @@ priv fn convert_network(net: wasmshark.dissect.pipeline.NetworkSummary) -> Optio
     }
 }
 
-priv fn convert_transport(tr: wasmshark.dissect.pipeline.TransportSummary) -> Option<TransportJson> {
+priv fn convert_transport(tr: wireglass.dissect.pipeline.TransportSummary) -> Option<TransportJson> {
     match tr {
         .None => .None,
         .Tcp(t) => .Some(.Tcp(TcpJson {
@@ -140,7 +140,7 @@ priv fn convert_transport(tr: wasmshark.dissect.pipeline.TransportSummary) -> Op
     }
 }
 
-priv fn convert_dns_rdata(rdata: wasmshark.dissect.dns.DnsRdata) -> str {
+priv fn convert_dns_rdata(rdata: wireglass.dissect.dns.DnsRdata) -> str {
     match rdata {
         .A(ip) => format_ipv4(ip),
         .AAAA(ip) => format_ipv6(ip),
@@ -152,7 +152,7 @@ priv fn convert_dns_rdata(rdata: wasmshark.dissect.dns.DnsRdata) -> str {
     }
 }
 
-priv fn convert_app(move app: wasmshark.dissect.pipeline.AppSummary) -> Option<AppJson> {
+priv fn convert_app(move app: wireglass.dissect.pipeline.AppSummary) -> Option<AppJson> {
     match app {
         .None => .None,
         .Http2Preface => .Some(.Http2Preface),
@@ -221,7 +221,7 @@ priv fn convert_app(move app: wasmshark.dissect.pipeline.AppSummary) -> Option<A
     }
 }
 
-priv fn convert_diagnostics(diags: [wasmshark.dissect.pipeline.DissectDiagnostic]) -> Vec<DiagnosticJson> {
+priv fn convert_diagnostics(diags: [wireglass.dissect.pipeline.DissectDiagnostic]) -> Vec<DiagnosticJson> {
     let out: Vec<DiagnosticJson> = []
     for d in diags {
         let layer = match d.layer {
@@ -247,15 +247,15 @@ priv fn first_non_empty(items: [str]) -> Option<str> {
     .None
 }
 
-priv fn resolve_sni(ch: Option<wasmshark.tls.ClientHello>) -> Option<str> {
+priv fn resolve_sni(ch: Option<wireglass.tls.ClientHello>) -> Option<str> {
     if ch is .Some(c) { return first_non_empty(c.extensions.sni.view_of()) }
     .None
 }
 
 priv fn resolve_alpn(
-    ch: Option<wasmshark.tls.ClientHello>,
-    sh: Option<wasmshark.tls.ServerHello>,
-    ee: Option<wasmshark.tls.EncryptedExtensions>,
+    ch: Option<wireglass.tls.ClientHello>,
+    sh: Option<wireglass.tls.ServerHello>,
+    ee: Option<wireglass.tls.EncryptedExtensions>,
 ) -> Option<str> {
     if sh is .Some(s) {
         if first_non_empty(s.extensions.alpn.view_of()) is .Some(a) { return .Some(a) }
@@ -270,10 +270,10 @@ priv fn resolve_alpn(
 }
 
 priv fn build_tls_summary(
-    move analysis: wasmshark.tls.TlsSessionAnalysis,
-    ch: Option<wasmshark.tls.ClientHello>,
-    sh: Option<wasmshark.tls.ServerHello>,
-    ee: Option<wasmshark.tls.EncryptedExtensions>,
+    move analysis: wireglass.tls.TlsSessionAnalysis,
+    ch: Option<wireglass.tls.ClientHello>,
+    sh: Option<wireglass.tls.ServerHello>,
+    ee: Option<wireglass.tls.EncryptedExtensions>,
     cert_count: u64,
 ) -> TlsSummaryJson {
     let sni = resolve_sni(ch.clone())
@@ -293,8 +293,8 @@ priv fn build_tls_summary(
     }
 }
 
-priv fn packet_tls_summary(move t: wasmshark.tls.TlsDissectionResult) -> TlsSummaryJson {
-    let analysis = wasmshark.tls.TlsSessionAnalysis {
+priv fn packet_tls_summary(move t: wireglass.tls.TlsDissectionResult) -> TlsSummaryJson {
+    let analysis = wireglass.tls.TlsSessionAnalysis {
         transport: t.transport, ja4: t.ja4, ja4s: t.ja4s, posture: t.posture,
     }
     build_tls_summary(
@@ -309,9 +309,9 @@ priv fn safe_ts_i64(ts_sec: u64) -> i64 {
 }
 
 priv fn merge_flow_tls(
-    mut tls_map: std.SecureMap<wasmshark.dissect.session.FlowKey, FlowTlsState>,
-    key: wasmshark.dissect.session.FlowKey,
-    t: wasmshark.tls.TlsDissectionResult,
+    mut tls_map: std.SecureMap<wireglass.dissect.session.FlowKey, FlowTlsState>,
+    key: wireglass.dissect.session.FlowKey,
+    t: wireglass.tls.TlsDissectionResult,
     ts_sec: i64,
 ) {
     let state: FlowTlsState = if tls_map.get_cloned(key) is .Some(existing) {
@@ -347,11 +347,11 @@ priv fn merge_flow_tls(
 }
 
 priv fn session_tls_summary(
-    tls_map: std.SecureMap<wasmshark.dissect.session.FlowKey, FlowTlsState>,
-    key: wasmshark.dissect.session.FlowKey,
+    tls_map: std.SecureMap<wireglass.dissect.session.FlowKey, FlowTlsState>,
+    key: wireglass.dissect.session.FlowKey,
 ) -> Option<TlsSummaryJson> {
     if tls_map.get_cloned(key) is .Some(st) {
-        let analysis = wasmshark.tls.analyze_session(
+        let analysis = wireglass.tls.analyze_session(
             st.client_hello.clone(),
             st.server_hello.clone(),
             st.certificates.clone(),

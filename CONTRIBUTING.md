@@ -1,6 +1,6 @@
-# Contributing to WASMshark
+# Contributing to Wireglass
 
-Thank you for your interest in contributing to **WASMshark**, an in-browser packet capture analyser and visualiser written in [Blood](https://blood-lang.org/) (compiled to WASM32) and TypeScript.
+Thank you for your interest in contributing to **Wireglass**, an in-browser packet capture analyser and visualiser written in [Blood](https://blood-lang.org/) (compiled to WASM32) and TypeScript.
 
 ## Prerequisites
 
@@ -15,7 +15,7 @@ Thank you for your interest in contributing to **WASMshark**, an in-browser pack
    ./scripts/build-wasm.sh
    ```
 
-   This runs `env -u BLOOD_DB blood --db "${BLOOD_DB:-$PWD/.blood-db}" build wasmshark --target wasm32 --emit cdylib -o web/public/wasm/wasmshark.wasm`.
+   This runs `env -u BLOOD_DB blood --db "${BLOOD_DB:-$PWD/.blood-db}" build bordersquirrel_wireglass --target wasm32 --emit cdylib -o dist/wireglass.wasm`.
 
 2. **Install web dependencies:**
 
@@ -40,7 +40,7 @@ Thank you for your interest in contributing to **WASMshark**, an in-browser pack
 ### TypeScript (`web/src/`)
 
 - Follow the strict compiler settings in `web/tsconfig.json` (`strict: true`, `noUnusedLocals`, `noUnusedParameters`, `noFallthroughCasesInSwitch`, `noUncheckedIndexedAccess`).
-- Preserve WASMshark's zero-upload privacy model: never send capture bytes or parsed packet data to external services.
+- Preserve Wireglass's zero-upload privacy model: never send capture bytes or parsed packet data to external services.
 - Keep the Content Security Policy in `web/index.html` and `web/vite.config.ts` (`CSP_POLICY`) verbatim in sync. Any change to CSP directives or allowed origins must be reflected in both files and verified by `web/src/csp.test.ts`.
 - Add or update Vitest unit tests (`*.test.ts`) for new behaviour and bug fixes.
 

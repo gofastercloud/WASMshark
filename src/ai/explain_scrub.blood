@@ -1,4 +1,4 @@
-namespace wasmshark.ai
+namespace wireglass.ai
 
 priv fn is_hidden_unicode_ctrl(c: u32) -> bool {
     if c <= 0x1F || c == 0x7F { return true }

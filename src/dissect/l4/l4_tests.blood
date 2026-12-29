@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.l4
+namespace wireglass.dissect.l4
 
 test "parse_tcp valid 20-byte header and all flags" {
     let buf = std.bytes.Bytes.new()

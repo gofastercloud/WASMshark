@@ -1,4 +1,4 @@
-namespace wasmshark.security
+namespace wireglass.security
 
 priv fn make_ev(
     ts: u64,
@@ -26,19 +26,19 @@ priv fn make_ev(
 priv fn make_cert(
     subject: str,
     issuer: str,
-    san: Vec<wasmshark.tls.SanEntry>,
+    san: Vec<wireglass.tls.SanEntry>,
     not_before: i64,
     not_after: i64,
-    sig_alg: wasmshark.tls.SignatureAlgorithm,
-) -> wasmshark.tls.X509Certificate {
+    sig_alg: wireglass.tls.SignatureAlgorithm,
+) -> wireglass.tls.X509Certificate {
     let ec_oid = "1.2.840"
     ec_oid.push(".10045.2.1")
-    wasmshark.tls.X509Certificate {
+    wireglass.tls.X509Certificate {
         subject: subject.clone(),
         issuer: issuer.clone(),
         san: san.clone(),
-        not_before: wasmshark.tls.X509Timestamp { unix_seconds: not_before, raw: "" },
-        not_after: wasmshark.tls.X509Timestamp { unix_seconds: not_after, raw: "" },
+        not_before: wireglass.tls.X509Timestamp { unix_seconds: not_before, raw: "" },
+        not_after: wireglass.tls.X509Timestamp { unix_seconds: not_after, raw: "" },
         public_key_type: .Ecdsa,
         public_key_oid: ec_oid,
         signature_algorithm: sig_alg.clone(),

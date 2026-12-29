@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.cursor
+namespace wireglass.dissect.cursor
 
 test "ByteReader integer reads BE and LE" {
     let data: [u8; 16] = [
@@ -191,15 +191,34 @@ test "ByteReader sub_reader, sub_reader_clamped, seek, and checked arithmetic" {
 test "ByteReader fuzz: arbitrary lengths never panic on max-sized reads" {
     // Exercise 0..=16 byte buffers and huge length requests.
     let buf = std.bytes.Bytes.new()
+    let max_read_errs: u64 = 0
+    let max_skip_errs: u64 = 0
+    let drained_all: u64 = 0
+    let u8_ok: u64 = 0
     for len in 0..=16 {
         let r = ByteReader.new(buf.view_of())
-        let _ = try { r.read_u8()? }
+        if (try { r.read_u8()? }).is_ok() {
+            u8_ok += 1
+        }
         let _ = try { r.read_u16_be()? }
         let _ = try { r.read_u32_le()? }
         let _ = try { r.read_u64_be()? }
-        let _ = try { r.read_bytes(std.u64.MAX)? }
-        let _ = try { r.skip(std.u64.MAX)? }
-        let _ = r.sub_reader_clamped(std.u64.MAX)
+        let before_clamp = r.remaining()
+        if (try { r.read_bytes(std.u64.MAX)? }).is_err() {
+            max_read_errs += 1
+        }
+        if (try { r.skip(std.u64.MAX)? }).is_err() {
+            max_skip_errs += 1
+        }
+        let clamped = r.sub_reader_clamped(std.u64.MAX)
+        if clamped.remaining() == before_clamp && r.is_empty() {
+            drained_all += 1
+        }
         buf.push_byte(len.to_u8())
     }
+    assert buf.len() == 17
+    assert u8_ok == 16
+    assert max_read_errs == 17
+    assert max_skip_errs == 17
+    assert drained_all == 17
 }

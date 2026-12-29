@@ -1,4 +1,4 @@
-namespace wasmshark.security
+namespace wireglass.security
 
 @derive(std.Json)
 priv struct PacketEventWire {
@@ -327,7 +327,7 @@ pub fn match_dns_san(hostname: str, pattern: str) -> bool {
     false
 }
 
-priv fn cert_matches_sni(cert: wasmshark.tls.X509Certificate, sni: str) -> bool {
+priv fn cert_matches_sni(cert: wireglass.tls.X509Certificate, sni: str) -> bool {
     let lower_sni = std.text.ascii_lower_str(sni.trim())
     for entry in cert.san {
         match entry {
@@ -371,7 +371,7 @@ pub fn detect_sketchy_certs(certs: [TlsCertObservation], mut out: Vec<ThreatFind
         if !subj.is_empty() && subj == obs.cert.issuer {
             push_cert_finding(mut out, obs, .Medium, 600, subj, "Self-signed certificate")
         }
-        if wasmshark.tls.X509Certificate.is_expired_at(obs.cert, obs.now_unix_seconds) {
+        if wireglass.tls.X509Certificate.is_expired_at(obs.cert, obs.now_unix_seconds) {
             push_cert_finding(mut out, obs, .High, 850, subj, "Expired certificate")
         } else if obs.now_unix_seconds < obs.cert.not_before.unix_seconds {
             push_cert_finding(mut out, obs, .Medium, 700, subj, "Certificate not yet valid")

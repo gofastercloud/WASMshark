@@ -1,4 +1,4 @@
-namespace wasmshark.security
+namespace wireglass.security
 
 /// Severity level assigned to a deterministic threat finding.
 @derive(Copy, Eq, Show, std.Json)
@@ -53,7 +53,7 @@ pub struct TlsCertObservation {
     pub dst_ip: str,
     pub sni: str,
     pub now_unix_seconds: i64,
-    pub cert: wasmshark.tls.X509Certificate,
+    pub cert: wireglass.tls.X509Certificate,
 }
 
 /// Threshold configuration for deterministic threat detection.

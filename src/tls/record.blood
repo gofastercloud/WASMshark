@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// Returns `true` when `ct` is a recognized TLS record content type.
 priv fn is_valid_content_type(ct: u8) -> bool {

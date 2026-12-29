@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.dns
+namespace wireglass.dissect.dns
 
 priv fn push_dns_header(
     mut buf: std.bytes.Bytes,

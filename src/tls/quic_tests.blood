@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 priv fn push_varint_q(mut b: std.bytes.Bytes, v: u64) {
     if v <= 63 {
@@ -339,8 +339,8 @@ test "IPv6 Ethernet-trailer L7 offset and PacketMeta ts_ns saturation in tls/mod
     frame.push_bytes(b"\xDE\xAD\xBE\xEF\xDE\xAD\xBE\xEF\xDE\xAD\xBE\xEF")
 
     let sip_fixture = std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
-    let tracker = wasmshark.dissect.session.SessionTracker.with_key(sip_fixture)
-    let out = dissect_packet_with_tls(frame.view_of(), wasmshark.dissect.l2l3.LINKTYPE_ETHERNET, 1_000, mut tracker, 1_750_000_000)
+    let tracker = wireglass.dissect.session.SessionTracker.with_key(sip_fixture)
+    let out = dissect_packet_with_tls(frame.view_of(), wireglass.dissect.l2l3.LINKTYPE_ETHERNET, 1_000, mut tracker, 1_750_000_000)
     let .Some(tls_res) = out.tls else {
         assert false
         return
@@ -352,17 +352,17 @@ test "IPv6 Ethernet-trailer L7 offset and PacketMeta ts_ns saturation in tls/mod
     assert ch.extensions.sni == ["ipv6-trailer.test"]
 
     // Saturating timestamp_ns prevents u64 overflow trap when ts_sec is huge.
-    let meta = wasmshark.types.PacketMeta {
+    let meta = wireglass.types.PacketMeta {
         index: 0,
         ts_sec: std.u64.MAX,
         ts_nsec: 500,
         cap_len: frame.len().to_u32(),
         orig_len: frame.len().to_u32(),
         data_offset: 0,
-        link_type: wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        link_type: wireglass.dissect.l2l3.LINKTYPE_ETHERNET,
         interface_id: 0,
     }
-    let tracker2 = wasmshark.dissect.session.SessionTracker.with_key(sip_fixture)
+    let tracker2 = wireglass.dissect.session.SessionTracker.with_key(sip_fixture)
     let meta_out = dissect_packet_meta_with_tls(meta, frame.view_of(), mut tracker2, 1_750_000_000)
     assert meta_out.tls.is_some()
 }

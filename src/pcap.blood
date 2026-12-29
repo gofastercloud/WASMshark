@@ -1,4 +1,4 @@
-namespace wasmshark.pcap
+namespace wireglass.pcap
 
 const PCAP_GLOBAL_HEADER_LEN: u64 = 24
 const PCAP_PACKET_HEADER_LEN: u64 = 16
@@ -24,11 +24,11 @@ priv fn normalize_subsec(raw_subsec: u32, is_nsec: bool) -> u32 {
     }
 }
 
-priv fn parse_global_header(data: [u8]) -> Result<PcapHeader, wasmshark.types.ParseError> {
+priv fn parse_global_header(data: [u8]) -> Result<PcapHeader, wireglass.types.ParseError> {
     if data.len() < PCAP_GLOBAL_HEADER_LEN {
         return .Err(.TooShort)
     }
-    let .Some(magic) = wasmshark.types.read_u32_le(data, 0) else {
+    let .Some(magic) = wireglass.types.read_u32_le(data, 0) else {
         return .Err(.TooShort)
     }
     let is_le: bool = if magic == MAGIC_LE_USEC || magic == MAGIC_LE_NSEC {
@@ -40,19 +40,19 @@ priv fn parse_global_header(data: [u8]) -> Result<PcapHeader, wasmshark.types.Pa
     }
     let is_nsec: bool = magic == MAGIC_LE_NSEC || magic == MAGIC_BE_NSEC
 
-    let .Some(version_major) = wasmshark.types.read_u16_endian(data, 4, is_le) else {
+    let .Some(version_major) = wireglass.types.read_u16_endian(data, 4, is_le) else {
         return .Err(.TooShort)
     }
-    let .Some(_version_minor) = wasmshark.types.read_u16_endian(data, 6, is_le) else {
+    let .Some(_version_minor) = wireglass.types.read_u16_endian(data, 6, is_le) else {
         return .Err(.TooShort)
     }
     if version_major != 2 {
         return .Err(.UnsupportedVersion)
     }
-    let .Some(_snaplen) = wasmshark.types.read_u32_endian(data, 16, is_le) else {
+    let .Some(_snaplen) = wireglass.types.read_u32_endian(data, 16, is_le) else {
         return .Err(.TooShort)
     }
-    let .Some(link_type) = wasmshark.types.read_u32_endian(data, 20, is_le) else {
+    let .Some(link_type) = wireglass.types.read_u32_endian(data, 20, is_le) else {
         return .Err(.TooShort)
     }
     .Ok(PcapHeader { is_le, is_nsec, link_type })
@@ -63,21 +63,21 @@ priv fn read_packet_record(
     offset: u64,
     hdr: PcapHeader,
     index: u32,
-) -> Option<(wasmshark.types.PacketMeta, u64)> {
+) -> Option<(wireglass.types.PacketMeta, u64)> {
     if data.len() - offset < PCAP_PACKET_HEADER_LEN {
         return .None
     }
-    let ts_sec_u32 = wasmshark.types.read_u32_endian(data, offset, hdr.is_le)?
-    let ts_subsec = wasmshark.types.read_u32_endian(data, offset + 4, hdr.is_le)?
-    let cap_len = wasmshark.types.read_u32_endian(data, offset + 8, hdr.is_le)?
-    let orig_len = wasmshark.types.read_u32_endian(data, offset + 12, hdr.is_le)?
+    let ts_sec_u32 = wireglass.types.read_u32_endian(data, offset, hdr.is_le)?
+    let ts_subsec = wireglass.types.read_u32_endian(data, offset + 4, hdr.is_le)?
+    let cap_len = wireglass.types.read_u32_endian(data, offset + 8, hdr.is_le)?
+    let orig_len = wireglass.types.read_u32_endian(data, offset + 12, hdr.is_le)?
 
     let data_offset_u64: u64 = offset + PCAP_PACKET_HEADER_LEN
     let cap_len_u64: u64 = cap_len.to_u64()
     if cap_len_u64 > data.len() - data_offset_u64 || data_offset_u64 > std.u32.MAX_U64 {
         return .None
     }
-    let meta = wasmshark.types.PacketMeta {
+    let meta = wireglass.types.PacketMeta {
         index,
         ts_sec: ts_sec_u32.to_u64(),
         ts_nsec: normalize_subsec(ts_subsec, hdr.is_nsec),
@@ -92,20 +92,20 @@ priv fn read_packet_record(
 
 /// Parses a classic `.pcap` byte buffer into a `CaptureIndex`.
 /// Supports LE/BE microsecond and nanosecond magic numbers and stops gracefully on truncation
-/// or when `wasmshark.types.MAX_PACKETS` is reached.
-pub fn parse_pcap(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshark.types.ParseError> {
+/// or when `wireglass.types.MAX_PACKETS` is reached.
+pub fn parse_pcap(data: [u8]) -> Result<wireglass.types.CaptureIndex, wireglass.types.ParseError> {
     let hdr = match parse_global_header(data) {
         .Ok(h) => h,
         .Err(e) => return .Err(e),
     }
 
-    let packets: Vec<wasmshark.types.PacketMeta> = []
+    let packets: Vec<wireglass.types.PacketMeta> = []
     let offset: u64 = PCAP_GLOBAL_HEADER_LEN
     let index: u32 = 0
     let truncated: bool = false
 
     while offset < data.len() {
-        if packets.len() >= wasmshark.types.MAX_PACKETS {
+        if packets.len() >= wireglass.types.MAX_PACKETS {
             truncated = true
             break
         }
@@ -122,7 +122,7 @@ pub fn parse_pcap(data: [u8]) -> Result<wasmshark.types.CaptureIndex, wasmshark.
         index += 1
     }
 
-    .Ok(wasmshark.types.CaptureIndex {
+    .Ok(wireglass.types.CaptureIndex {
         format: .Pcap,
         link_type: hdr.link_type,
         packets,

@@ -1,7 +1,7 @@
 /// Pure-Blood Wireglass cockpit application built on 1P `pkg/color`, `pkg/ui`,
 /// and `pkg/ui.web` following the `bordersquirrel_design` (BDS) Ironbark & Obsidian
 /// theme contract.
-namespace wasmshark.ui
+namespace wireglass.ui
 
 /// Native window title for the Wireglass cockpit.
 pub const WINDOW_TITLE: str = "Wireglass"
@@ -127,7 +127,7 @@ pub fn wireglass_css_var_names() -> Vec<str> {
 /// Island mount descriptor targeting the Wireglass web surface.
 pub fn wireglass_island_spec() -> BdsIslandSpec {
     BdsIslandSpec {
-        target: .WasmShark,
+        target: .Wireglass,
         mount_id: "bds-wireglass-island",
         width: 1280.0,
         height: 800.0,
@@ -345,13 +345,13 @@ priv fn draw_active_tab(mut v: ui.View<WireglassMsg>, s: WireglassApp, stats: Pa
 
 impl ui.App<WireglassMsg> for WireglassApp {
     fn draw(s: WireglassApp, mut v: ui.View<WireglassMsg>) {
-        let t = cockpit_theme(.WasmShark, s.prefs)
+        let t = cockpit_theme(.Wireglass, s.prefs)
         let tt = t.token_theme()
         let stats = s.stats()
         let status_label = if s.packets.len() == 0 { "Idle" } else if stats.anomaly_count > 0 { "Alert" } else { "Live" }
         let status_role: BdsColorRole = if s.packets.len() == 0 { .Default } else if stats.anomaly_count > 0 { .Danger } else { .Success }
-        cockpit_shell(mut v, "shell", .WasmShark, s.prefs, t) { mut v =>
-            cockpit_header(mut v, "hdr", .WasmShark, WINDOW_TITLE, "Pure-Blood 0.0.25 Cockpit", status_label, status_role, t)
+        cockpit_shell(mut v, "shell", .Wireglass, s.prefs, t) { mut v =>
+            cockpit_header(mut v, "hdr", .Wireglass, WINDOW_TITLE, "Pure-Blood 0.0.25 Cockpit", status_label, status_role, t)
             v.row("toolbar", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                 cockpit_a11y_toggles(mut v, "a11y", s.prefs, t, .ToggleMotion, .ToggleContrast)
                 v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>

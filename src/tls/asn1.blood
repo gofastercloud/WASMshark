@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// Maximum ASN.1 DER container nesting depth to prevent stack overflow / OOM.
 pub const MAX_ASN1_DEPTH: u64 = 32

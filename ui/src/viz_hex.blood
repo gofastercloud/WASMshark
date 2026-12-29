@@ -1,6 +1,6 @@
 /// Pure-Blood GPU hex/byte-class heatmap and Shannon entropy ribbon styled with BDS
 /// (`bordersquirrel_design` Ironbark & Obsidian D65 OKLCH accents).
-namespace wasmshark.ui
+namespace wireglass.ui
 
 /// Maximum raw packet bytes rendered and hit-tested in the GPU hex matrix.
 pub const HEX_VIZ_MAX_BYTES: u64 = 512

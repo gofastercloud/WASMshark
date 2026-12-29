@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// RFC 9001 Section 5.2 Initial salt for QUIC version 1.
 pub const QUIC_V1_INITIAL_SALT: [u8; 20] = [
@@ -279,7 +279,7 @@ pub fn unprotect_quic_initial(
     packet_bytes: [u8],
     from_server: bool,
 ) -> QuicInitialPacket fails { QuicError } {
-    let raw_hdr = wasmshark.dissect.quic.parse_quic_long_header(packet_bytes) catch {
+    let raw_hdr = wireglass.dissect.quic.parse_quic_long_header(packet_bytes) catch {
         err => fail map_dissect_quic_err(err, packet_bytes)
     }
     if raw_hdr.packet_type != .Initial {

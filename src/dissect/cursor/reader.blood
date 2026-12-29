@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.cursor
+namespace wireglass.dissect.cursor
 
 /// Structured errors returned by the zero-panic binary reader.
 @derive(Copy, Eq, Show)

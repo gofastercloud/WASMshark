@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.l4
+namespace wireglass.dissect.l4
 
 /// Structured errors returned by UDP and ICMP/ICMPv6 dissectors.
 @derive(Copy, Eq, Show)
@@ -52,7 +52,7 @@ pub struct IcmpPacket {
     pub payload: [u8],
 }
 
-priv fn udp_icmp_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> UdpIcmpError {
+priv fn udp_icmp_from_cursor_err(err: wireglass.dissect.cursor.CursorError) -> UdpIcmpError {
     match err {
         .Truncated { needed, available } => .Truncated { needed, available },
         .Overflow => .MalformedHeader,
@@ -68,7 +68,7 @@ pub fn parse_udp(data: [u8]) -> UdpDatagram fails { UdpIcmpError } {
         fail .Truncated { needed: 8, available: avail }
     }
 
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let src_port = r.read_u16_be() catch { e => fail udp_icmp_from_cursor_err(e) }
     let dst_port = r.read_u16_be() catch { e => fail udp_icmp_from_cursor_err(e) }
     let length = r.read_u16_be() catch { e => fail udp_icmp_from_cursor_err(e) }
@@ -99,7 +99,7 @@ priv fn parse_icmp_common(version: IcmpVersion, data: [u8]) -> IcmpPacket fails 
         fail .Truncated { needed: 8, available: avail }
     }
 
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let icmp_type = r.read_u8() catch { e => fail udp_icmp_from_cursor_err(e) }
     let code = r.read_u8() catch { e => fail udp_icmp_from_cursor_err(e) }
     let checksum = r.read_u16_be() catch { e => fail udp_icmp_from_cursor_err(e) }

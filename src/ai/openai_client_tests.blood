@@ -1,4 +1,4 @@
-namespace wasmshark.ai
+namespace wireglass.ai
 
 priv fn ok_chat_response(content: str) -> HttpResponse {
     let w = std.json.Writer.new()

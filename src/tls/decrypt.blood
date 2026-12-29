@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// TLS 1.3 cipher suite identifiers (RFC 8446 Appendix B.4).
 pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301
@@ -108,7 +108,7 @@ pub fn DecryptedStream.wipe(mut stream: DecryptedStream) {
 
 /// Decrypted HTTP/2 frame extracted from a local decrypted TLS stream (no `std.Json`).
 pub struct DecryptedHttp2Frame {
-    pub header: wasmshark.dissect.http.Http2FrameHeader,
+    pub header: wireglass.dissect.http.Http2FrameHeader,
     pub payload: Vec<u8>,
     pub export_policy: ExportPolicy,
     pub ai_exportable: bool,
@@ -369,13 +369,13 @@ pub fn decrypt_tls13_stream(
 pub fn parse_decrypted_http2_frames(stream: DecryptedStream) -> DecryptedHttp2Stream fails { DecryptError } {
     let data = stream.plaintext.view_of()
     let offset: u64 = 0
-    let saw_preface = wasmshark.dissect.http.is_http2_preface(data)
-    if saw_preface { offset = wasmshark.dissect.http.HTTP2_PREFACE_LEN }
+    let saw_preface = wireglass.dissect.http.is_http2_preface(data)
+    if saw_preface { offset = wireglass.dissect.http.HTTP2_PREFACE_LEN }
     let frames: Vec<DecryptedHttp2Frame> = []
     while offset < data.len() {
         let rem = data[offset..data.len()]
-        if rem.len() < wasmshark.dissect.http.HTTP2_FRAME_HEADER_LEN { break }
-        let frame = wasmshark.dissect.http.parse_http2_frame(rem) catch {
+        if rem.len() < wireglass.dissect.http.HTTP2_FRAME_HEADER_LEN { break }
+        let frame = wireglass.dissect.http.parse_http2_frame(rem) catch {
             err => match err {
                 .Truncated { needed: _, available: _ } => break,
                 .LineTooLong { max: _ } | .TooManyHeaders { max: _ } | .MalformedStartLine
@@ -393,7 +393,7 @@ pub fn parse_decrypted_http2_frames(stream: DecryptedStream) -> DecryptedHttp2St
             export_policy: .NonExportableToAi,
             ai_exportable: false,
         })
-        offset += wasmshark.dissect.http.HTTP2_FRAME_HEADER_LEN + frame.header.length.to_u64()
+        offset += wireglass.dissect.http.HTTP2_FRAME_HEADER_LEN + frame.header.length.to_u64()
     }
     DecryptedHttp2Stream {
         saw_preface,

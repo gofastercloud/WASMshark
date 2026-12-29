@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// Maximum number of certificates in a TLS Certificate chain.
 pub const MAX_CERT_CHAIN_LEN: u64 = 32

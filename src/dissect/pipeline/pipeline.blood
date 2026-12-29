@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.pipeline
+namespace wireglass.dissect.pipeline
 
 /// Dissection layer where a diagnostic occurred.
 @derive(Copy, Eq, Show)
@@ -28,12 +28,12 @@ pub struct DissectDiagnostic {
 /// Owned L2 link-layer summary.
 @derive(Copy, Eq, Show)
 pub struct LinkSummary {
-    pub kind: wasmshark.dissect.l2l3.LinkKind,
-    pub src_mac: Option<wasmshark.dissect.l2l3.MacAddr>,
-    pub dst_mac: Option<wasmshark.dissect.l2l3.MacAddr>,
+    pub kind: wireglass.dissect.l2l3.LinkKind,
+    pub src_mac: Option<wireglass.dissect.l2l3.MacAddr>,
+    pub dst_mac: Option<wireglass.dissect.l2l3.MacAddr>,
     pub vlan_count: u8,
-    pub outer_vlan: Option<wasmshark.dissect.l2l3.VlanTag>,
-    pub inner_vlan: Option<wasmshark.dissect.l2l3.VlanTag>,
+    pub outer_vlan: Option<wireglass.dissect.l2l3.VlanTag>,
+    pub inner_vlan: Option<wireglass.dissect.l2l3.VlanTag>,
     pub ethertype: u16,
     pub header_len: u64,
 }
@@ -51,8 +51,8 @@ pub struct Ipv4Summary {
     pub fragment_offset: u16,
     pub ttl: u8,
     pub protocol: u8,
-    pub src_ip: wasmshark.dissect.l2l3.Ipv4Addr,
-    pub dst_ip: wasmshark.dissect.l2l3.Ipv4Addr,
+    pub src_ip: wireglass.dissect.l2l3.Ipv4Addr,
+    pub dst_ip: wireglass.dissect.l2l3.Ipv4Addr,
     pub truncated: bool,
     pub payload_len: u64,
 }
@@ -64,8 +64,8 @@ pub struct Ipv6Summary {
     pub flow_label: u32,
     pub payload_len: u16,
     pub hop_limit: u8,
-    pub src_ip: wasmshark.dissect.l2l3.Ipv6Addr,
-    pub dst_ip: wasmshark.dissect.l2l3.Ipv6Addr,
+    pub src_ip: wireglass.dissect.l2l3.Ipv6Addr,
+    pub dst_ip: wireglass.dissect.l2l3.Ipv6Addr,
     pub ext_header_count: u8,
     pub upper_protocol: u8,
     pub truncated: bool,
@@ -76,7 +76,7 @@ pub struct Ipv6Summary {
 @derive(Copy, Eq, Show)
 pub enum NetworkSummary {
     None
-    Arp(wasmshark.dissect.l2l3.ArpPacket)
+    Arp(wireglass.dissect.l2l3.ArpPacket)
     Ipv4(Ipv4Summary)
     Ipv6(Ipv6Summary)
 }
@@ -90,9 +90,9 @@ pub struct TcpSummary {
     pub ack: u32,
     pub data_offset: u8,
     pub header_len: u64,
-    pub flags: wasmshark.dissect.l4.TcpFlags,
+    pub flags: wireglass.dissect.l4.TcpFlags,
     pub window: u16,
-    pub options: wasmshark.dissect.l4.TcpOptions,
+    pub options: wireglass.dissect.l4.TcpOptions,
     pub payload_len: u64,
 }
 
@@ -109,12 +109,12 @@ pub struct UdpSummary {
 /// Owned L4 ICMP/ICMPv6 summary.
 @derive(Copy, Eq, Show)
 pub struct IcmpSummary {
-    pub version: wasmshark.dissect.l4.IcmpVersion,
+    pub version: wireglass.dissect.l4.IcmpVersion,
     pub icmp_type: u8,
     pub code: u8,
     pub checksum: u16,
-    pub echo: Option<wasmshark.dissect.l4.IcmpEcho>,
-    pub dest_unreach: Option<wasmshark.dissect.l4.IcmpDestUnreach>,
+    pub echo: Option<wireglass.dissect.l4.IcmpEcho>,
+    pub dest_unreach: Option<wireglass.dissect.l4.IcmpDestUnreach>,
     pub payload_len: u64,
 }
 
@@ -129,20 +129,20 @@ pub enum TransportSummary {
 
 /// Owned L7 HTTP/1.x summary.
 pub struct Http1Summary {
-    pub kind: wasmshark.dissect.http.Http1Kind,
+    pub kind: wireglass.dissect.http.Http1Kind,
     pub method: Option<str>,
     pub target: Option<str>,
     pub version: str,
     pub status_code: Option<u16>,
     pub reason: Option<str>,
-    pub headers: Vec<wasmshark.dissect.http.HttpHeader>,
+    pub headers: Vec<wireglass.dissect.http.HttpHeader>,
     pub body_len: u64,
 }
 
 /// Owned L7 QUIC long-header summary.
 pub struct QuicSummary {
     pub fixed_bit: bool,
-    pub packet_type: wasmshark.dissect.quic.QuicPacketType,
+    pub packet_type: wireglass.dissect.quic.QuicPacketType,
     pub version: u32,
     pub dcid: Vec<u8>,
     pub scid: Vec<u8>,
@@ -155,7 +155,7 @@ pub struct QuicSummary {
 /// Decoded L7 application-layer summary.
 pub enum AppSummary {
     None
-    Dns(wasmshark.dissect.dns.DnsMessage)
+    Dns(wireglass.dissect.dns.DnsMessage)
     Http1(Http1Summary)
     Http2Preface
     Quic(QuicSummary)
@@ -164,8 +164,8 @@ pub enum AppSummary {
 /// 5-tuple session/flow tracking outcome for the packet.
 @derive(Copy, Eq, Show)
 pub struct FlowInfo {
-    pub key: wasmshark.dissect.session.FlowKey,
-    pub direction: wasmshark.dissect.session.FlowDirection,
+    pub key: wireglass.dissect.session.FlowKey,
+    pub direction: wireglass.dissect.session.FlowDirection,
     pub tcp_retransmission: bool,
 }
 
@@ -215,7 +215,7 @@ pub fn dissect_packet(
     data: [u8],
     link_type: u32,
     timestamp_ns: u64,
-    mut tracker: wasmshark.dissect.session.SessionTracker,
+    mut tracker: wireglass.dissect.session.SessionTracker,
 ) -> PacketSummary {
     let diags: Vec<DissectDiagnostic> = []
 
@@ -261,9 +261,9 @@ pub fn dissect_packet(
 /// Dissects a packet indexed by `meta` from `capture_data` with strict bounds checks
 /// and saturating nanosecond timestamp conversion.
 pub fn dissect_packet_meta(
-    meta: wasmshark.types.PacketMeta,
+    meta: wireglass.types.PacketMeta,
     capture_data: [u8],
-    mut tracker: wasmshark.dissect.session.SessionTracker,
+    mut tracker: wireglass.dissect.session.SessionTracker,
 ) -> PacketSummary {
     let start = meta.data_offset.to_u64()
     let len = meta.cap_len.to_u64()

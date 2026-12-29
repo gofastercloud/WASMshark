@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// Transport protocol indicator for JA4/JA4S fingerprinting.
 @derive(Copy, Eq, Show, std.Json)
