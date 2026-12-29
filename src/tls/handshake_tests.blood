@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 priv fn push_record(mut buf: std.bytes.Bytes, ct: u8, ver: u16, payload: [u8]) {
     buf.push_byte(ct)

@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 priv fn make_ja4_test_ch(
     legacy_ver: u16,

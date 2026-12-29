@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// Unified TLS/QUIC dissection, JA4/JA4S fingerprinting, and PQC posture result.
 @derive(Eq, Show, std.Json)
@@ -27,7 +27,7 @@ pub struct TlsSessionAnalysis {
 
 /// Unified L2-L7 pipeline summary augmented with optional TLS/QUIC dissection.
 pub struct PipelineTlsSummary {
-    pub packet: wasmshark.dissect.pipeline.PacketSummary,
+    pub packet: wireglass.dissect.pipeline.PacketSummary,
     pub tls: Option<TlsDissectionResult>,
 }
 
@@ -217,19 +217,49 @@ pub fn dissect_quic_initial(
     build_dissection_result([], move handshakes, .Quic, now_unix_seconds)?
 }
 
+/// Unprotects an RFC 9001 / RFC 9369 QUIC Initial packet and dissects its TLS handshakes.
+pub fn dissect_quic_initial_protected(
+    packet_bytes: [u8],
+    from_server: bool,
+    now_unix_seconds: i64,
+) -> TlsDissectionResult fails { QuicError, TlsParseError, X509Error } {
+    let pkt = unprotect_quic_initial(packet_bytes, from_server)?
+    let frames = parse_crypto_frames(pkt.payload)?
+    let handshakes = parse_quic_crypto_handshakes(frames)?
+    build_dissection_result([], move handshakes, .Quic, now_unix_seconds)?
+}
+
 priv fn extract_l7_slice(
     data: [u8],
-    summary: wasmshark.dissect.pipeline.PacketSummary,
+    summary: wireglass.dissect.pipeline.PacketSummary,
 ) -> Option<[u8]> {
     let .Some(link) = summary.link else { return .None }
     let l3_start = link.header_len
-    let l4_start: u64 = match summary.network {
-        .Ipv4(v4) => l3_start + v4.header_len,
-        .Ipv6(v6) => {
-            if v6.truncated || v6.l4_payload_len > data.len() {
+    let l4_start: u64 = 0
+    let l3_end: u64 = data.len()
+    match summary.network {
+        .Ipv4(v4) => {
+            if v4.truncated {
                 return .None
             }
-            data.len() - v6.l4_payload_len
+            l4_start = l3_start + v4.header_len
+            let end = l4_start + v4.payload_len
+            if end > data.len() {
+                return .None
+            }
+            l3_end = end
+        }
+        .Ipv6(v6) => {
+            if v6.truncated || data.len() < l3_start + 40 {
+                return .None
+            }
+            let avail = data.len() - l3_start - 40
+            let clamped = if v6.payload_len.to_u64() > avail { avail } else { v6.payload_len.to_u64() }
+            l3_end = l3_start + 40 + clamped
+            if v6.l4_payload_len > clamped {
+                return .None
+            }
+            l4_start = l3_end - v6.l4_payload_len
         }
         _ => return .None,
     }
@@ -241,7 +271,7 @@ priv fn extract_l7_slice(
             }
             let l7_start = l4_start + tcp.header_len
             let l7_end = l7_start + tcp.payload_len
-            if l7_start > data.len() || l7_end > data.len() {
+            if l7_start > l3_end || l7_end > l3_end {
                 return .None
             }
             .Some(data[l7_start..l7_end])
@@ -252,7 +282,7 @@ priv fn extract_l7_slice(
             }
             let l7_start = l4_start + 8
             let l7_end = l7_start + udp.payload_len
-            if l7_start > data.len() || l7_end > data.len() {
+            if l7_start > l3_end || l7_end > l3_end {
                 return .None
             }
             .Some(data[l7_start..l7_end])
@@ -261,16 +291,16 @@ priv fn extract_l7_slice(
     }
 }
 
-/// Runs the L2-L7 WASMshark dissector pipeline and enriches TCP/TLS or UDP/QUIC packets
+/// Runs the L2-L7 Wireglass dissector pipeline and enriches TCP/TLS or UDP/QUIC packets
 /// with unified TLS/QUIC dissection, JA4/JA4S fingerprints, and PQC posture.
 pub fn dissect_packet_with_tls(
     data: [u8],
     link_type: u32,
     timestamp_ns: u64,
-    mut tracker: wasmshark.dissect.session.SessionTracker,
+    mut tracker: wireglass.dissect.session.SessionTracker,
     now_unix_seconds: i64,
 ) -> PipelineTlsSummary {
-    let packet = wasmshark.dissect.pipeline.dissect_packet(
+    let packet = wireglass.dissect.pipeline.dissect_packet(
         data,
         link_type,
         timestamp_ns,
@@ -305,15 +335,15 @@ pub fn dissect_packet_with_tls(
 
 /// Runs `dissect_packet_meta` from the L2-L7 pipeline and enriches TLS/QUIC packets.
 pub fn dissect_packet_meta_with_tls(
-    meta: wasmshark.types.PacketMeta,
+    meta: wireglass.types.PacketMeta,
     capture_data: [u8],
-    mut tracker: wasmshark.dissect.session.SessionTracker,
+    mut tracker: wireglass.dissect.session.SessionTracker,
     now_unix_seconds: i64,
 ) -> PipelineTlsSummary {
     let start = meta.data_offset.to_u64()
     let len = meta.cap_len.to_u64()
     if start > capture_data.len() || len > capture_data.len() - start {
-        let packet = wasmshark.dissect.pipeline.dissect_packet_meta(
+        let packet = wireglass.dissect.pipeline.dissect_packet_meta(
             meta,
             capture_data,
             mut tracker,
@@ -321,6 +351,6 @@ pub fn dissect_packet_meta_with_tls(
         return PipelineTlsSummary { packet, tls: .None }
     }
     let slice = capture_data[start..(start + len)]
-    let ts_ns = (meta.ts_sec * 1_000_000_000) + meta.ts_nsec.to_u64()
+    let ts_ns = meta.timestamp_ns()
     dissect_packet_with_tls(slice, meta.link_type, ts_ns, mut tracker, now_unix_seconds)
 }

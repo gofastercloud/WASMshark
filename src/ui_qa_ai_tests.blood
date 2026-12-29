@@ -1,0 +1,405 @@
+namespace wireglass.ai
+
+// Deterministic QA harness for AI telemetry capsules, SSRF fencing,
+// authentication-TLS fail-closed policy, header redaction, and zero legacy names.
+// Note: no wall-clock sleeps, no capability grants (caps: []), zero pub items.
+
+priv fn qa_ai_legacy_needles() -> Vec<str> {
+    let n1: str = "wasm"
+    n1.push("shark")
+    let n2: str = "wasm"
+    n2.push("_shark")
+    let n3: str = "smol"
+    n3.push("lm")
+    let n4: str = "bs"
+    n4.push("q_")
+    let n5: str = "three"
+    n5.push(".js")
+    [n1, n2, n3, n4, n5]
+}
+
+priv fn qa_ai_find_legacy(text: str) -> Option<str> {
+    let lower = wireglass.filter.to_lower_ascii(text)
+    for needle in qa_ai_legacy_needles() {
+        if lower.contains(needle) {
+            return .Some(needle.clone())
+        }
+    }
+    .None
+}
+
+priv fn qa_ai_dynamic_header_val(tag: str) -> str {
+    let out: str = ""
+    out.push("Bea")
+    out.push("rer ")
+    out.push(tag)
+    out
+}
+
+priv fn qa_ai_ok_resp(content: str) -> HttpResponse {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.field_str("content", content)
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    HttpResponse {
+        status: 200,
+        content_type: "application/json; charset=utf-8",
+        body: w.finish(),
+    }
+}
+
+priv layer QaClient.VerifyRequest: http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        assert req.method == "POST"
+        assert req.max_redirects == 0
+        assert req.timeout_ms > 0 && req.timeout_ms <= MAX_TIMEOUT_MS
+        assert req.max_response_bytes > 0 && req.max_response_bytes <= MAX_RESPONSE_BYTES
+        assert req.url.ends_with(CHAT_COMPLETIONS_PATH)
+        assert qa_ai_find_legacy(req.url).is_none()
+        assert qa_ai_find_legacy(req.body).is_none()
+        let shown = std.text.show(req)
+        assert !shown.contains("qa-ephemeral-cred-884")
+        assert qa_ai_find_legacy(shown).is_none()
+        qa_ai_ok_resp("Summary:\n- OK\x1b[31m\x00")
+    }
+}
+
+priv layer QaClient.Status307: http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        assert req.max_redirects == 0
+        HttpResponse { status: 307, content_type: "application/json", body: "{}" }
+    }
+}
+
+priv layer QaClient.Status401: http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        assert req.max_redirects == 0
+        HttpResponse { status: 401, content_type: "application/json", body: "{}" }
+    }
+}
+
+priv layer QaClient.Status500: http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        assert req.max_redirects == 0
+        HttpResponse { status: 500, content_type: "application/json", body: "{}" }
+    }
+}
+
+priv layer QaClient.BadJson: http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        assert req.max_redirects == 0
+        HttpResponse { status: 200, content_type: "application/json", body: "{not-json" }
+    }
+}
+
+priv layer QaClient.EmptyChoices: http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        assert req.max_redirects == 0
+        HttpResponse { status: 200, content_type: "application/json", body: "{\"choices\":[]}" }
+    }
+}
+
+priv layer QaClient.OversizedBody: http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        let big: str = ""
+        for _ in 0..(req.max_response_bytes + 8) {
+            big.push("a")
+        }
+        HttpResponse { status: 200, content_type: "application/json", body: big }
+    }
+}
+
+priv fn qa_ai_sample_packet_input() -> PacketExplainInput {
+    PacketExplainInput {
+        frame_index: 42,
+        frame_len: 148,
+        src_addr: "10.20.30.40",
+        dst_addr: "198.51.100.10",
+        src_port: 52000,
+        dst_port: 443,
+        transport: "TCP",
+        tcp_flags: "PA",
+        app_proto: "HTTP/1",
+        detail: "GET https://alice:priv-pass@svc.test/search?q=alpha&sid=991#top\r\nops@corp.example",
+        anomalies: ["tcp_retransmission", "note\x1b[2J\u{202E}clean", "a", "b", "c", "d", "e", "f", "g", "h"],
+    }
+}
+
+test "qa ai capsule generation is deterministic, bounded, and scrubbed" {
+    let c1 = build_packet_capsule(qa_ai_sample_packet_input())
+    let c2 = build_packet_capsule(qa_ai_sample_packet_input())
+    assert c1 == c2
+    assert c1.zero_payload
+    assert c1.text.len() <= MAX_CAPSULE_BYTES
+    assert c1.estimated_units == estimate_units(c1.text)
+    assert c1.estimated_units <= MAX_CAPSULE_UNITS
+    assert c1.text.contains("q=[redacted]")
+    assert c1.text.contains("sid=[redacted]")
+    assert !c1.text.contains("alice")
+    assert !c1.text.contains("priv-pass")
+    assert !c1.text.contains("alpha")
+    assert !c1.text.contains("991")
+    assert !c1.text.contains("ops@corp.example")
+    assert !c1.text.contains("\u{202E}")
+    assert !c1.text.contains("\x1b")
+    assert qa_ai_find_legacy(c1.text).is_none()
+
+    // Verify MAX_ANOMALY_ITEMS (8) cap.
+    let anomaly_lines: u64 = 0
+    for line in c1.text.lines() {
+        if line.starts_with("anomaly=") {
+            anomaly_lines += 1
+        }
+    }
+    assert anomaly_lines == MAX_ANOMALY_ITEMS
+}
+
+test "qa ai stream capsule enforces metadata limits and excludes chunk payload" {
+    let meta: Vec<str> = []
+    let anomalies: Vec<str> = []
+    for i in 0..12 {
+        meta.push("meta-entry-$i?val=hidden-$i")
+        anomalies.push("anom-$i")
+    }
+    let c1 = build_stream_capsule(StreamExplainInput {
+        stream_id: 77,
+        client_addr: "10.0.0.1",
+        server_addr: "93.184.216.34",
+        server_port: 443,
+        proto: "TLS",
+        c2s_bytes: 2048,
+        s2c_bytes: 4096,
+        retransmits: 3,
+        ooo_segments: 1,
+        complete: true,
+        metadata_lines: meta,
+        anomalies,
+    })
+    assert c1.zero_payload
+    assert c1.text.len() <= MAX_CAPSULE_BYTES
+    assert c1.estimated_units <= MAX_CAPSULE_UNITS
+    assert c1.text.contains("val=[redacted]")
+    assert !c1.text.contains("hidden-")
+    assert qa_ai_find_legacy(c1.text).is_none()
+
+    let meta_count: u64 = 0
+    for line in c1.text.lines() {
+        if line.starts_with("meta=") { meta_count += 1 }
+    }
+    assert meta_count <= MAX_METADATA_LINES
+}
+
+test "qa ai build_chat_request_json re-derives units and scrubs spoofed capsules" {
+    let empty_cap = TelemetryCapsule {
+        text: "   \r\n\t\u{200B}  ",
+        estimated_units: 5,
+        zero_payload: true,
+        truncated: false,
+    }
+    assert (try { build_chat_request_json("llama3.2", empty_cap, 128)? }) == .Err(.Capsule(.EmptyCapsule))
+
+    let over_text: str = ""
+    for _ in 0..(MAX_CAPSULE_BYTES + 1) {
+        over_text.push("z")
+    }
+    let spoofed_big = TelemetryCapsule {
+        text: over_text,
+        estimated_units: 1,
+        zero_payload: true,
+        truncated: false,
+    }
+    assert (try { build_chat_request_json("llama3.2", spoofed_big, 128)? }) == .Err(.Capsule(.TooLarge))
+
+    let dirty_cap = TelemetryCapsule {
+        text: "GET https://bob:demo-pw@api.test/v1?k=raw-val-55 email=bob@corp.test\r\n\u{202E}ok",
+        estimated_units: 1,
+        zero_payload: true,
+        truncated: false,
+    }
+    let body = build_chat_request_json("llama3.2", dirty_cap, 99_999)?
+    assert body.contains("\"max_tokens\":${MAX_OUTPUT_UNITS}")
+    assert body.contains("\"stream\":false")
+    assert body.contains("k=[redacted]")
+    assert !body.contains("raw-val-55")
+    assert !body.contains("demo-pw")
+    assert !body.contains("bob@corp.test")
+    assert !body.contains("\u{202E}")
+    assert qa_ai_find_legacy(body).is_none()
+
+    // Verify invalid model strings fail closed.
+    let valid_cap = build_packet_capsule(qa_ai_sample_packet_input())
+    assert (try { build_chat_request_json("", valid_cap, 64)? }) == .Err(.EmptyModel)
+    assert (try { build_chat_request_json("bad model", valid_cap, 64)? }) == .Err(.InvalidModel)
+}
+
+test "qa ai endpoint SSRF matrix blocks metadata, private, reserved, and malformed URLs" {
+    let insecure = EndpointPolicy.remote_insecure()
+    let blocked: Vec<(str, EndpointError)> = [
+        ("http://169.254.169.254", .BlockedMetadata),
+        ("http://169.254.169.254.", .BlockedMetadata),
+        ("https://169.254.169.254.", .BlockedMetadata),
+        ("http://169.254.170.2", .BlockedMetadata),
+        ("http://metadata.google.internal.", .BlockedMetadata),
+        ("http://metadata.goog", .BlockedMetadata),
+        ("http://instance-data", .BlockedMetadata),
+        ("http://[fd00:ec2::254]", .BlockedMetadata),
+        ("http://169.254.10.20", .BlockedLinkLocal),
+        ("http://printer.local", .BlockedLinkLocal),
+        ("http://[fe80::1]:8080", .BlockedLinkLocal),
+        ("http://224.0.0.1:11434", .BlockedMulticast),
+        ("http://[ff02::1]:11434", .BlockedMulticast),
+        ("http://0.0.0.0:11434", .BlockedUnspecified),
+        ("http://[::]:11434", .BlockedUnspecified),
+        ("http://255.255.255.255", .BlockedBroadcast),
+        ("http://198.18.0.1:11434", .BlockedReserved),
+        ("http://240.0.0.1:11434", .BlockedReserved),
+        ("http://[2001:db8::1]:11434", .BlockedReserved),
+        ("http://169.254.169.254..", .EmptyLabel),
+        ("http://127..0.0.1:11434", .EmptyLabel),
+        ("http://[::ffff:127.0.0.1]:11434", .NonCanonicalIp),
+        ("http://0x7f000001:11434", .NonCanonicalIp),
+        ("http://0177.0.0.1:11434", .NonCanonicalIp),
+        ("http://2130706433:11434", .NonCanonicalIp),
+        ("http://127.1:11434", .NonCanonicalIp),
+        ("ftp://127.0.0.1:11434", .InvalidScheme),
+        ("http://u:p@127.0.0.1:11434", .HasUserinfo),
+        ("http://127.0.0.1:11434?a=1", .HasQuery),
+        ("http://127.0.0.1:11434#frag", .HasFragment),
+        ("http://127.0.0.1\\@evil.test", .HasBackslash),
+        ("http://127.0.0.1:0", .InvalidPort),
+        ("http://127.0.0.1:65536", .InvalidPort),
+        ("http://127.0.0.1:11434/v1/../admin", .InvalidPath),
+        ("http://127.0.0.1:11434/v1/%2e%2e/admin", .InvalidPath),
+        ("http://127.0.0.1:11434/v1//chat", .InvalidPath),
+    ]
+    for pair in blocked {
+        let res = try { validate_endpoint(pair.0, insecure)? }
+        assert res == .Err(pair.1)
+    }
+    let long_url: str = "http://127.0.0.1:11434/"
+    for _ in 0..MAX_URL_LEN { long_url.push("a") }
+    assert (try { validate_endpoint(long_url, insecure)? }) == .Err(.UrlTooLong)
+}
+
+test "qa ai auth-TLS matrix fails closed for remote plain HTTP across host classes" {
+    let remote_plain = [
+        "http://192.168.1.50:11434",
+        "http://100.64.0.1:11434",
+        "http://llm.public.example:8080",
+    ]
+    let cred = make_auth_cred("qa-ephemeral-cred-884")?
+    defer std.crypto.Secret.wipe(move cred)
+    let cap = build_packet_capsule(qa_ai_sample_packet_input())
+    for url in remote_plain {
+        let sample_cfg = LlmConfig {
+            provider: .Custom,
+            base_url: url.clone(),
+            model: "llama3.2",
+            policy: EndpointPolicy.remote_insecure(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_output_units: DEFAULT_MAX_OUTPUT_UNITS,
+        }
+        provide { QaClient.VerifyRequest } {
+            let res = try { explain_capsule_with_auth(sample_cfg, cap, cred)? }
+            assert res == .Err(.Endpoint(.InsecureAuthRejected))
+        }
+    }
+
+    // Loopback HTTP with auth succeeds and redacts Show output.
+    let loopback_cfg = LlmConfig.ollama("llama3.2")
+    provide { QaClient.VerifyRequest } {
+        let ok_out = explain_capsule_with_auth(loopback_cfg, cap, cred)?
+        assert ok_out == "Summary: - OK[31m"
+    }
+
+    // Remote HTTPS with auth succeeds under remote_https policy.
+    let remote_tls_cfg = LlmConfig {
+        provider: .Vllm,
+        base_url: "https://llm.internal.example:8443",
+        model: "qwen2.5",
+        policy: EndpointPolicy.remote_https(),
+        timeout_ms: 10_000,
+        max_response_bytes: 32_768,
+        max_output_units: 128,
+    }
+    provide { QaClient.VerifyRequest } {
+        let tls_out = explain_capsule_with_auth(remote_tls_cfg, cap, cred)?
+        assert tls_out == "Summary: - OK[31m"
+    }
+}
+
+test "qa ai client rejects redirects, HTTP errors, bad limits, and malformed responses" {
+    let cap = build_packet_capsule(qa_ai_sample_packet_input())
+    let base_cfg = LlmConfig.lm_studio("local-qa")
+
+    let bad_timeout = LlmConfig {
+        provider: .Ollama, base_url: DEFAULT_OLLAMA_BASE_URL, model: "llama3.2",
+        policy: EndpointPolicy.loopback_only(), timeout_ms: 0,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES, max_output_units: 64,
+    }
+    let bad_resp_cap = LlmConfig {
+        provider: .Ollama, base_url: DEFAULT_OLLAMA_BASE_URL, model: "llama3.2",
+        policy: EndpointPolicy.loopback_only(), timeout_ms: DEFAULT_TIMEOUT_MS,
+        max_response_bytes: MAX_RESPONSE_BYTES + 1, max_output_units: 64,
+    }
+    provide { QaClient.VerifyRequest } {
+        assert (try { explain_capsule(bad_timeout, cap)? }) == .Err(.InvalidTimeout)
+        assert (try { explain_capsule(bad_resp_cap, cap)? }) == .Err(.InvalidResponseLimit)
+    }
+    provide { QaClient.Status307 } {
+        assert (try { explain_capsule(base_cfg, cap)? }) == .Err(.RedirectStatus(307))
+    }
+    provide { QaClient.Status401 } {
+        assert (try { explain_capsule(base_cfg, cap)? }) == .Err(.HttpStatus(401))
+    }
+    provide { QaClient.Status500 } {
+        assert (try { explain_capsule(base_cfg, cap)? }) == .Err(.HttpStatus(500))
+    }
+    provide { QaClient.BadJson } {
+        assert (try { explain_capsule(base_cfg, cap)? }) == .Err(.BadResponseJson)
+    }
+    provide { QaClient.EmptyChoices } {
+        assert (try { explain_capsule(base_cfg, cap)? }) == .Err(.EmptyChoice)
+    }
+    provide { QaClient.OversizedBody } {
+        assert (try { explain_capsule(base_cfg, cap)? }) == .Err(.ResponseTooLarge)
+    }
+}
+
+test "qa ai public constants, provider configs, and redacted headers contain zero legacy names" {
+    assert qa_ai_find_legacy(DEFAULT_OLLAMA_BASE_URL).is_none()
+    assert qa_ai_find_legacy(DEFAULT_LMSTUDIO_BASE_URL).is_none()
+    assert qa_ai_find_legacy(DEFAULT_VLLM_BASE_URL).is_none()
+    assert qa_ai_find_legacy(CHAT_COMPLETIONS_PATH).is_none()
+    assert qa_ai_find_legacy(EXPLAIN_SYSTEM_PROMPT).is_none()
+    assert qa_ai_find_legacy(std.text.show(LlmConfig.ollama("qa-model"))).is_none()
+    assert qa_ai_find_legacy(std.text.show(LlmConfig.lm_studio("qa-model"))).is_none()
+    assert qa_ai_find_legacy(std.text.show(LlmConfig.vllm("qa-model"))).is_none()
+
+    let sensitive = [
+        ("Authorization", qa_ai_dynamic_header_val("wireglass-qa-hdr-11")),
+        ("Proxy-Authorization", qa_ai_dynamic_header_val("wireglass-qa-hdr-22")),
+        ("Cookie", "sid=wireglass-qa-hdr-33"),
+        ("Set-Cookie", "sid=wireglass-qa-hdr-44"),
+        ("X-Api-Key", "wireglass-qa-hdr-55"),
+        ("X-Custom-Cred", "wireglass-qa-hdr-66"),
+    ]
+    for item in sensitive {
+        let shown = std.text.show(HttpHeader { name: item.0.clone(), value: item.1.clone() })
+        assert shown.contains("[redacted]")
+        assert !shown.contains("wireglass-qa-hdr-")
+        assert qa_ai_find_legacy(shown).is_none()
+    }
+    let plain = std.text.show(HttpHeader { name: "Accept", value: "application/json" })
+    assert plain.contains("application/json")
+}

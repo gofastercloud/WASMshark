@@ -1,0 +1,196 @@
+/// Pure-Blood GPU traffic timeline & anomaly scrub strip styled with BDS
+/// (`bordersquirrel_design` Ironbark & Obsidian D65 OKLCH accents).
+namespace wireglass.ui
+
+/// Maximum time buckets projected, painted, and hit-tested per frame.
+pub const TIMELINE_MAX_BUCKETS: u64 = 128
+
+/// Horizontal inset margin inside the timeline canvas.
+pub const TIMELINE_PAD_X: f32 = 24.0
+
+/// Vertical inset margin inside the timeline canvas.
+pub const TIMELINE_PAD_Y: f32 = 16.0
+
+/// Aggregated packet telemetry for one horizontal time bucket.
+@derive(Copy, Eq, Show)
+pub struct TimelineBucket {
+    pub index: u64
+    pub total_packets: u64
+    pub pqc_packets: u64 = 0
+    pub anomaly_packets: u64 = 0
+    pub byte_count: u64 = 0
+}
+
+/// Viewport and scrub-cursor descriptor for a timeline canvas.
+@derive(Copy, Eq, Show)
+pub struct TimelineViewSpec {
+    pub width: f32
+    pub height: f32
+    pub cursor_norm: f32 = -1.0
+    pub selected_bucket: Option<u64> = .None
+}
+
+/// Compute the maximum `total_packets` across up to `TIMELINE_MAX_BUCKETS`.
+pub fn timeline_peak_packets(buckets: [TimelineBucket]) -> u64 {
+    let limit = std.num.min(buckets.len(), TIMELINE_MAX_BUCKETS)
+    let peak: u64 = 0
+    for i in 0..limit {
+        if buckets[i].total_packets > peak {
+            peak = buckets[i].total_packets
+        }
+    }
+    peak
+}
+
+/// Compute the fraction of PQC-protected packets in a bucket (0.0..=1.0).
+pub fn timeline_pqc_ratio(bucket: TimelineBucket) -> f32 {
+    if bucket.total_packets == 0 { return 0.0 }
+    std.f32.clamp(bucket.pqc_packets.to_f32() / bucket.total_packets.to_f32(), 0.0, 1.0)
+}
+
+/// Compute the horizontal centre of bucket `idx` inside `count` visible buckets.
+pub fn timeline_bucket_x(idx: u64, count: u64, spec: TimelineViewSpec) -> f32 {
+    let plot_w = std.f32.max(1.0, spec.width - TIMELINE_PAD_X * 2.0)
+    let safe_count = std.num.max(1, count)
+    let slot_w = plot_w / safe_count.to_f32()
+    TIMELINE_PAD_X + (idx.to_f32() + 0.5) * slot_w
+}
+
+/// Map a packet count to canvas Y coordinates (top = `peak`, bottom = `0`).
+pub fn timeline_value_y(value: u64, peak: u64, spec: TimelineViewSpec) -> f32 {
+    let plot_h = std.f32.max(1.0, spec.height - TIMELINE_PAD_Y * 2.0)
+    let safe_peak = std.num.max(1, peak).to_f32()
+    let ratio = std.f32.clamp(value.to_f32() / safe_peak, 0.0, 1.0)
+    spec.height - TIMELINE_PAD_Y - ratio * plot_h
+}
+
+/// Hit-test visible timeline buckets capped at `TIMELINE_MAX_BUCKETS`.
+pub fn hit_test_timeline_bucket(
+    buckets: [TimelineBucket], spec: TimelineViewSpec, cursor: ui.canvas.Pt,
+) -> Option<u64> {
+    let limit = std.num.min(buckets.len(), TIMELINE_MAX_BUCKETS)
+    if limit == 0 { return .None }
+    let plot_w = std.f32.max(1.0, spec.width - TIMELINE_PAD_X * 2.0)
+    if cursor.x < TIMELINE_PAD_X || cursor.x > TIMELINE_PAD_X + plot_w { return .None }
+    if cursor.y < TIMELINE_PAD_Y * 0.5 || cursor.y > spec.height - TIMELINE_PAD_Y * 0.5 { return .None }
+    let norm = std.f32.clamp((cursor.x - TIMELINE_PAD_X) / plot_w, 0.0, 0.999999)
+    let slot = (norm * limit.to_f32()).to_u64()
+    let idx = std.num.min(slot, limit - 1)
+    .Some(buckets[idx].index)
+}
+
+/// Paint the recessed Ironbark/Obsidian timeline ground and horizontal grid lines.
+pub fn paint_timeline_axes(
+    mut ctx: ui.canvas.Ctx, spec: TimelineViewSpec, gp: GpuPalette, hc: bool,
+) {
+    let bg = if hc { hc_void() } else { bds_ironbark_surface() }
+    viz_paint_rect(mut ctx, 0.0, 0.0, spec.width, spec.height, bds_ink(bg))
+    let st = ui.canvas.StrokeStyle {
+        width: 1.0,
+        ink: bds_ink(bds_with_alpha(gp.grid_line, 0.5)),
+    }
+    let plot_w = std.f32.max(1.0, spec.width - TIMELINE_PAD_X * 2.0)
+    let plot_h = std.f32.max(1.0, spec.height - TIMELINE_PAD_Y * 2.0)
+    for row in 0..=2 {
+        let y = TIMELINE_PAD_Y + (row.to_f32() / 2.0) * plot_h
+        ctx.line(ui.canvas.Pt.new(TIMELINE_PAD_X, y), ui.canvas.Pt.new(TIMELINE_PAD_X + plot_w, y), st)
+    }
+}
+
+/// Paint stacked normal, PQC-protected, and anomaly bars for each bucket.
+pub fn paint_timeline_bars(
+    mut ctx: ui.canvas.Ctx, buckets: [TimelineBucket], spec: TimelineViewSpec, gp: GpuPalette,
+) {
+    let limit = std.num.min(buckets.len(), TIMELINE_MAX_BUCKETS)
+    if limit == 0 { return }
+    let peak = std.num.max(1, timeline_peak_packets(buckets))
+    let plot_w = std.f32.max(1.0, spec.width - TIMELINE_PAD_X * 2.0)
+    let slot_w = plot_w / limit.to_f32()
+    let bar_w = std.f32.max(2.0, slot_w * 0.72)
+    let base_y = spec.height - TIMELINE_PAD_Y
+    for i in 0..limit {
+        let b = buckets[i]
+        let cx = timeline_bucket_x(i, limit, spec)
+        let x = cx - bar_w * 0.5
+        let is_sel = spec.selected_bucket == .Some(b.index)
+        let top_y = timeline_value_y(b.total_packets, peak, spec)
+        let base_col = if is_sel { gp.selection } else { bds_with_alpha(gp.proto_tcp, 0.75) }
+        viz_paint_rect(mut ctx, x, top_y, bar_w, base_y - top_y, bds_ink(base_col))
+        if b.pqc_packets > 0 {
+            let pqc_y = timeline_value_y(std.num.min(b.pqc_packets, b.total_packets), peak, spec)
+            viz_paint_rect(mut ctx, x, pqc_y, bar_w, base_y - pqc_y, bds_ink(gp.pqc_flow))
+        }
+        if b.anomaly_packets > 0 {
+            let anom_h = std.f32.max(3.0, base_y - timeline_value_y(std.num.min(b.anomaly_packets, b.total_packets), peak, spec))
+            viz_paint_rect(mut ctx, x, top_y, bar_w, std.f32.min(anom_h, base_y - top_y), bds_ink(gp.anomaly))
+        }
+    }
+}
+
+/// Paint the peak-density trend polyline and anomaly diamond pins.
+pub fn paint_timeline_envelope(
+    mut ctx: ui.canvas.Ctx, buckets: [TimelineBucket], spec: TimelineViewSpec, gp: GpuPalette,
+) {
+    let limit = std.num.min(buckets.len(), TIMELINE_MAX_BUCKETS)
+    if limit == 0 { return }
+    let peak = std.num.max(1, timeline_peak_packets(buckets))
+    let line_st = ui.canvas.StrokeStyle { width: 1.6, ink: bds_ink(gp.selection), caps: ui.CAP_ROUND }
+    for i in 1..limit {
+        let p0 = ui.canvas.Pt.new(timeline_bucket_x(i - 1, limit, spec), timeline_value_y(buckets[i - 1].total_packets, peak, spec))
+        let p1 = ui.canvas.Pt.new(timeline_bucket_x(i, limit, spec), timeline_value_y(buckets[i].total_packets, peak, spec))
+        ctx.line(p0, p1, line_st)
+    }
+    for i in 0..limit {
+        if buckets[i].anomaly_packets > 0 {
+            let pin = ui.canvas.Pt.new(
+                timeline_bucket_x(i, limit, spec),
+                timeline_value_y(buckets[i].total_packets, peak, spec) - 6.0,
+            )
+            viz_paint_diamond(mut ctx, pin, 3.8, bds_ink(gp.anomaly))
+        }
+    }
+}
+
+/// Paint the interactive scrub crosshair cursor when `cursor_norm` is within 0..=1.
+pub fn paint_timeline_cursor(
+    mut ctx: ui.canvas.Ctx, spec: TimelineViewSpec, gp: GpuPalette,
+) {
+    if spec.cursor_norm < 0.0 || spec.cursor_norm > 1.0 { return }
+    let plot_w = std.f32.max(1.0, spec.width - TIMELINE_PAD_X * 2.0)
+    let x = TIMELINE_PAD_X + spec.cursor_norm * plot_w
+    let st = ui.canvas.StrokeStyle { width: 1.5, ink: bds_ink(gp.selection), caps: ui.CAP_ROUND }
+    ctx.line(ui.canvas.Pt.new(x, TIMELINE_PAD_Y * 0.5), ui.canvas.Pt.new(x, spec.height - TIMELINE_PAD_Y * 0.5), st)
+}
+
+/// Paint the full timeline scene using BDS `CockpitPrefs`.
+pub fn paint_timeline_scene(
+    mut ctx: ui.canvas.Ctx, buckets: [TimelineBucket], spec: TimelineViewSpec, prefs: CockpitPrefs,
+) {
+    let gp = gpu_palette(prefs)
+    paint_timeline_axes(mut ctx, spec, gp, prefs.high_contrast)
+    paint_timeline_bars(mut ctx, buckets, spec, gp)
+    paint_timeline_envelope(mut ctx, buckets, spec, gp)
+    paint_timeline_cursor(mut ctx, spec, gp)
+}
+
+/// Emit the retained-mode BDS-framed GPU timeline visualisation widget.
+pub fn timeline_view<Msg>(
+    mut v: ui.View<Msg>, slot: str, buckets: [TimelineBucket],
+    spec: TimelineViewSpec, prefs: CockpitPrefs,
+) {
+    let gp = gpu_palette(prefs)
+    let border_col = if prefs.high_contrast { hc_border() } else { bds_ironbark_border() }
+    let frame = ui.Style {
+        bg: .Some(bds_ink(gp.clear_bg)),
+        border: .Some(bds_ink(border_col)),
+        border_w: 1.0,
+        radius: 8.0,
+    }
+    let count = std.num.min(buckets.len(), TIMELINE_MAX_BUCKETS)
+    v.stack(slot, ui.Box { w: .Fixed(spec.width), h: .Fixed(spec.height), style: v.style(frame) }) { mut v =>
+        v.canvas_static("timeline-canvas", ui.Size { w: spec.width, h: spec.height }) { mut ctx =>
+            paint_timeline_scene(mut ctx, buckets, spec, prefs)
+        }
+    }
+    v.describe(ui.READ_ONLY, "BDS Traffic Timeline (${count} buckets)")
+}

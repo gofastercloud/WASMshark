@@ -1,0 +1,283 @@
+/// Pure-Blood GPU orbital ASN/host constellation visualisation styled with BDS
+/// (`bordersquirrel_design` Ironbark & Obsidian D65 OKLCH accents).
+namespace wireglass.ui
+
+/// Maximum orbital ASN rings drawn per frame.
+pub const CONSTELLATION_MAX_RINGS: u64 = 12
+
+/// Maximum host endpoint nodes drawn and hit-tested per frame.
+pub const CONSTELLATION_MAX_HOSTS: u64 = 48
+
+/// Maximum curved Bezier flow conduits drawn per frame.
+pub const CONSTELLATION_MAX_CONDUITS: u64 = 64
+
+/// Extra pointer hit-test slack around host nodes in logical points.
+pub const CONSTELLATION_HIT_PAD: f32 = 8.0
+
+/// Orbital ASN or subnet ring inside the constellation topology.
+@derive(Copy, Eq, Show)
+pub struct ConstellationRing {
+    pub id: u64
+    pub center_x: f32
+    pub center_y: f32
+    pub radius: f32
+    pub posture: VizPosture
+    pub has_anomaly: bool = false
+}
+
+/// Host endpoint node placed along an orbital `ConstellationRing`.
+@derive(Copy, Eq, Show)
+pub struct ConstellationNode {
+    pub id: u64
+    pub ring_id: u64
+    pub angle_rad: f32
+    pub radius: f32 = 5.0
+    pub packet_count: u64 = 1
+    pub posture: VizPosture = .PqcProtected
+    pub proto: VizProto = .Tcp
+    pub has_anomaly: bool = false
+}
+
+/// Directional flow conduit connecting two host nodes by slice index.
+@derive(Copy, Eq, Show)
+pub struct ConstellationConduit {
+    pub id: u64
+    pub src_idx: u64
+    pub dst_idx: u64
+    pub proto: VizProto
+    pub posture: VizPosture
+    pub packet_count: u64 = 1
+    pub has_anomaly: bool = false
+}
+
+/// 2D pan/zoom camera state for projecting world coordinates onto canvas points.
+@derive(Copy, Eq, Show)
+pub struct ConstellationCamera {
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub zoom: f32 = 1.0
+    pub width: f32 = 640.0
+    pub height: f32 = 360.0
+}
+
+/// Preset framing modes matching the Wireglass constellation viewport.
+@derive(Copy, Eq, Hash, Show)
+pub enum ConstellationPreset {
+    Overview
+    PqcAudit
+    AnomalyFocus
+}
+
+/// Build a `ConstellationCamera` for a named framing preset.
+pub fn constellation_camera_for(
+    preset: ConstellationPreset, width: f32, height: f32,
+) -> ConstellationCamera {
+    match preset {
+        .Overview => ConstellationCamera { pan_x: 0.0, pan_y: 0.0, zoom: 1.0, width, height }
+        .PqcAudit => ConstellationCamera { pan_x: 12.0, pan_y: -8.0, zoom: 1.25, width, height }
+        .AnomalyFocus => ConstellationCamera { pan_x: -18.0, pan_y: 10.0, zoom: 1.45, width, height }
+    }
+}
+
+/// Project world coordinates into logical canvas points.
+pub fn constellation_project(wx: f32, wy: f32, cam: ConstellationCamera) -> ui.canvas.Pt {
+    let safe_zoom = if cam.zoom > 0.05 { cam.zoom } else { 0.05 }
+    let sx = cam.width * 0.5 + (wx + cam.pan_x) * safe_zoom
+    let sy = cam.height * 0.5 + (wy + cam.pan_y) * safe_zoom
+    ui.canvas.Pt.new(sx, sy)
+}
+
+/// Compute a world-space point on an orbital ring at `angle_rad`.
+pub fn constellation_ring_pos(ring: ConstellationRing, angle_rad: f32) -> (f32, f32) {
+    let x = ring.center_x + std.f32.cos(angle_rad) * ring.radius
+    let y = ring.center_y + std.f32.sin(angle_rad) * ring.radius
+    (x, y)
+}
+
+/// Find the matching ring within the rendered ring cap.
+priv fn find_ring(rings: [ConstellationRing], ring_id: u64) -> Option<ConstellationRing> {
+    let limit = std.num.min(rings.len(), CONSTELLATION_MAX_RINGS)
+    for i in 0..limit {
+        if rings[i].id == ring_id { return .Some(rings[i]) }
+    }
+    .None
+}
+
+/// Resolve a host node's projected screen coordinate, returning `.None` if orphaned.
+pub fn constellation_node_screen(
+    node: ConstellationNode, rings: [ConstellationRing], cam: ConstellationCamera,
+) -> Option<ui.canvas.Pt> {
+    let ring = find_ring(rings, node.ring_id)?
+    let (wx, wy) = constellation_ring_pos(ring, node.angle_rad)
+    .Some(constellation_project(wx, wy, cam))
+}
+
+/// Compute a perpendicular quadratic Bezier control point for a flow conduit.
+pub fn constellation_conduit_ctrl(a: ui.canvas.Pt, b: ui.canvas.Pt, arch: f32) -> ui.canvas.Pt {
+    let mid = ui.canvas.Pt.mid(a, b)
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len <= 0.001 { return mid }
+    let nx = -dy / len
+    let ny = dx / len
+    ui.canvas.Pt.new(mid.x + nx * arch, mid.y + ny * arch)
+}
+
+/// Compute scaled node radius bounded to crisp tactical proportions.
+pub fn constellation_node_radius(node: ConstellationNode, zoom: f32) -> f32 {
+    let safe_zoom = std.f32.clamp(zoom, 0.4, 2.5)
+    let weight = std.f32.sqrt(std.num.max(1, node.packet_count).to_f32())
+    std.f32.clamp((node.radius + weight * 0.45) * safe_zoom, 3.0, 18.0)
+}
+
+/// Hit-test rendered host nodes, strictly capped at `CONSTELLATION_MAX_HOSTS`.
+pub fn hit_test_constellation_node(
+    nodes: [ConstellationNode], rings: [ConstellationRing],
+    cam: ConstellationCamera, cursor: ui.canvas.Pt,
+) -> Option<u64> {
+    let limit = std.num.min(nodes.len(), CONSTELLATION_MAX_HOSTS)
+    let best_id: Option<u64> = .None
+    let best_dist: f32 = 1.0e9
+    for i in 0..limit {
+        let node = nodes[i]
+        let .Some(pos) = constellation_node_screen(node, rings, cam) else { continue }
+        let threshold = constellation_node_radius(node, cam.zoom) + CONSTELLATION_HIT_PAD
+        let d = ui.canvas.Pt.dist(pos, cursor)
+        if d <= threshold && d < best_dist {
+            best_dist = d
+            best_id = .Some(node.id)
+        }
+    }
+    best_id
+}
+
+/// Paint subtle radial background and ASN orbital rings.
+pub fn paint_constellation_rings(
+    mut ctx: ui.canvas.Ctx, rings: [ConstellationRing],
+    cam: ConstellationCamera, mode: VizColorMode, gp: GpuPalette, hc: bool,
+) {
+    let bg = if hc { hc_void() } else { gp.clear_bg }
+    viz_paint_rect(mut ctx, 0.0, 0.0, cam.width, cam.height, bds_ink(bg))
+    let center = constellation_project(0.0, 0.0, cam)
+    let guide_st = ui.canvas.StrokeStyle {
+        width: 0.75,
+        ink: bds_ink(bds_with_alpha(if hc { hc_border() } else { bds_ironbark_border() }, 0.35)),
+    }
+    ctx.arc(center, std.f32.min(cam.width, cam.height) * 0.42, 0.0, std.f32.TAU, guide_st)
+    let limit = std.num.min(rings.len(), CONSTELLATION_MAX_RINGS)
+    for i in 0..limit {
+        let ring = rings[i]
+        let rc = constellation_project(ring.center_x, ring.center_y, cam)
+        let rr = std.f32.max(6.0, ring.radius * std.f32.max(0.05, cam.zoom))
+        let col = if mode == .Posture { viz_posture_color(ring.posture, gp) } else { gp.grid_line }
+        let st = ui.canvas.StrokeStyle {
+            width: if ring.has_anomaly { 1.8 } else { 1.1 },
+            ink: bds_ink(bds_with_alpha(col, if hc { 0.9 } else { 0.45 })),
+            caps: if ring.has_anomaly { ui.CAP_DASH } else { ui.CAP_ROUND },
+            dash_period: if ring.has_anomaly { 8.0 } else { 0.0 },
+            dash_duty: 0.55,
+        }
+        ctx.arc(rc, rr, 0.0, std.f32.TAU, st)
+    }
+}
+
+/// Paint curved quadratic Bezier conduits and travelling GPU signal pulses.
+pub fn paint_constellation_conduits(
+    mut ctx: ui.canvas.Ctx, conduits: [ConstellationConduit],
+    nodes: [ConstellationNode], rings: [ConstellationRing],
+    cam: ConstellationCamera, mode: VizColorMode, gp: GpuPalette, reduced_motion: bool,
+) {
+    let node_limit = std.num.min(nodes.len(), CONSTELLATION_MAX_HOSTS)
+    let limit = std.num.min(conduits.len(), CONSTELLATION_MAX_CONDUITS)
+    for i in 0..limit {
+        let c = conduits[i]
+        if c.src_idx >= node_limit || c.dst_idx >= node_limit { continue }
+        let .Some(p0) = constellation_node_screen(nodes[c.src_idx], rings, cam) else { continue }
+        let .Some(p1) = constellation_node_screen(nodes[c.dst_idx], rings, cam) else { continue }
+        let arch = if (i % 2) == 0 { 22.0 } else { -22.0 }
+        let ctrl = constellation_conduit_ctrl(p0, p1, arch)
+        let col = viz_point_color(c.posture, c.proto, mode, gp)
+        let base_st = ui.canvas.StrokeStyle {
+            width: if c.has_anomaly { 2.0 } else { 1.2 },
+            ink: bds_ink(bds_with_alpha(col, if c.has_anomaly { 0.85 } else { 0.48 })),
+            caps: ui.CAP_ROUND,
+        }
+        ctx.quad_bezier(p0, ctrl, p1, base_st)
+        if !reduced_motion {
+            let pulse_st = ui.canvas.StrokeStyle {
+                width: 2.4,
+                ink: bds_ink(bds_with_alpha(col, 0.92)),
+                caps: ui.CAP_ROUND,
+                drift: ui.canvas.Drift.Slide { period_ns: if c.has_anomaly { 1_300_000_000u64 } else { 2_400_000_000u64 } },
+            }
+            ctx.pulse(p0, ctrl, p1, 0.0, 0.18, 12.0, pulse_st)
+        }
+    }
+}
+
+/// Paint host endpoint discs and anomaly halo rings.
+pub fn paint_constellation_nodes(
+    mut ctx: ui.canvas.Ctx, nodes: [ConstellationNode], rings: [ConstellationRing],
+    cam: ConstellationCamera, mode: VizColorMode, gp: GpuPalette,
+    selected_id: Option<u64>, reduced_motion: bool,
+) {
+    let limit = std.num.min(nodes.len(), CONSTELLATION_MAX_HOSTS)
+    for i in 0..limit {
+        let node = nodes[i]
+        let .Some(pos) = constellation_node_screen(node, rings, cam) else { continue }
+        let r = constellation_node_radius(node, cam.zoom)
+        let col = viz_point_color(node.posture, node.proto, mode, gp)
+        viz_paint_disc(mut ctx, pos, r, bds_ink(col))
+        if node.has_anomaly || selected_id == .Some(node.id) {
+            let is_sel = selected_id == .Some(node.id)
+            let drift = if !reduced_motion && node.has_anomaly {
+                ui.canvas.Drift.Breathe { period_ns: 1_600_000_000u64, low: 0.35 }
+            } else {
+                ui.canvas.Drift.Still
+            }
+            let halo_st = ui.canvas.StrokeStyle {
+                width: if is_sel { 2.0 } else { 1.4 },
+                ink: bds_ink(if is_sel { gp.selection } else { gp.anomaly }),
+                drift,
+            }
+            ctx.arc(pos, r + 4.5, 0.0, std.f32.TAU, halo_st)
+        }
+    }
+}
+
+/// Paint the full constellation frame using BDS `CockpitPrefs`.
+pub fn paint_constellation_scene(
+    mut ctx: ui.canvas.Ctx, rings: [ConstellationRing], nodes: [ConstellationNode],
+    conduits: [ConstellationConduit], cam: ConstellationCamera,
+    mode: VizColorMode, prefs: CockpitPrefs, selected_id: Option<u64>,
+) {
+    let gp = gpu_palette(prefs)
+    paint_constellation_rings(mut ctx, rings, cam, mode, gp, prefs.high_contrast)
+    paint_constellation_conduits(mut ctx, conduits, nodes, rings, cam, mode, gp, prefs.reduced_motion)
+    paint_constellation_nodes(mut ctx, nodes, rings, cam, mode, gp, selected_id, prefs.reduced_motion)
+}
+
+/// Emit the retained-mode BDS-framed GPU constellation topology widget.
+pub fn constellation_view<Msg>(
+    mut v: ui.View<Msg>, slot: str, rings: [ConstellationRing],
+    nodes: [ConstellationNode], conduits: [ConstellationConduit],
+    cam: ConstellationCamera, mode: VizColorMode, prefs: CockpitPrefs, selected_id: Option<u64>,
+) {
+    let gp = gpu_palette(prefs)
+    let border_col = if prefs.high_contrast { hc_border() } else { bds_ironbark_border() }
+    let frame = ui.Style {
+        bg: .Some(bds_ink(gp.clear_bg)),
+        border: .Some(bds_ink(border_col)),
+        border_w: 1.0,
+        radius: 8.0,
+    }
+    let host_count = std.num.min(nodes.len(), CONSTELLATION_MAX_HOSTS)
+    let ring_count = std.num.min(rings.len(), CONSTELLATION_MAX_RINGS)
+    v.stack(slot, ui.Box { w: .Fixed(cam.width), h: .Fixed(cam.height), style: v.style(frame) }) { mut v =>
+        v.canvas_static("constellation-canvas", ui.Size { w: cam.width, h: cam.height }) { mut ctx =>
+            paint_constellation_scene(mut ctx, rings, nodes, conduits, cam, mode, prefs, selected_id)
+        }
+    }
+    v.describe(ui.READ_ONLY, "BDS Constellation (${ring_count} rings, ${host_count} hosts)")
+}

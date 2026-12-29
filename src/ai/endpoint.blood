@@ -1,0 +1,401 @@
+namespace wireglass.ai
+
+/// Canonical OpenAI-compatible chat completions endpoint suffix.
+pub const CHAT_COMPLETIONS_PATH: str = "/v1/chat/completions"
+
+/// Default loopback base URL for Ollama.
+pub const DEFAULT_OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
+
+/// Default loopback base URL for LM Studio.
+pub const DEFAULT_LMSTUDIO_BASE_URL: str = "http://127.0.0.1:1234"
+
+/// Default loopback base URL for vLLM.
+pub const DEFAULT_VLLM_BASE_URL: str = "http://127.0.0.1:8000"
+
+/// Maximum accepted URL length in bytes.
+pub const MAX_URL_LEN: u64 = 512
+
+/// URL scheme allowed for OpenAI-compatible endpoints.
+@derive(Copy, Eq, Show)
+pub enum EndpointScheme {
+    Http
+    Https
+}
+
+/// Security classification of a normalised destination host.
+@derive(Copy, Eq, Show)
+pub enum HostClass {
+    Loopback
+    PrivateLan
+    Cgnat
+    LinkLocal
+    Metadata
+    Unspecified
+    Multicast
+    Broadcast
+    Reserved
+    PublicDomain
+}
+
+/// Errors produced during strict URL parsing and SSRF endpoint fencing.
+@derive(Copy, Eq, Show)
+pub enum EndpointError {
+    EmptyUrl
+    UrlTooLong
+    ControlChars
+    HasBackslash
+    HasWhitespace
+    HasFragment
+    HasQuery
+    HasUserinfo
+    InvalidScheme
+    MissingHost
+    EmptyLabel
+    InvalidHost
+    InvalidPort
+    NonCanonicalIp
+    BlockedMetadata
+    BlockedLinkLocal
+    BlockedMulticast
+    BlockedUnspecified
+    BlockedBroadcast
+    BlockedReserved
+    RemoteDisabled
+    InsecureRemoteDisabled
+    InsecureAuthRejected
+    InvalidPath
+}
+
+/// Validated, normalised endpoint components.
+@derive(Eq, Show)
+pub struct ParsedEndpoint {
+    pub scheme: EndpointScheme
+    pub host: str
+    pub port: u16
+    pub base_path: str
+    pub host_class: HostClass
+}
+
+/// Caller opt-in flags governing non-loopback endpoint access.
+@derive(Copy, Eq, Show)
+pub struct EndpointPolicy {
+    pub allow_remote: bool
+    pub allow_insecure_remote: bool
+}
+
+/// Default loopback-only privacy policy.
+pub fn EndpointPolicy.loopback_only() -> EndpointPolicy { EndpointPolicy { allow_remote: false, allow_insecure_remote: false } }
+
+/// Opt-in policy allowing remote HTTPS endpoints only.
+pub fn EndpointPolicy.remote_https() -> EndpointPolicy { EndpointPolicy { allow_remote: true, allow_insecure_remote: false } }
+
+/// Opt-in policy allowing remote plain HTTP endpoints (never permitted with credentials).
+pub fn EndpointPolicy.remote_insecure() -> EndpointPolicy { EndpointPolicy { allow_remote: true, allow_insecure_remote: true } }
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= 0x30 && b <= 0x39 }
+priv fn is_ascii_hex(b: u8) -> bool { is_ascii_digit(b) || (b >= 0x61 && b <= 0x66) || (b >= 0x41 && b <= 0x46) }
+priv fn is_ascii_alnum(b: u8) -> bool { is_ascii_digit(b) || (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A) }
+priv fn is_space_or_ctl(b: u8) -> bool { b <= 0x20 || b == 0x7F }
+
+priv fn scan_url_chars(raw: str) fails { EndpointError } {
+    if raw.len() == 0 { fail .EmptyUrl }
+    if raw.len() > MAX_URL_LEN { fail .UrlTooLong }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20 || b == 0x7F { fail .ControlChars }
+        if b == 0x20 { fail .HasWhitespace }
+        if b == 0x5C { fail .HasBackslash }
+        if b == 0x23 { fail .HasFragment }
+        if b == 0x3F { fail .HasQuery }
+    }
+}
+
+priv fn split_scheme(raw: str) -> (EndpointScheme, str) fails { EndpointError } {
+    let sep = raw.find("://") catch { NotFound => fail .InvalidScheme }
+    let s = wireglass.filter.to_lower_ascii(raw[0..sep].clone())
+    let scheme = if s == "http" { EndpointScheme.Http } else if s == "https" { EndpointScheme.Https } else { fail .InvalidScheme }
+    (scheme, raw[(sep + 3)..raw.len()].clone())
+}
+
+priv fn parse_port_str(port_str: str) -> u16 fails { EndpointError } {
+    if port_str.len() == 0 || port_str.len() > 5 { fail .InvalidPort }
+    for i in 0..port_str.len() {
+        if !is_ascii_digit(port_str.byte(i)) { fail .InvalidPort }
+    }
+    let n = std.num.parse_u64(port_str) catch { std.Malformed | std.Overflow => fail .InvalidPort }
+    if n == 0 || n > 65_535 { fail .InvalidPort }
+    n.to_u16()
+}
+
+priv fn split_authority_and_path(rest: str) -> (str, str) {
+    let slash_pos = rest.find("/") catch { NotFound => return (rest.clone(), "") }
+    (rest[0..slash_pos].clone(), rest[slash_pos..rest.len()].clone())
+}
+
+priv fn parse_authority(authority: str, default_port: u16) -> (str, u16) fails { EndpointError } {
+    if authority.len() == 0 { fail .MissingHost }
+    if authority.contains("@") { fail .HasUserinfo }
+    if authority.starts_with("[") {
+        let close = authority.find("]") catch { NotFound => fail .InvalidHost }
+        let host = authority[1..close].clone()
+        if host.len() == 0 { fail .MissingHost }
+        let tail = authority[(close + 1)..authority.len()].clone()
+        if tail.len() == 0 { return (host, default_port) }
+        if !tail.starts_with(":") { fail .InvalidHost }
+        return (host, parse_port_str(tail[1..tail.len()].clone())?)
+    }
+    let colon = authority.find(":") catch { NotFound => return (authority.clone(), default_port) }
+    let host = authority[0..colon].clone()
+    if host.len() == 0 { fail .MissingHost }
+    let port_part = authority[(colon + 1)..authority.len()].clone()
+    if port_part.contains(":") { fail .InvalidHost }
+    (host, parse_port_str(port_part)?)
+}
+
+priv fn parse_canonical_ipv4(host: str) -> Option<(u8, u8, u8, u8)> {
+    let parts = host.split(".")
+    if parts.len() != 4 { return .None }
+    let octets: Vec<u8> = []
+    for p in parts {
+        if p.len() == 0 || p.len() > 3 { return .None }
+        if p.len() > 1 && p.byte(0) == 0x30 { return .None }
+        for i in 0..p.len() {
+            if !is_ascii_digit(p.byte(i)) { return .None }
+        }
+        let n = std.num.parse_u64(p) catch { std.Malformed | std.Overflow => return .None }
+        if n > 255 { return .None }
+        octets.push(n.to_u8())
+    }
+    .Some((octets[0], octets[1], octets[2], octets[3]))
+}
+
+priv fn is_numeric_like_label(label: str) -> bool {
+    if label.len() == 0 { return false }
+    if label.starts_with("0x") {
+        if label.len() == 2 { return false }
+        for i in 2..label.len() {
+            if !is_ascii_hex(label.byte(i)) { return false }
+        }
+        return true
+    }
+    for i in 0..label.len() {
+        if !is_ascii_digit(label.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_all_numeric_labels(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() == 0 { return false }
+    for p in parts { if !is_numeric_like_label(p) { return false } }
+    true
+}
+
+priv fn classify_ipv4_octets(a: u8, b: u8, c: u8, d: u8) -> HostClass {
+    if a == 169 && b == 254 && ((c == 169 && d == 254) || (c == 170 && d == 2)) { return .Metadata }
+    if a == 169 && b == 254 { return .LinkLocal }
+    if a == 0 { return .Unspecified }
+    if a == 127 { return .Loopback }
+    if a >= 224 && a <= 239 { return .Multicast }
+    if a == 255 && b == 255 && c == 255 && d == 255 { return .Broadcast }
+    if a >= 240 { return .Reserved }
+    if a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) { return .PrivateLan }
+    if a == 100 && b >= 64 && b <= 127 { return .Cgnat }
+    if a == 198 && (b == 18 || b == 19) { return .Reserved }
+    .PublicDomain
+}
+
+priv fn parse_hex_group(s: str) -> Option<u16> {
+    if s.len() == 0 || s.len() > 4 { return .None }
+    let val: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u32 = if b >= 0x30 && b <= 0x39 { (b - 0x30).to_u32() } else if b >= 0x61 && b <= 0x66 { (b - 0x61 + 10).to_u32() } else { return .None }
+        val = val * 16 + d
+    }
+    .Some(val.to_u16())
+}
+
+priv fn parse_ipv6_side(part: str, mut out: Vec<u16>) -> bool {
+    if part.len() == 0 { return true }
+    for seg in part.split(":") {
+        if seg.contains(".") { return false }
+        let .Some(g) = parse_hex_group(seg) else { return false }
+        out.push(g)
+    }
+    true
+}
+
+priv fn parse_ipv6_groups(host: str) -> [u16; 8] fails { EndpointError } {
+    if host.contains("%") { fail .InvalidHost }
+    // IPv4-mapped or dotted IPv6 literals (e.g. ::ffff:127.0.0.1) are refused.
+    if host.contains(".") { fail .NonCanonicalIp }
+    let dbl = host.find("::") catch { NotFound => host.len() }
+    let left: Vec<u16> = []
+    let right: Vec<u16> = []
+    if dbl == host.len() {
+        if !parse_ipv6_side(host, mut left) || left.len() != 8 { fail .InvalidHost }
+    } else {
+        let rpart = host[(dbl + 2)..host.len()].clone()
+        if rpart.contains("::") { fail .InvalidHost }
+        if !parse_ipv6_side(host[0..dbl].clone(), mut left) || !parse_ipv6_side(rpart, mut right) { fail .InvalidHost }
+        if left.len() + right.len() >= 8 { fail .InvalidHost }
+    }
+    let groups: [u16; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..left.len() { groups[i] = left[i] }
+    let rstart = 8 - right.len()
+    for i in 0..right.len() { groups[rstart + i] = right[i] }
+    groups
+}
+
+priv fn classify_ipv6(host: str) -> HostClass fails { EndpointError } {
+    let g = parse_ipv6_groups(host)?
+    let zero_prefix = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0
+    if zero_prefix && g[5] == 0 && g[6] == 0 && g[7] == 0 { return .Unspecified }
+    if zero_prefix && g[5] == 0 && g[6] == 0 && g[7] == 1 { return .Loopback }
+    // Refuse IPv4-mapped IPv6 (::ffff:0:0/96) to prevent SSRF filter bypasses.
+    if zero_prefix && g[5] == 0xFFFF { fail .NonCanonicalIp }
+    if g[0] == 0xFD00 && g[1] == 0x0EC2 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 0x0254 { return .Metadata }
+    if (g[0] & 0xFFC0) == 0xFE80 { return .LinkLocal }
+    if (g[0] & 0xFF00) == 0xFF00 { return .Multicast }
+    if (g[0] & 0xFE00) == 0xFC00 { return .PrivateLan }
+    if g[0] == 0x2001 && g[1] == 0x0DB8 { return .Reserved }
+    .PublicDomain
+}
+
+priv fn validate_dns_labels(host: str) fails { EndpointError } {
+    if host.len() == 0 || host.len() > 253 { fail .InvalidHost }
+    let labels = host.split(".")
+    for label in labels {
+        if label.len() == 0 { fail .EmptyLabel }
+        if label.len() > 63 { fail .InvalidHost }
+        if label.byte(0) == 0x2D || label.byte(label.len() - 1) == 0x2D { fail .InvalidHost }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !is_ascii_alnum(b) && b != 0x2D { fail .InvalidHost }
+        }
+    }
+}
+
+priv fn strip_single_trailing_dot(host: str) -> str {
+    if host.ends_with(".") { return host[0..(host.len() - 1)].clone() }
+    host.clone()
+}
+
+/// Normalises and classifies a host string, stripping at most one trailing dot
+/// and rejecting empty labels before IPv4/IMDS/SSRF classification.
+pub fn classify_host(raw_host: str) -> HostClass fails { EndpointError } {
+    if raw_host.len() == 0 { fail .MissingHost }
+    for i in 0..raw_host.len() {
+        if is_space_or_ctl(raw_host.byte(i)) { fail .InvalidHost }
+    }
+    let lower = wireglass.filter.to_lower_ascii(raw_host)
+    if lower.contains(":") {
+        if lower.ends_with(".") { fail .InvalidHost }
+        return classify_ipv6(lower)?
+    }
+    let host = strip_single_trailing_dot(lower)
+    if host.len() == 0 { fail .EmptyLabel }
+    if host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+        fail .EmptyLabel
+    }
+    if host == "localhost" { return .Loopback }
+    if host == "metadata.google.internal" || host == "metadata.goog" || host == "metadata" || host == "instance-data" {
+        return .Metadata
+    }
+    if host.ends_with(".local") { return .LinkLocal }
+    if parse_canonical_ipv4(host) is .Some(oct) {
+        return classify_ipv4_octets(oct.0, oct.1, oct.2, oct.3)
+    }
+    if is_all_numeric_labels(host) {
+        fail .NonCanonicalIp
+    }
+    validate_dns_labels(host)?
+    .PublicDomain
+}
+
+priv fn normalise_base_path(raw_path: str) -> str fails { EndpointError } {
+    if raw_path.len() == 0 || raw_path == "/" { return "" }
+    if raw_path.contains("//") || raw_path.contains("/../") || raw_path.ends_with("/..") {
+        fail .InvalidPath
+    }
+    let lower = wireglass.filter.to_lower_ascii(raw_path)
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        fail .InvalidPath
+    }
+    let end = raw_path.len()
+    while end > 0 && raw_path.byte(end - 1) == 0x2F {
+        end -= 1
+    }
+    raw_path[0..end].clone()
+}
+
+/// Strictly parses an HTTP(S) base URL and classifies its destination host.
+pub fn parse_base_url(raw: str) -> ParsedEndpoint fails { EndpointError } {
+    scan_url_chars(raw)?
+    let (scheme, rest) = split_scheme(raw)?
+    let default_port: u16 = if scheme == .Https { 443 } else { 80 }
+    let (authority, raw_path) = split_authority_and_path(rest)
+    let (raw_host, port) = parse_authority(authority, default_port)?
+    let host_class = classify_host(raw_host)?
+    let lower = wireglass.filter.to_lower_ascii(raw_host)
+    let host = if lower.contains(":") { lower } else { strip_single_trailing_dot(lower) }
+    let base_path = normalise_base_path(raw_path)?
+    ParsedEndpoint { scheme, host, port, base_path, host_class }
+}
+
+/// Validates a base URL against SSRF blocks and caller remote-access opt-in policy.
+pub fn validate_endpoint(raw: str, policy: EndpointPolicy) -> ParsedEndpoint fails { EndpointError } {
+    let ep = parse_base_url(raw)?
+    match ep.host_class {
+        .Metadata => fail .BlockedMetadata,
+        .LinkLocal => fail .BlockedLinkLocal,
+        .Multicast => fail .BlockedMulticast,
+        .Unspecified => fail .BlockedUnspecified,
+        .Broadcast => fail .BlockedBroadcast,
+        .Reserved => fail .BlockedReserved,
+        .Loopback => return ep,
+        .PrivateLan | .Cgnat | .PublicDomain => {
+            if !policy.allow_remote { fail .RemoteDisabled }
+            if ep.scheme == .Http && !policy.allow_insecure_remote {
+                fail .InsecureRemoteDisabled
+            }
+            return ep
+        }
+    }
+}
+
+/// Validates a base URL when an authorisation credential may be attached.
+/// Refuses non-loopback plain `http://` endpoints whenever `has_auth` is true,
+/// even if both `allow_remote` and `allow_insecure_remote` are enabled.
+pub fn validate_endpoint_for_auth(raw: str, policy: EndpointPolicy, has_auth: bool) -> ParsedEndpoint fails { EndpointError } {
+    let ep = validate_endpoint(raw, policy)?
+    if has_auth && ep.host_class != .Loopback && ep.scheme == .Http {
+        fail .InsecureAuthRejected
+    }
+    ep
+}
+
+/// Formats the final `/v1/chat/completions` URL for a validated endpoint.
+pub fn endpoint_chat_url(ep: ParsedEndpoint) -> str {
+    let out: str = if ep.scheme == .Https { "https://" } else { "http://" }
+    if ep.host.contains(":") {
+        out.push("[")
+        out.push(ep.host)
+        out.push("]")
+    } else {
+        out.push(ep.host)
+    }
+    out.push(":")
+    std.text.push_u64(mut out, ep.port.to_u64())
+    if ep.base_path.ends_with("/v1/chat/completions") {
+        out.push(ep.base_path)
+    } else if ep.base_path.ends_with("/v1") {
+        out.push(ep.base_path)
+        out.push("/chat/completions")
+    } else {
+        out.push(ep.base_path)
+        out.push(CHAT_COMPLETIONS_PATH)
+    }
+    out
+}

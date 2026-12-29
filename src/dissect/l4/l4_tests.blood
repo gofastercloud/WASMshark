@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.l4
+namespace wireglass.dissect.l4
 
 test "parse_tcp valid 20-byte header and all flags" {
     let buf = std.bytes.Bytes.new()
@@ -173,6 +173,25 @@ test "parse_tcp malformed and zero-length options do not loop" {
         return
     }
     assert e_trunc == .Truncated { needed: 8, available: 2 }
+
+    // Wrong lengths for known TCP options (MSS!=4, WScale!=3, SACK-Permitted!=2, Timestamps!=10)
+    let cases: [u8; 8] = [2, 3, 3, 4, 4, 3, 8, 8]
+    for i in 0..4 {
+        let kind = cases[i * 2]
+        let opt_len = cases[i * 2 + 1]
+        let pkt = std.bytes.Bytes.new()
+        for _ in 0..12 { pkt.push_byte(0) }
+        pkt.push_byte(0x70) // data_offset = 7 (28 bytes = 8 bytes options)
+        for _ in 0..7 { pkt.push_byte(0) }
+        pkt.push_byte(kind)
+        pkt.push_byte(opt_len)
+        for _ in 0..(8 - 2) { pkt.push_byte(0) }
+        let .Err(e_bad) = try { parse_tcp(pkt.view_of())? } else {
+            assert false
+            return
+        }
+        assert e_bad == .InvalidOptionLength { kind, len: opt_len }
+    }
 }
 
 test "parse_udp valid, padded, truncated, and invalid length" {

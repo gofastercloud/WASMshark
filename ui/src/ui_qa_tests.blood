@@ -1,0 +1,65 @@
+/// Concise UI QA tests asserting WCAG AA text contrast and AI drawer viewport geometry.
+/// Zero wall-clock sleeps; zero `pub` items.
+namespace wireglass.ui
+
+priv fn qa_step(mut scene: ui.Scene<WireglassMsg>, app: WireglassApp, mut shell: ui.FakeShell) {
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline(app, mut shell, text)
+}
+
+priv fn qa_contrast_failures(scene: ui.Scene<WireglassMsg>) -> Vec<ui.LayoutFinding> {
+    let out: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(scene, ui.ContrastConfig { theme: .Dark, min_text: 4.5, min_ui: 3.0 }, mut out)
+    move out
+}
+
+test "ai drawer receives full viewport height inside root stack" {
+    let scene = ui.Scene.open<WireglassMsg>(512, 1280.0, 800.0)
+    let app = WireglassApp.with_sample_capture()
+    app.ai_drawer.toggle_open()
+    let shell = ui.FakeShell {}
+    qa_step(mut scene, app, mut shell)
+
+    let drawer_id = ui.key("root").child("ai-drawer")
+    let panel_id = drawer_id.child("anchor").child("panel")
+    let .Some(drawer_rect) = scene.rect_of(drawer_id) else {
+        assert(false)
+        return
+    }
+    let .Some(panel_rect) = scene.rect_of(panel_id) else {
+        assert(false)
+        return
+    }
+    assert(drawer_rect.h > 0.0)
+    assert(drawer_rect.h == 800.0)
+    assert(panel_rect.h == 800.0)
+    assert(panel_rect.w == AI_DRAWER_WIDTH_PT)
+}
+
+test "overview, packets, and ai drawer meet WCAG AA 4.5 text contrast" {
+    let scene = ui.Scene.open<WireglassMsg>(512, 1280.0, 800.0)
+    let app = WireglassApp.with_sample_capture()
+    let shell = ui.FakeShell {}
+    qa_step(mut scene, app, mut shell)
+    let overview_findings = qa_contrast_failures(scene)
+    assert(overview_findings.len() == 0)
+
+    app.active_tab = .Packets
+    qa_step(mut scene, app, mut shell)
+    let packet_findings = qa_contrast_failures(scene)
+    assert(packet_findings.len() == 0)
+
+    app.active_tab = .Overview
+    app.ai_drawer.toggle_open()
+    app.ai_drawer.toggle_opt_in()
+    app.ai_drawer.query_field.set("Posture check")
+    assert(app.ai_drawer.submit_query(app.selected_row(), app.stats()))
+    qa_step(mut scene, app, mut shell)
+    let drawer_findings = qa_contrast_failures(scene)
+    assert(drawer_findings.len() == 0)
+
+    app.prefs.high_contrast = true
+    qa_step(mut scene, app, mut shell)
+    let hc_findings = qa_contrast_failures(scene)
+    assert(hc_findings.len() == 0)
+}

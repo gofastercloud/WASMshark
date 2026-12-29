@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.l2l3
+namespace wireglass.dissect.l2l3
 
 /// PCAP/PCAPNG link-layer header type constants.
 pub const LINKTYPE_NULL: u32 = 0
@@ -71,7 +71,7 @@ pub struct LinkFrame {
     pub payload: [u8],
 }
 
-priv fn from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> LinkError {
+priv fn from_cursor_err(err: wireglass.dissect.cursor.CursorError) -> LinkError {
     match err {
         .Truncated { needed, available } => .Truncated { needed, available },
         .Overflow => .MalformedHeader,
@@ -80,7 +80,7 @@ priv fn from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> LinkError 
     }
 }
 
-priv fn read_mac(mut r: wasmshark.dissect.cursor.ByteReader) -> MacAddr fails { LinkError } {
+priv fn read_mac(mut r: wireglass.dissect.cursor.ByteReader) -> MacAddr fails { LinkError } {
     let b0 = r.read_u8() catch { e => fail from_cursor_err(e) }
     let b1 = r.read_u8() catch { e => fail from_cursor_err(e) }
     let b2 = r.read_u8() catch { e => fail from_cursor_err(e) }
@@ -105,7 +105,7 @@ priv struct VlanPeelResult {
 }
 
 priv fn peel_vlan_tags(
-    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
     initial_ethertype: u16,
 ) -> VlanPeelResult fails { LinkError } {
     let ethertype: u16 = initial_ethertype
@@ -143,7 +143,7 @@ priv fn peel_vlan_tags(
 
 /// Dissects an Ethernet II frame (including up to `MAX_VLAN_TAGS` 802.1Q/802.1ad tags).
 pub fn parse_ethernet(data: [u8]) -> LinkFrame fails { LinkError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let dst = read_mac(mut r)?
     let src = read_mac(mut r)?
     let initial_et = r.read_u16_be() catch { e => fail from_cursor_err(e) }
@@ -168,7 +168,7 @@ pub fn parse_ethernet(data: [u8]) -> LinkFrame fails { LinkError } {
 
 /// Dissects a Linux SLL (cooked capture v1, 16-byte header) frame.
 pub fn parse_linux_sll(data: [u8]) -> LinkFrame fails { LinkError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let pkt_type = r.read_u16_be() catch { e => fail from_cursor_err(e) }
     let arphrd_type = r.read_u16_be() catch { e => fail from_cursor_err(e) }
     let addr_len = r.read_u16_be() catch { e => fail from_cursor_err(e) }
@@ -209,10 +209,7 @@ priv fn decode_loopback_family(raw_be: u32, allow_le: bool) -> u32 fails { LinkE
         return raw_be
     }
     if allow_le {
-        let raw_le = ((raw_be & 0x000000FF) << 24) |
-            ((raw_be & 0x0000FF00) << 8) |
-            ((raw_be & 0x00FF0000) >> 8) |
-            ((raw_be & 0xFF000000) >> 24)
+        let raw_le = std.u32.swap_bytes(raw_be)
         if raw_le == 2 || raw_le == 24 || raw_le == 28 || raw_le == 30 {
             return raw_le
         }
@@ -222,7 +219,7 @@ priv fn decode_loopback_family(raw_be: u32, allow_le: bool) -> u32 fails { LinkE
 
 /// Dissects a BSD Loopback (`LINKTYPE_NULL` = 0 or `LINKTYPE_LOOP` = 108) frame.
 pub fn parse_loopback(data: [u8], network_byte_order: bool) -> LinkFrame fails { LinkError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let raw_be = r.read_u32_be() catch { e => fail from_cursor_err(e) }
     let family = decode_loopback_family(raw_be, !network_byte_order)?
     let ethertype: u16 = if family == 2 {

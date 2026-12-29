@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// Post-Quantum KEM named-group wire codepoints (IANA TLS Supported Groups).
 pub const KEM_ML_KEM_512: u16 = 0x0200

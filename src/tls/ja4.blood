@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// Transport protocol indicator for JA4/JA4S fingerprinting.
 @derive(Copy, Eq, Show, std.Json)
@@ -105,24 +105,9 @@ priv fn format_two_digit_capped(count: u64) -> str {
     ascii_bytes_to_str(b, "00")
 }
 
-priv fn hex_nibble(n: u8) -> u8 {
-    if n < 10 {
-        n + 48
-    } else {
-        (n - 10) + 97
-    }
-}
-
-priv fn push_u16_hex_lower(mut b: std.bytes.Bytes, val: u16) {
-    b.push_byte(hex_nibble(((val >> 12) & 0x0F).to_u8()))
-    b.push_byte(hex_nibble(((val >> 8) & 0x0F).to_u8()))
-    b.push_byte(hex_nibble(((val >> 4) & 0x0F).to_u8()))
-    b.push_byte(hex_nibble((val & 0x0F).to_u8()))
-}
-
 priv fn format_u16_hex4(val: u16) -> str {
     let b = std.bytes.Bytes.with_capacity(4)
-    push_u16_hex_lower(mut b, val)
+    b.push_hex(val.to_u64(), 4, .Lower)
     ascii_bytes_to_str(b, "0000")
 }
 
@@ -142,13 +127,7 @@ priv fn sha256_prefix12(input: str) -> str {
         return "000000000000"
     }
     let digest = std.crypto.sha256(std.bytes.of_str(input))
-    let b = std.bytes.Bytes.with_capacity(12)
-    for i in 0..6 {
-        let byte = digest[i]
-        b.push_byte(hex_nibble((byte >> 4) & 0x0F))
-        b.push_byte(hex_nibble(byte & 0x0F))
-    }
-    ascii_bytes_to_str(b, "000000000000")
+    std.enc.hex_str(digest[0..6])
 }
 
 priv fn is_ascii_alnum(byte: u8) -> bool {
@@ -179,12 +158,12 @@ priv fn format_alpn_pair(alpn_list: [str]) -> str {
     if is_ascii_alnum(c0) {
         b.push_byte(c0)
     } else {
-        b.push_byte(hex_nibble((c0 >> 4) & 0x0F))
+        b.push_byte(std.enc.hex_digit_lower(((c0 >> 4) & 0x0F).to_u64()))
     }
     if is_ascii_alnum(c1) {
         b.push_byte(c1)
     } else {
-        b.push_byte(hex_nibble(c1 & 0x0F))
+        b.push_byte(std.enc.hex_digit_lower((c1 & 0x0F).to_u64()))
     }
     ascii_bytes_to_str(b, "00")
 }

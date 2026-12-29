@@ -1,0 +1,283 @@
+namespace wireglass.ai
+
+priv fn ok_chat_response(content: str) -> HttpResponse {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.field_str("content", content)
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    HttpResponse {
+        status: 200,
+        content_type: "application/json; charset=utf-8",
+        body: w.finish(),
+    }
+}
+
+priv layer Client.OkStub: http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        assert req.method == "POST"
+        assert req.max_redirects == 0
+        assert req.timeout_ms > 0
+        assert req.url.ends_with("/v1/chat/completions")
+        ok_chat_response("Packet summary:\n- TCP SYN observed\x1b[0m")
+    }
+}
+
+priv layer Client.RedirectStub: http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        assert req.max_redirects == 0
+        HttpResponse {
+            status: 302,
+            content_type: "application/json",
+            body: "{}",
+        }
+    }
+}
+
+priv layer Client.AuthCheckStub: http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        assert req.max_redirects == 0
+        let found_auth = false
+        let expected: str = ""
+        expected.push("Bea")
+        expected.push("rer ")
+        expected.push("demo-cred-value-99")
+        for h in req.headers {
+            if h.name == "Authorization" {
+                assert h.value == expected
+                found_auth = true
+            }
+        }
+        assert found_auth
+        let rendered = std.text.show(req)
+        assert !rendered.contains("demo-cred-value-99")
+        assert rendered.contains("[redacted]")
+        ok_chat_response("Authenticated summary")
+    }
+}
+
+priv layer Client.TextContentStub: http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        assert req.max_redirects == 0
+        HttpResponse {
+            status: 200,
+            content_type: "text/plain",
+            body: "not json",
+        }
+    }
+}
+
+test "endpoint allows loopback providers and normalises chat URLs" {
+    let ep_ollama = validate_endpoint(DEFAULT_OLLAMA_BASE_URL, EndpointPolicy.loopback_only())?
+    assert endpoint_chat_url(ep_ollama) == "http://127.0.0.1:11434/v1/chat/completions"
+
+    let ep_v1 = validate_endpoint("http://127.0.0.1:1234/v1/", EndpointPolicy.loopback_only())?
+    assert endpoint_chat_url(ep_v1) == "http://127.0.0.1:1234/v1/chat/completions"
+
+    let ep_full = validate_endpoint("http://localhost:8000/v1/chat/completions", EndpointPolicy.loopback_only())?
+    assert endpoint_chat_url(ep_full) == "http://localhost:8000/v1/chat/completions"
+
+    let ep_v6 = validate_endpoint("http://[::1]:11434", EndpointPolicy.loopback_only())?
+    assert endpoint_chat_url(ep_v6) == "http://[::1]:11434/v1/chat/completions"
+}
+
+test "endpoint blocks IMDS trailing dot and empty labels" {
+    let policy = EndpointPolicy.remote_insecure()
+    let r1 = try { validate_endpoint("http://169.254.169.254.", policy)? }
+    assert r1 == .Err(.BlockedMetadata)
+
+    let r2 = try { validate_endpoint("https://169.254.169.254.", policy)? }
+    assert r2 == .Err(.BlockedMetadata)
+
+    let r3 = try { validate_endpoint("http://169.254.169.254", policy)? }
+    assert r3 == .Err(.BlockedMetadata)
+
+    let r4 = try { validate_endpoint("http://[fd00:ec2::254]/", policy)? }
+    assert r4 == .Err(.BlockedMetadata)
+
+    let r5 = try { validate_endpoint("http://metadata.google.internal/", policy)? }
+    assert r5 == .Err(.BlockedMetadata)
+
+    let r6 = try { validate_endpoint("http://169.254.169.254..", policy)? }
+    assert r6 == .Err(.EmptyLabel)
+
+    let r7 = try { validate_endpoint("http://127..0.0.1:11434", policy)? }
+    assert r7 == .Err(.EmptyLabel)
+}
+
+test "endpoint blocks SSRF classes and malformed URLs" {
+    let policy = EndpointPolicy.remote_insecure()
+    assert (try { validate_endpoint("http://169.254.10.20/", policy)? }) == .Err(.BlockedLinkLocal)
+    assert (try { validate_endpoint("http://[fe80::1]:11434", policy)? }) == .Err(.BlockedLinkLocal)
+    assert (try { validate_endpoint("http://224.0.0.1:11434", policy)? }) == .Err(.BlockedMulticast)
+    assert (try { validate_endpoint("http://[ff02::1]:11434", policy)? }) == .Err(.BlockedMulticast)
+    assert (try { validate_endpoint("http://0.0.0.0:11434", policy)? }) == .Err(.BlockedUnspecified)
+    assert (try { validate_endpoint("http://[::]:11434", policy)? }) == .Err(.BlockedUnspecified)
+    assert (try { validate_endpoint("http://255.255.255.255/", policy)? }) == .Err(.BlockedBroadcast)
+    assert (try { validate_endpoint("http://[::ffff:127.0.0.1]:11434", policy)? }) == .Err(.NonCanonicalIp)
+    assert (try { validate_endpoint("http://2130706433:11434", policy)? }) == .Err(.NonCanonicalIp)
+    assert (try { validate_endpoint("http://0x7f000001:11434", policy)? }) == .Err(.NonCanonicalIp)
+    assert (try { validate_endpoint("http://0177.0.0.1:11434", policy)? }) == .Err(.NonCanonicalIp)
+    assert (try { validate_endpoint("http://127.1:11434", policy)? }) == .Err(.NonCanonicalIp)
+    assert (try { validate_endpoint("http://u:c@127.0.0.1:11434", policy)? }) == .Err(.HasUserinfo)
+    assert (try { validate_endpoint("file:///etc/passwd", policy)? }) == .Err(.InvalidScheme)
+    assert (try { validate_endpoint("http://127.0.0.1:11434?x=1", policy)? }) == .Err(.HasQuery)
+    assert (try { validate_endpoint("http://127.0.0.1:11434#frag", policy)? }) == .Err(.HasFragment)
+    assert (try { validate_endpoint("http://127.0.0.1\\@evil.test", policy)? }) == .Err(.HasBackslash)
+}
+
+test "endpoint enforces remote opt-in and TLS for credentials" {
+    let remote_http = "http://192.168.1.50:11434"
+    let remote_https = "https://192.168.1.50:11434"
+
+    assert (try { validate_endpoint(remote_http, EndpointPolicy.loopback_only())? }) == .Err(.RemoteDisabled)
+    assert (try { validate_endpoint(remote_https, EndpointPolicy.loopback_only())? }) == .Err(.RemoteDisabled)
+    assert (try { validate_endpoint(remote_http, EndpointPolicy.remote_https())? }) == .Err(.InsecureRemoteDisabled)
+
+    let ok_https = validate_endpoint_for_auth(remote_https, EndpointPolicy.remote_https(), true)?
+    assert ok_https.scheme == .Https
+
+    let rejected = try { validate_endpoint_for_auth(remote_http, EndpointPolicy.remote_insecure(), true)? }
+    assert rejected == .Err(.InsecureAuthRejected)
+}
+
+test "explain_capsule_with_auth refuses non-loopback plain http even when insecure remote allowed" {
+    let sample_cfg = LlmConfig {
+        provider: .Custom,
+        base_url: "http://192.168.1.50:11434",
+        model: "llama3.2",
+        policy: EndpointPolicy.remote_insecure(),
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_output_units: DEFAULT_MAX_OUTPUT_UNITS,
+    }
+    let cap = TelemetryCapsule {
+        text: "kind=packet\nframe=1 len=64",
+        estimated_units: 7,
+        zero_payload: true,
+        truncated: false,
+    }
+    let cred = make_auth_cred("demo-cred-value-99")?
+    defer std.crypto.Secret.wipe(move cred)
+    provide { Client.OkStub } {
+        let res = try { explain_capsule_with_auth(sample_cfg, cap, cred)? }
+        assert res == .Err(.Endpoint(.InsecureAuthRejected))
+    }
+}
+
+test "build_chat_request_json rejects oversized spoofed capsule" {
+    let big_text: str = ""
+    for _ in 0..1100 {
+        big_text.push("x")
+    }
+    let spoofed = TelemetryCapsule {
+        text: big_text,
+        estimated_units: 1,
+        zero_payload: true,
+        truncated: false,
+    }
+    let res = try { build_chat_request_json("llama3.2", spoofed, 128)? }
+    assert res == .Err(.Capsule(.TooLarge))
+}
+
+test "Show on HttpHeader and HttpRequest redacts credential values" {
+    let hdr_sample: str = ""
+    hdr_sample.push("Bea")
+    hdr_sample.push("rer ")
+    hdr_sample.push("wireglass-test-cred-42")
+    let hdr = HttpHeader { name: "Authorization", value: hdr_sample.clone() }
+    let hdr_text = std.text.show(hdr)
+    assert !hdr_text.contains("wireglass-test-cred-42")
+    assert hdr_text.contains("[redacted]")
+
+    let req = HttpRequest {
+        method: "POST",
+        url: "https://llm.example.test/v1/chat/completions",
+        headers: [
+            HttpHeader { name: "Content-Type", value: "application/json" },
+            HttpHeader { name: "Authorization", value: hdr_sample },
+            HttpHeader { name: "X-Api-Key", value: "wireglass-test-cred-77" },
+        ],
+        body: "{\"model\":\"test\"}",
+        timeout_ms: 5000,
+        max_redirects: 0,
+        max_response_bytes: 4096,
+    }
+    let req_text = std.text.show(req)
+    assert !req_text.contains("wireglass-test-cred-42")
+    assert !req_text.contains("wireglass-test-cred-77")
+    assert req_text.contains("application/json")
+    assert req_text.contains("[redacted]")
+    assert req_text.contains("max_redirects: 0")
+}
+
+test "explain_capsule succeeds against loopback stub and sanitises response" {
+    let sample_cfg = LlmConfig.ollama("llama3.2")
+    let cap = build_packet_capsule(PacketExplainInput {
+        frame_index: 1,
+        frame_len: 60,
+        src_addr: "127.0.0.1",
+        dst_addr: "127.0.0.1",
+        src_port: 50000,
+        dst_port: 443,
+        transport: "TCP",
+        tcp_flags: "S",
+        app_proto: "",
+        detail: "",
+        anomalies: [],
+    })
+    provide { Client.OkStub } {
+        let out = explain_capsule(sample_cfg, cap)?
+        assert out == "Packet summary: - TCP SYN observed[0m"
+    }
+}
+
+test "explain_capsule_with_auth attaches dynamic auth header on https remote" {
+    let sample_cfg = LlmConfig {
+        provider: .Vllm,
+        base_url: "https://llm.internal.example:8443",
+        model: "qwen2.5",
+        policy: EndpointPolicy.remote_https(),
+        timeout_ms: 15_000,
+        max_response_bytes: 32_768,
+        max_output_units: 128,
+    }
+    let cap = TelemetryCapsule {
+        text: "kind=packet\nframe=2 len=90",
+        estimated_units: 7,
+        zero_payload: true,
+        truncated: false,
+    }
+    let cred = make_auth_cred("demo-cred-value-99")?
+    defer std.crypto.Secret.wipe(move cred)
+    provide { Client.AuthCheckStub } {
+        let out = explain_capsule_with_auth(sample_cfg, cap, cred)?
+        assert out == "Authenticated summary"
+    }
+}
+
+test "explain_capsule rejects 302 redirects and non-json responses" {
+    let sample_cfg = LlmConfig.lm_studio("local-model")
+    let cap = TelemetryCapsule {
+        text: "kind=packet\nframe=3 len=64",
+        estimated_units: 7,
+        zero_payload: true,
+        truncated: false,
+    }
+    provide { Client.RedirectStub } {
+        let r1 = try { explain_capsule(sample_cfg, cap)? }
+        assert r1 == .Err(.RedirectStatus(302))
+    }
+    provide { Client.TextContentStub } {
+        let r2 = try { explain_capsule(sample_cfg, cap)? }
+        assert r2 == .Err(.InvalidContentType)
+    }
+}

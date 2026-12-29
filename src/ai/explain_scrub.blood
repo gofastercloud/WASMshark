@@ -1,0 +1,213 @@
+namespace wireglass.ai
+
+priv fn is_hidden_unicode_ctrl(c: u32) -> bool {
+    if c <= 0x1F || c == 0x7F { return true }
+    if c >= 0x80 && c <= 0x9F { return true }
+    if c >= 0x200B && c <= 0x200F { return true }
+    if c >= 0x202A && c <= 0x202E { return true }
+    if c >= 0x2066 && c <= 0x2069 { return true }
+    c == 0xFEFF
+}
+
+/// Strips C0/C1, DEL, bidi-override, and zero-width control characters.
+/// Converts CR, LF, and TAB into single spaces and collapses runs of spaces.
+pub fn sanitise_control_chars(input: str) -> str {
+    let out: str = ""
+    let prev_space = true
+    for c in input.chars() {
+        if c == 0x09 || c == 0x0A || c == 0x0D || c == 0x20 {
+            if !prev_space {
+                out.push(" ")
+                prev_space = true
+            }
+            continue
+        }
+        if is_hidden_unicode_ctrl(c) {
+            continue
+        }
+        std.text.push_scalar(mut out, c)
+        prev_space = false
+    }
+    out.trim_end()
+}
+
+/// Truncates `input` to at most `max_bytes` along a valid UTF-8 character boundary.
+pub fn truncate_utf8(input: str, max_bytes: u64) -> str {
+    if input.len() <= max_bytes { return input.clone() }
+    let end = input.floor_char_boundary(max_bytes)
+    input[0..end].clone()
+}
+
+priv fn is_query_delim(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A || b == 0x22 || b == 0x27 || b == 0x29 || b == 0x3E || b == 0x2C || b == 0x3B
+}
+
+priv fn is_query_value_end(b: u8) -> bool {
+    b == 0x26 || b == 0x23 || is_query_delim(b)
+}
+
+/// Strips query parameter values and fragment contents while preserving key names.
+/// Example: `/api?id=42&mode=fast#frag` becomes `/api?id=[redacted]&mode=[redacted]#[redacted]`.
+pub fn strip_query_values(input: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let in_query = false
+    let skip_val = false
+    let in_frag = false
+    while i < input.len() {
+        let b = input.byte(i)
+        if is_query_delim(b) {
+            in_query = false
+            skip_val = false
+            in_frag = false
+            if b < 128 { std.text.push_byte(mut out, b) }
+            i += 1
+            continue
+        }
+        if in_frag {
+            i += 1
+            continue
+        }
+        if skip_val {
+            if is_query_value_end(b) {
+                skip_val = false
+                continue
+            }
+            i += 1
+            continue
+        }
+        if b == 0x23 && in_query {
+            out.push("#[redacted]")
+            in_query = false
+            in_frag = true
+            i += 1
+            continue
+        }
+        if b == 0x3F {
+            in_query = true
+            std.text.push_byte(mut out, b)
+            i += 1
+            continue
+        }
+        if in_query && b == 0x3D {
+            out.push("=[redacted]")
+            skip_val = true
+            i += 1
+            continue
+        }
+        // Preserve multi-byte UTF-8 sequences verbatim.
+        if b >= 0x80 {
+            let dec = std.text.decode_char(input, i)
+            std.text.push_scalar(mut out, dec.c)
+            i += dec.len
+        } else {
+            std.text.push_byte(mut out, b)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn find_authority_at(input: str, start: u64) -> Option<u64> {
+    let i = start
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == 0x40 { return .Some(i) }
+        if b == 0x2F || b == 0x3F || b == 0x23 || is_query_delim(b) { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// Removes `user[:cred]@` userinfo components from `scheme://` URLs.
+pub fn strip_userinfo(input: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < input.len() {
+        let rel = input.find_from("://", i) catch { NotFound => input.len() }
+        if rel == input.len() {
+            out.push(input[i..input.len()])
+            break
+        }
+        let after = rel + 3
+        out.push(input[i..after])
+        let .Some(at_pos) = find_authority_at(input, after) else {
+            i = after
+            continue
+        }
+        out.push("[redacted]@")
+        i = at_pos + 1
+    }
+    out
+}
+
+priv fn is_email_local_byte(b: u8) -> bool {
+    let alnum = (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39)
+    alnum || b == 0x2E || b == 0x5F || b == 0x25 || b == 0x2B || b == 0x2D
+}
+
+priv fn is_email_domain_byte(b: u8) -> bool {
+    (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x2E
+}
+
+priv fn scan_email_domain(input: str, start: u64) -> Option<u64> {
+    let i = start
+    let has_dot = false
+    let label_len: u64 = 0
+    let last_label_len: u64 = 0
+    while i < input.len() && is_email_domain_byte(input.byte(i)) {
+        let b = input.byte(i)
+        if b == 0x2E {
+            if label_len == 0 { return .None }
+            has_dot = true
+            last_label_len = 0
+            label_len = 0
+        } else {
+            label_len += 1
+            last_label_len = label_len
+        }
+        i += 1
+    }
+    if !has_dot || last_label_len < 2 { return .None }
+    .Some(i)
+}
+
+/// Replaces email addresses (`local@domain.tld`) with `[email]`.
+pub fn scrub_emails(input: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < input.len() {
+        let at = input.find_from("@", i) catch { NotFound => input.len() }
+        if at == input.len() {
+            out.push(input[i..input.len()])
+            break
+        }
+        let ls = at
+        while ls > i && is_email_local_byte(input.byte(ls - 1)) {
+            ls -= 1
+        }
+        if ls == at {
+            out.push(input[i..(at + 1)])
+            i = at + 1
+            continue
+        }
+        let .Some(de) = scan_email_domain(input, at + 1) else {
+            out.push(input[i..(at + 1)])
+            i = at + 1
+            continue
+        }
+        out.push(input[i..ls])
+        out.push("[email]")
+        i = de
+    }
+    out
+}
+
+/// Applies the full sanitisation pipeline and UTF-8-safe byte cap to a telemetry field.
+pub fn scrub_field(input: str, max_bytes: u64) -> str {
+    let clean = sanitise_control_chars(input)
+    let no_user = strip_userinfo(clean)
+    let no_query = strip_query_values(no_user)
+    let no_email = scrub_emails(no_query)
+    truncate_utf8(no_email, max_bytes)
+}

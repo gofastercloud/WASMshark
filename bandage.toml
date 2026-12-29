@@ -1,0 +1,6 @@
+[rules]
+duplicate-function = "error"
+new-access = "error"
+
+[complexity]
+max = 25

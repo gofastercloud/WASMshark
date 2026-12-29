@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.l2l3
+namespace wireglass.dissect.l2l3
 
 priv fn push_mac(mut buf: std.bytes.Bytes, a: u8, b: u8, c: u8, d: u8, e: u8, f: u8) {
     buf.push_byte(a)
@@ -366,6 +366,7 @@ test "parse_ipv6 extension chain traversal and cycle/excessive cap" {
 
 test "L2/L3 fuzz: arbitrary short and mutated buffers never panic" {
     let buf = std.bytes.Bytes.new()
+    let checked: u64 = 0
     for len in 0..=64 {
         let slice = buf.view_of()
         let _ = try { parse_ethernet(slice)? }
@@ -376,5 +377,7 @@ test "L2/L3 fuzz: arbitrary short and mutated buffers never panic" {
         let _ = try { parse_ipv4(slice)? }
         let _ = try { parse_ipv6(slice)? }
         buf.push_byte(((len * 37 + 13) & 0xFF).to_u8())
+        checked += 1
     }
+    assert(checked == 65 && buf.len() == 65)
 }

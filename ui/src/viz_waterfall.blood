@@ -1,0 +1,340 @@
+/// Pure-Blood GPU time-strata waterfall visualisation styled with BDS
+/// (`bordersquirrel_design` Ironbark & Obsidian D65 OKLCH accents).
+namespace wireglass.ui
+
+/// Maximum waterfall packets projected, painted, and hit-tested per frame.
+pub const WATERFALL_MAX_POINTS: u64 = 20
+
+/// Maximum distinct lanes displayed on the waterfall Y axis.
+pub const WATERFALL_MAX_LANES: u64 = 8
+
+/// Horizontal chart margin in logical points.
+pub const WATERFALL_PAD_X: f32 = 44.0
+
+/// Vertical chart margin in logical points.
+pub const WATERFALL_PAD_Y: f32 = 28.0
+
+/// Minimum pointer hit-test radius in logical points.
+pub const WATERFALL_HIT_RADIUS: f32 = 12.0
+
+/// Cryptographic posture classification shared across pure-Blood visualisations.
+@derive(Copy, Eq, Hash, Show)
+pub enum VizPosture {
+    PqcProtected
+    ClassicalOffered
+    WeakOrAnomaly
+}
+
+/// Colouring mode shared across constellation and waterfall views.
+@derive(Copy, Eq, Hash, Show)
+pub enum VizColorMode {
+    Posture
+    Protocol
+}
+
+/// Protocol accent selector aligned with `GpuPalette`.
+@derive(Copy, Eq, Hash, Show)
+pub enum VizProto {
+    Tcp
+    Udp
+    Quic
+    Dns
+    Icmp
+    Arp
+    Http
+}
+
+/// Single packet strata point inside the waterfall scene.
+@derive(Copy, Eq, Show)
+pub struct WaterfallPoint {
+    pub packet_index: u64
+    pub norm_time: f32
+    pub lane: u64
+    pub size_bytes: u64
+    pub posture: VizPosture
+    pub proto: VizProto
+    pub is_burst: bool = false
+    pub is_handshake: bool = false
+}
+
+/// Projection and selection descriptor for a waterfall viewport.
+@derive(Copy, Eq, Show)
+pub struct WaterfallLayout {
+    pub width: f32
+    pub height: f32
+    pub lanes: u64 = 4
+    pub max_bytes: u64 = 1500
+    pub selected_index: Option<u64> = .None
+}
+
+/// BDS CSS variable descriptor for visual parity verification.
+pub struct BdsVarEntry {
+    pub css_var: str
+    pub role: str
+}
+
+/// Ironbark recessed surface swatch (D65 OKLCH) complementing Obsidian Void.
+pub fn bds_ironbark_surface() -> color.Rgba {
+    bds_oklch(0.180, 0.022, 42.0)
+}
+
+/// Ironbark structural hairline swatch (D65 OKLCH) for recessed viz frames.
+pub fn bds_ironbark_border() -> color.Rgba {
+    bds_oklch(0.560, 0.045, 42.0)
+}
+
+/// Canonical `--bds-*` CSS variable list exposed by pure-Blood visualisations.
+pub fn bds_viz_css_vars() -> Vec<BdsVarEntry> {
+    let entries: Vec<BdsVarEntry> = []
+    entries.push(BdsVarEntry { css_var: "--bds-obsidian-void", role: "clear_bg" })
+    entries.push(BdsVarEntry { css_var: "--bds-ironbark-surface", role: "well_bg" })
+    entries.push(BdsVarEntry { css_var: "--bds-ironbark-border", role: "frame_border" })
+    entries.push(BdsVarEntry { css_var: "--bds-signal-cyan", role: "selection" })
+    entries.push(BdsVarEntry { css_var: "--bds-signal-crimson", role: "anomaly" })
+    entries.push(BdsVarEntry { css_var: "--bds-signal-emerald", role: "pqc_flow" })
+    move entries
+}
+
+/// Resolve a protocol colour from the active `GpuPalette`.
+pub fn viz_proto_color(proto: VizProto, gp: GpuPalette) -> color.Rgba {
+    match proto {
+        .Tcp => gp.proto_tcp
+        .Udp => gp.proto_udp
+        .Quic => gp.proto_quic
+        .Dns => gp.proto_dns
+        .Icmp => gp.proto_icmp
+        .Arp => gp.proto_arp
+        .Http => gp.proto_http
+    }
+}
+
+/// Resolve a posture colour from the active `GpuPalette`.
+pub fn viz_posture_color(posture: VizPosture, gp: GpuPalette) -> color.Rgba {
+    match posture {
+        .PqcProtected => gp.pqc_flow
+        .ClassicalOffered => gp.proto_udp
+        .WeakOrAnomaly => gp.anomaly
+    }
+}
+
+/// Resolve final GPU point ink using the active colouring mode.
+pub fn viz_point_color(
+    posture: VizPosture, proto: VizProto, mode: VizColorMode, gp: GpuPalette,
+) -> color.Rgba {
+    match mode {
+        .Posture => viz_posture_color(posture, gp)
+        .Protocol => viz_proto_color(proto, gp)
+    }
+}
+
+/// Paint a filled axis-aligned rectangle using two GPU triangles.
+pub fn viz_paint_rect(
+    mut ctx: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color,
+) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    ctx.tri_solid(p0, p1, p2, ink, 0u32)
+    ctx.tri_solid(p0, p2, p3, ink, 0u32)
+}
+
+/// Paint a filled GPU disc approximated by a 10-sector triangle fan.
+pub fn viz_paint_disc(
+    mut ctx: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, ink: ui.Color,
+) {
+    if radius <= 0.0 { return }
+    let segs: u64 = 10
+    let step = std.f32.TAU / segs.to_f32()
+    for i in 0..segs {
+        let a0 = i.to_f32() * step
+        let a1 = (i + 1).to_f32() * step
+        let p0 = ui.canvas.Pt.new(center.x + std.f32.cos(a0) * radius, center.y + std.f32.sin(a0) * radius)
+        let p1 = ui.canvas.Pt.new(center.x + std.f32.cos(a1) * radius, center.y + std.f32.sin(a1) * radius)
+        ctx.tri_solid(center, p0, p1, ink, 0u32)
+    }
+}
+
+/// Paint a filled diamond marker for TLS handshakes and anomaly pins.
+pub fn viz_paint_diamond(
+    mut ctx: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, ink: ui.Color,
+) {
+    if radius <= 0.0 { return }
+    let top = ui.canvas.Pt.new(center.x, center.y - radius)
+    let right = ui.canvas.Pt.new(center.x + radius, center.y)
+    let bot = ui.canvas.Pt.new(center.x, center.y + radius)
+    let left = ui.canvas.Pt.new(center.x - radius, center.y)
+    ctx.tri_solid(top, right, bot, ink, 0u32)
+    ctx.tri_solid(top, bot, left, ink, 0u32)
+}
+
+/// Project a lane index onto its horizontal baseline Y coordinate.
+priv fn lane_y(lane: u64, lanes: u64, height: f32) -> f32 {
+    let plot_h = std.f32.max(1.0, height - WATERFALL_PAD_Y * 2.0)
+    let lane_cap = std.num.min(std.num.max(1, lanes), WATERFALL_MAX_LANES)
+    let lane_clamped = std.num.min(lane, lane_cap - 1)
+    let lane_frac = if lane_cap > 1 { lane_clamped.to_f32() / (lane_cap - 1).to_f32() } else { 0.5 }
+    WATERFALL_PAD_Y + lane_frac * (plot_h * 0.68) + plot_h * 0.24
+}
+
+/// Project a waterfall point onto 2D canvas coordinates.
+pub fn waterfall_point_screen(pt: WaterfallPoint, layout: WaterfallLayout) -> ui.canvas.Pt {
+    let plot_w = std.f32.max(1.0, layout.width - WATERFALL_PAD_X * 2.0)
+    let plot_h = std.f32.max(1.0, layout.height - WATERFALL_PAD_Y * 2.0)
+    let t = std.f32.clamp(pt.norm_time, 0.0, 1.0)
+    let x = WATERFALL_PAD_X + t * plot_w
+    let base_y = lane_y(pt.lane, layout.lanes, layout.height)
+    let max_b = std.num.max(1, layout.max_bytes).to_f32()
+    let size_frac = std.f32.clamp(pt.size_bytes.to_f32() / max_b, 0.0, 1.0)
+    let lift = size_frac * plot_h * 0.22
+    ui.canvas.Pt.new(x, base_y - lift)
+}
+
+/// Compute the stem anchor point on the packet's horizontal lane baseline.
+pub fn waterfall_stem_base(pt: WaterfallPoint, layout: WaterfallLayout) -> ui.canvas.Pt {
+    let head = waterfall_point_screen(pt, layout)
+    ui.canvas.Pt.new(head.x, lane_y(pt.lane, layout.lanes, layout.height))
+}
+
+/// Compute point glyph radius scaled logarithmically by packet size.
+pub fn waterfall_point_radius(pt: WaterfallPoint, max_bytes: u64) -> f32 {
+    let denom = std.num.max(1, max_bytes).to_f32()
+    let ratio = std.f32.clamp(pt.size_bytes.to_f32() / denom, 0.0, 1.0)
+    let bonus: f32 = if pt.is_burst { 1.5 } else { 0.0 }
+    3.5 + std.f32.sqrt(ratio) * 5.0 + bonus
+}
+
+/// Hit-test rendered waterfall points only, capped at `WATERFALL_MAX_POINTS`.
+pub fn hit_test_waterfall_point(
+    points: [WaterfallPoint], layout: WaterfallLayout, cursor: ui.canvas.Pt,
+) -> Option<u64> {
+    let limit = std.num.min(points.len(), WATERFALL_MAX_POINTS)
+    let best_idx: Option<u64> = .None
+    let best_dist: f32 = 1.0e9
+    for i in 0..limit {
+        let pt = points[i]
+        let pos = waterfall_point_screen(pt, layout)
+        let threshold = std.f32.max(WATERFALL_HIT_RADIUS, waterfall_point_radius(pt, layout.max_bytes) + 4.0)
+        let d = ui.canvas.Pt.dist(pos, cursor)
+        if d <= threshold && d < best_dist {
+            best_dist = d
+            best_idx = .Some(pt.packet_index)
+        }
+    }
+    best_idx
+}
+
+/// Paint the recessed BDS Ironbark/Obsidian backdrop, lane rules, and time ticks.
+pub fn paint_waterfall_grid(
+    mut ctx: ui.canvas.Ctx, layout: WaterfallLayout, gp: GpuPalette, hc: bool,
+) {
+    let bg = if hc { hc_void() } else { bds_ironbark_surface() }
+    viz_paint_rect(mut ctx, 0.0, 0.0, layout.width, layout.height, bds_ink(bg))
+    let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: bds_ink(bds_with_alpha(gp.grid_line, 0.55)) }
+    let lane_cap = std.num.min(std.num.max(1, layout.lanes), WATERFALL_MAX_LANES)
+    let plot_w = std.f32.max(1.0, layout.width - WATERFALL_PAD_X * 2.0)
+    for l in 0..lane_cap {
+        let y = lane_y(l, layout.lanes, layout.height)
+        ctx.line(ui.canvas.Pt.new(WATERFALL_PAD_X, y), ui.canvas.Pt.new(WATERFALL_PAD_X + plot_w, y), grid_st)
+    }
+    for t in 0..=4 {
+        let x = WATERFALL_PAD_X + (t.to_f32() / 4.0) * plot_w
+        ctx.line(ui.canvas.Pt.new(x, WATERFALL_PAD_Y), ui.canvas.Pt.new(x, layout.height - WATERFALL_PAD_Y * 0.5), grid_st)
+    }
+}
+
+/// Paint vertical depth stems for up to `WATERFALL_MAX_POINTS` packets.
+pub fn paint_waterfall_stems(
+    mut ctx: ui.canvas.Ctx, points: [WaterfallPoint], layout: WaterfallLayout,
+    mode: VizColorMode, gp: GpuPalette, reduced_motion: bool,
+) {
+    let limit = std.num.min(points.len(), WATERFALL_MAX_POINTS)
+    for i in 0..limit {
+        let pt = points[i]
+        let base = waterfall_stem_base(pt, layout)
+        let head = waterfall_point_screen(pt, layout)
+        let col = viz_point_color(pt.posture, pt.proto, mode, gp)
+        let is_sel = layout.selected_index == .Some(pt.packet_index)
+        let alpha: f32 = if is_sel { 0.95 } else { 0.55 }
+        let drift = if !reduced_motion && pt.is_burst {
+            ui.canvas.Drift.Breathe { period_ns: 1_800_000_000u64, low: 0.45 }
+        } else {
+            ui.canvas.Drift.Still
+        }
+        let st = ui.canvas.StrokeStyle {
+            width: if is_sel { 2.2 } else { 1.3 },
+            ink: bds_ink(bds_with_alpha(col, alpha)),
+            caps: ui.CAP_ROUND,
+            drift,
+        }
+        ctx.line(base, head, st)
+    }
+}
+
+/// Paint strata packet glyphs and selection rings for up to `WATERFALL_MAX_POINTS`.
+pub fn paint_waterfall_points(
+    mut ctx: ui.canvas.Ctx, points: [WaterfallPoint], layout: WaterfallLayout,
+    mode: VizColorMode, gp: GpuPalette, reduced_motion: bool,
+) {
+    let limit = std.num.min(points.len(), WATERFALL_MAX_POINTS)
+    for i in 0..limit {
+        let pt = points[i]
+        let head = waterfall_point_screen(pt, layout)
+        let r = waterfall_point_radius(pt, layout.max_bytes)
+        let col = viz_point_color(pt.posture, pt.proto, mode, gp)
+        if pt.is_handshake {
+            viz_paint_diamond(mut ctx, head, r + 1.5, bds_ink(col))
+        } else {
+            viz_paint_disc(mut ctx, head, r, bds_ink(col))
+        }
+        let is_sel = layout.selected_index == .Some(pt.packet_index)
+        if is_sel || pt.posture == .WeakOrAnomaly {
+            let ring_col = if is_sel { gp.selection } else { gp.anomaly }
+            let drift = if !reduced_motion && pt.posture == .WeakOrAnomaly {
+                ui.canvas.Drift.Breathe { period_ns: 1_400_000_000u64, low: 0.35 }
+            } else {
+                ui.canvas.Drift.Still
+            }
+            let ring_st = ui.canvas.StrokeStyle {
+                width: if is_sel { 2.0 } else { 1.4 },
+                ink: bds_ink(ring_col),
+                drift,
+            }
+            ctx.arc(head, r + 4.5, 0.0, std.f32.TAU, ring_st)
+        }
+    }
+}
+
+/// Paint the full waterfall frame respecting BDS prefs and reduced motion.
+pub fn paint_waterfall_scene(
+    mut ctx: ui.canvas.Ctx, points: [WaterfallPoint], layout: WaterfallLayout,
+    mode: VizColorMode, prefs: CockpitPrefs,
+) {
+    let gp = gpu_palette(prefs)
+    paint_waterfall_grid(mut ctx, layout, gp, prefs.high_contrast)
+    paint_waterfall_stems(mut ctx, points, layout, mode, gp, prefs.reduced_motion)
+    paint_waterfall_points(mut ctx, points, layout, mode, gp, prefs.reduced_motion)
+}
+
+/// Emit the retained-mode BDS-framed GPU waterfall visualisation widget.
+pub fn waterfall_view<Msg>(
+    mut v: ui.View<Msg>, slot: str, points: [WaterfallPoint],
+    layout: WaterfallLayout, mode: VizColorMode, prefs: CockpitPrefs,
+) {
+    let gp = gpu_palette(prefs)
+    let border_col = if prefs.high_contrast { hc_border() } else { bds_ironbark_border() }
+    let frame = ui.Style {
+        bg: .Some(bds_ink(gp.clear_bg)),
+        border: .Some(bds_ink(border_col)),
+        border_w: 1.0,
+        radius: 8.0,
+    }
+    let count = std.num.min(points.len(), WATERFALL_MAX_POINTS)
+    v.stack(slot, ui.Box { w: .Fixed(layout.width), h: .Fixed(layout.height), style: v.style(frame) }) { mut v =>
+        v.canvas_static("waterfall-canvas", ui.Size { w: layout.width, h: layout.height }) { mut ctx =>
+            paint_waterfall_scene(mut ctx, points, layout, mode, prefs)
+        }
+    }
+    v.describe(ui.READ_ONLY, "BDS Time-Strata Waterfall (${count} packets)")
+}

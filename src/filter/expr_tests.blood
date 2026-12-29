@@ -1,0 +1,233 @@
+namespace wireglass.filter
+
+priv fn make_sample_tls_rec() -> PacketRecord {
+    let rec = PacketRecord.empty()
+    rec.frame_len = 512
+    rec.proto = "tls"
+    rec.has_ip = true
+    rec.has_ipv4 = true
+    rec.ip_src = "10.0.1.5"
+    rec.ip_dst = "1.1.1.1"
+    rec.src_ipv4 = (10 << 24) | (1 << 8) | 5
+    rec.dst_ipv4 = (1 << 24) | (1 << 16) | (1 << 8) | 1
+    rec.ip_ttl = 64
+    rec.has_tcp = true
+    rec.tcp_srcport = 51432
+    rec.tcp_dstport = 443
+    rec.tcp_len = 256
+    rec.tcp_window = 64240
+    rec.tcp_ack = true
+    rec.has_tcp_rtt = true
+    rec.tcp_rtt_us = 1850
+    rec.asn = "AS13335"
+    rec.asn_org = "Cloudflare"
+    rec.has_tls = true
+    rec.tls_sni = "api.example.com"
+    rec.tls_ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1"
+    rec.tls_ja4s = "t130200_1301_234ea6891581"
+    rec.tls_version = "TLSv1.3"
+    rec.tls_alpn = "h2"
+    rec.tls_pqc = true
+    rec.tls_posture = "pqc"
+    rec.has_dns = true
+    rec.dns_qname = "x9z8q7w6e5r4t3y2.exfil.example"
+    rec.dns_rcode = 3
+    rec.dns_entropy = 4.12
+    rec.dns_tunnelling = true
+    rec
+}
+
+priv fn make_udp_443_rec() -> PacketRecord {
+    let rec = PacketRecord.empty()
+    rec.frame_len = 1200
+    rec.proto = "udp"
+    rec.has_ip = true
+    rec.has_ipv4 = true
+    rec.ip_src = "192.168.1.2"
+    rec.ip_dst = "1.1.1.1"
+    rec.has_udp = true
+    rec.udp_srcport = 55000
+    rec.udp_dstport = 443
+    rec.udp_len = 1158
+    rec
+}
+
+test "lexer tokenizes compound expression and operators" {
+    let expr = "tcp.port == 443 && tls.ja4 != \"\" && dns.entropy > 3.8"
+    let res = tokenize_filter(expr)
+    assert res.diagnostics.is_empty()
+    assert res.tokens.len() == 11
+    assert res.tokens[0].kind == .Word
+    assert res.tokens[1].kind == .Eq
+    assert res.tokens[3].kind == .And
+    assert res.tokens[5].kind == .Neq
+    assert res.tokens[6].kind == .Str
+    assert res.tokens[6].value == ""
+    assert res.tokens[7].kind == .And
+    assert res.tokens[9].kind == .Gt
+    assert res.tokens[10].value == "3.8"
+}
+
+test "lexer handles word logical operators and string escapes" {
+    let res = tokenize_filter("not tcp.retransmit or tls.sni contains \"a\\\"b\"")
+    assert res.diagnostics.is_empty()
+    assert res.tokens[0].kind == .Not
+    assert res.tokens[2].kind == .Or
+    assert res.tokens[4].kind == .Contains
+    assert res.tokens[5].kind == .Str
+    assert res.tokens[5].value == "a\"b"
+}
+
+test "lexer emits diagnostics on unterminated string and single operator" {
+    let bad_str = tokenize_filter("tls.sni == \"unterminated")
+    assert !bad_str.diagnostics.is_empty()
+    let bad_op = tokenize_filter("tcp.port = 443")
+    assert !bad_op.diagnostics.is_empty()
+}
+
+test "eval matches task example compound query" {
+    let rec = make_sample_tls_rec()
+    let cf = compile_filter("tcp.port == 443 && tls.ja4 != \"\" && dns.entropy > 3.8")
+    assert cf.ok
+    assert cf.diagnostics.is_empty()
+    assert cf.matches(rec)
+
+    let low = make_sample_tls_rec()
+    low.dns_entropy = 2.5
+    assert !cf.matches(low)
+}
+
+test "parser respects precedence or < and < not" {
+    let rec = make_sample_tls_rec()
+    let cf1 = compile_filter("tcp.port == 80 || tcp.port == 443 && tls.pqc")
+    assert cf1.ok
+    assert cf1.matches(rec)
+
+    let cf2 = compile_filter("(tcp.port == 80 || tcp.port == 443) && !tls.pqc")
+    assert cf2.ok
+    assert !cf2.matches(rec)
+
+    let cf3 = compile_filter("not (tcp.port == 80)")
+    assert cf3.ok
+    assert cf3.matches(rec)
+}
+
+test "unknown field fails closed even with not" {
+    let rec = make_sample_tls_rec()
+    let cf = compile_filter("not tcp.prot == 443")
+    assert !cf.ok
+    assert cf.expr.is_none()
+    assert !cf.diagnostics.is_empty()
+    assert !cf.matches(rec)
+
+    let cf_bare = compile_filter("not bogus.flag")
+    assert !cf_bare.ok
+    assert !cf_bare.matches(rec)
+
+    // Directly test eval_expr fail-closed handling on a synthetic AST with an unknown field under Not.
+    let nodes: Vec<FilterNode> = [
+        .Comparison { field: "tcp.prot", op: .Eq, value: .Int(443) },
+        .Not { operand: 0 },
+    ]
+    let synth = FilterExpr { nodes, root: 1 }
+    assert !eval_expr(synth, rec)
+}
+
+test "tcp port fields are strictly gated on has_tcp (UDP/443 regression)" {
+    let udp = make_udp_443_rec()
+    assert !compile_filter("tcp.dstport == 443").matches(udp)
+    assert !compile_filter("tcp.srcport == 443").matches(udp)
+    assert !compile_filter("tcp.port == 443").matches(udp)
+    assert !compile_filter("tcp.len == 1158").matches(udp)
+    assert compile_filter("udp.dstport == 443").matches(udp)
+    assert compile_filter("udp.port == 443").matches(udp)
+    assert compile_filter("port == 443").matches(udp)
+    assert compile_filter("udp.len > 1000").matches(udp)
+
+    let tcp = make_sample_tls_rec()
+    assert !compile_filter("udp.dstport == 443").matches(tcp)
+    assert compile_filter("tcp.dstport == 443").matches(tcp)
+}
+
+test "from_summary and from_summary_enriched populate session, tls, rtt, and asn" {
+    let src = wireglass.dissect.l2l3.Ipv4Addr { b0: 10, b1: 0, b2: 1, b3: 5 }
+    let dst = wireglass.dissect.l2l3.Ipv4Addr { b0: 1, b1: 1, b2: 1, b3: 1 }
+    let key = wireglass.dissect.session.canonical_flow_key(.V4(src), .V4(dst), 6, 51432, 443)
+    let net: wireglass.dissect.pipeline.NetworkSummary = .Ipv4(wireglass.dissect.pipeline.Ipv4Summary {
+        header_len: 20, dscp: 0, ecn: 0, total_len: 100, identification: 1,
+        dont_fragment: true, more_fragments: false, fragment_offset: 0,
+        ttl: 64, protocol: 6, src_ip: src, dst_ip: dst, truncated: false, payload_len: 80,
+    })
+    let tr: wireglass.dissect.pipeline.TransportSummary = .Tcp(wireglass.dissect.pipeline.TcpSummary {
+        src_port: 51432, dst_port: 443, seq: 1, ack: 1, data_offset: 5, header_len: 20,
+        flags: wireglass.dissect.l4.TcpFlags.from_byte(0x18),
+        window: 64240, options: wireglass.dissect.l4.TcpOptions.empty(), payload_len: 60,
+    })
+    let flow = wireglass.dissect.pipeline.FlowInfo {
+        key, direction: .InitiatorToResponder, tcp_retransmission: true,
+    }
+    let summary = wireglass.dissect.pipeline.make_summary(.None, net, tr, .Some(flow), .None, [])
+
+    let enrich = PacketEnrichment {
+        session: "",
+        asn: "AS13335",
+        asn_org: "Cloudflare",
+        has_tcp_rtt: true,
+        tcp_rtt_us: 4200,
+        has_tls: true,
+        tls_sni: "example.com",
+        tls_ja4: "t13d1516h2_abc_def",
+        tls_ja4s: "t130200_1301_xyz",
+        tls_version: "TLSv1.3",
+        tls_alpn: "h2",
+        tls_pqc: true,
+        tls_posture: "pqc",
+    }
+
+    let plain = PacketRecord.from_summary(summary, 114)
+    assert plain.has_tcp
+    assert plain.tcp_retransmit
+    assert plain.session.contains("10.0.1.5:51432")
+    assert compile_filter("tcp.dstport == 443 && tcp.retransmit && net == 10.0.0.0/8").matches(plain)
+    assert !compile_filter("tls.ja4 != \"\"").matches(plain)
+
+    let enriched = PacketRecord.from_summary_enriched(summary, 114, enrich)
+    assert compile_filter("tcp.port == 443 && tls.ja4 != \"\" && tls.sni == \"example.com\"").matches(enriched)
+    assert compile_filter("tls.ja4s contains \"1301\" && tls.alpn == \"h2\" && tls.pqc").matches(enriched)
+    assert compile_filter("tls.posture == \"pqc\" && tcp.rtt_us > 4000 && asn == \"AS13335\"").matches(enriched)
+    assert compile_filter("asn.org contains \"cloud\"").matches(enriched)
+}
+
+test "cidr, string contains, empty filter, and filter_packets" {
+    let r0 = make_sample_tls_rec()
+    let r1 = make_udp_443_rec()
+    let recs: Vec<PacketRecord> = [r0, r1]
+
+    let empty = compile_filter("   ")
+    assert empty.ok
+    assert filter_packets(empty, recs.view_of()).len() == 2
+
+    let cidr = compile_filter("net == 10.0.0.0/8 && tls.sni contains \"EXAMPLE\"")
+    let hits = filter_packets(cidr, recs.view_of())
+    assert hits.len() == 1
+    assert hits[0] == 0
+}
+
+test "parser rejects excessive nesting depth and invalid literals" {
+    let deep = ""
+    for _ in 0..70 {
+        deep.push("(")
+    }
+    deep.push("tcp")
+    for _ in 0..70 {
+        deep.push(")")
+    }
+    let res = compile_filter(deep)
+    assert !res.ok
+    assert !res.diagnostics.is_empty()
+
+    assert !compile_filter("tcp.port == not_a_num").ok
+    assert !compile_filter("tcp.retransmit == maybe").ok
+    assert !compile_filter("dns.entropy contains \"x\"").ok
+    assert !compile_filter("tls.sni > \"a\"").ok
+}

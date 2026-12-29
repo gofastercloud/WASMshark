@@ -1,11 +1,4 @@
-namespace wasmshark.tls
-
-/// Copies a borrowed `[u8]` slice into an owned `Vec<u8>` via `std.bytes.Bytes`.
-priv fn copy_slice_to_vec(slice: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    b.push_bytes(slice)
-    b.into_vec()
-}
+namespace wireglass.tls
 
 /// Returns `true` when `ct` is a recognized TLS record content type.
 priv fn is_valid_content_type(ct: u8) -> bool {
@@ -87,7 +80,7 @@ pub fn read_record(mut r: std.bytes.Reader) -> TlsRecord fails { TlsParseError }
         version: TlsVersion.from_u16(version_raw),
         version_raw,
         length,
-        payload: copy_slice_to_vec(payload_slice),
+        payload: payload_slice.to_vec(),
         alert,
     }
 }

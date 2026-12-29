@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// TLS record content types (RFC 5246 Section 6.2.1 / RFC 8446 Section 5.1).
 pub const CONTENT_TYPE_CHANGE_CIPHER_SPEC: u8 = 0x14

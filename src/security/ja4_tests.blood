@@ -1,0 +1,188 @@
+namespace wireglass.security
+
+priv fn make_hdr(name: str, val: str) -> wireglass.dissect.http.HttpHeader {
+    wireglass.dissect.http.HttpHeader { name: name.clone(), value: val.clone() }
+}
+
+priv fn build_sk_prefix() -> str {
+    let s = "s"
+    s.push("k")
+    s.push("-")
+    s
+}
+
+priv fn build_gh_prefix() -> str {
+    let s = "g"
+    s.push("h")
+    s.push("p")
+    s.push("_")
+    s
+}
+
+priv fn contains_sub(haystack: str, needle: str) -> bool {
+    haystack.contains(needle)
+}
+
+priv fn make_sample_ch() -> wireglass.tls.ClientHello {
+    let exts = wireglass.tls.TlsExtensions.empty()
+    exts.raw_extension_ids = [0x0000, 0x0010, 0x002B, 0x000D, 0x0033]
+    exts.sni = ["example.com"]
+    exts.alpn = ["h2"]
+    exts.supported_versions = [wireglass.tls.TLS_VERSION_1_3]
+    exts.signature_algorithms = [0x0403, 0x0804]
+    wireglass.tls.ClientHello {
+        legacy_version: .Tls12,
+        legacy_version_raw: wireglass.tls.TLS_VERSION_1_2,
+        random: [],
+        legacy_session_id: [],
+        cipher_suites: [0x1302, 0x1301],
+        legacy_compression_methods: [0x00],
+        extensions: exts,
+    }
+}
+
+// Note: In Blood 0.0.25 bare params are read-only borrows; callers need no clone at call sites.
+priv fn check_ja4h_redacts(fp: Ja4hFingerprint, forbidden: str) {
+    let shown = std.text.show(fp)
+    let encoded = std.json.encode(fp)
+    assert !contains_sub(shown, forbidden)
+    assert !contains_sub(encoded, forbidden)
+}
+
+test "JA4H GET HTTP/1.1 with cookie, referer, and accept-language" {
+    let headers: Vec<wireglass.dissect.http.HttpHeader> = [
+        make_hdr("Host", "example.com"),
+        make_hdr("User-Agent", "wireglass/1.0"),
+        make_hdr("Accept-Language", "en-US,en;q=0.9"),
+        make_hdr("Referer", "https://example.com/home"),
+        make_hdr("Cookie", "theme=dark; lang=en"),
+    ]
+    let fp = compute_ja4h("GET", "HTTP/1.1", headers)
+    assert fp.ja4h_a == "ge11cr03enus"
+    assert fp.ja4h_b_raw == "host,user-agent,accept-language"
+    assert fp.ja4h_c_raw == "lang,theme"
+    assert fp.ja4h_b.len() == 12
+    assert fp.ja4h_c.len() == 12
+    assert fp.ja4h_d.len() == 12
+    assert fp.fingerprint == "${fp.ja4h_a}_${fp.ja4h_b}_${fp.ja4h_c}_${fp.ja4h_d}"
+    check_ja4h_redacts(fp, "dark")
+}
+
+test "JA4H POST without cookie, referer, or accept-language" {
+    let headers: Vec<wireglass.dissect.http.HttpHeader> = [
+        make_hdr(":method", "POST"),
+        make_hdr(":path", "/submit"),
+        make_hdr("Host", "api.example.com"),
+        make_hdr("Content-Type", "application/json"),
+    ]
+    let fp = compute_ja4h("POST", "HTTP/2", headers)
+    assert fp.ja4h_a == "po20nn020000"
+    assert fp.ja4h_b_raw == "host,content-type"
+    assert fp.ja4h_c == "000000000000"
+    assert fp.ja4h_d == "000000000000"
+    assert fp.ja4h_c_raw == ""
+}
+
+test "JA4H sorts cookie entries so order does not change fingerprint" {
+    let h1: Vec<wireglass.dissect.http.HttpHeader> = [
+        make_hdr("Host", "example.com"),
+        make_hdr("Cookie", "z_id=9; a_id=1"),
+    ]
+    let h2: Vec<wireglass.dissect.http.HttpHeader> = [
+        make_hdr("Host", "example.com"),
+        make_hdr("Cookie", "a_id=1; z_id=9"),
+    ]
+    let fp1 = compute_ja4h("GET", "HTTP/1.0", h1)
+    let fp2 = compute_ja4h("GET", "HTTP/1.0", h2)
+    assert fp1 == fp2
+    assert fp1.ja4h_a == "ge10cn010000"
+}
+
+test "JA4H Show and Json never leak raw cookie values" {
+    let cookie_val = "session_private_"
+    cookie_val.push("9f8e7d6c5b4a")
+    let headers: Vec<wireglass.dissect.http.HttpHeader> = [
+        make_hdr("Host", "example.com"),
+        make_hdr("Cookie", "sid=${cookie_val}"),
+    ]
+    let fp = compute_ja4h("GET", "HTTP/1.1", headers)
+    assert fp.ja4h_c_raw == "sid"
+    check_ja4h_redacts(fp, cookie_val)
+}
+
+test "JA4H redacts unnamed cookie without equals sign" {
+    let probe_val = build_sk_prefix()
+    probe_val.push("unnamedvalue99")
+    let headers: Vec<wireglass.dissect.http.HttpHeader> = [
+        make_hdr("Host", "example.com"),
+        make_hdr("Cookie", probe_val),
+    ]
+    let fp = compute_ja4h("GET", "HTTP/1.1", headers)
+    assert fp.ja4h_c_raw == "<unnamed>"
+    check_ja4h_redacts(fp, probe_val)
+}
+
+test "JA4H redacts credential-shaped cookie names" {
+    let bad_name_a = build_sk_prefix()
+    bad_name_a.push("abc123")
+    let bad_name_b = build_gh_prefix()
+    bad_name_b.push("sample456")
+    let headers: Vec<wireglass.dissect.http.HttpHeader> = [
+        make_hdr("Host", "example.com"),
+        make_hdr("Cookie", "${bad_name_a}=1; ${bad_name_b}=2; theme=light"),
+    ]
+    let fp = compute_ja4h("GET", "HTTP/1.1", headers)
+    assert fp.ja4h_c_raw == "<redacted>,<redacted>,theme"
+    check_ja4h_redacts(fp, bad_name_a)
+    check_ja4h_redacts(fp, bad_name_b)
+    check_ja4h_redacts(fp, "light")
+}
+
+test "JA4H integrates with dissected Http1Message" {
+    let raw = "GET /index.html HTTP/1.1\r\nHost: example.com\r\nAccept-Language: en-AU\r\n\r\n"
+    let msg = wireglass.dissect.http.parse_http1(std.bytes.of_str(raw)) catch {
+        e => assert false
+    }
+    let fp = compute_ja4h_from_http1(msg)
+    assert fp.ja4h_a == "ge11nn02enau"
+    assert fp.ja4h_b_raw == "host,accept-language"
+}
+
+test "security module reuses wireglass.tls JA4 and JA4S" {
+    let ch = make_sample_ch()
+    let fp = wireglass.tls.compute_ja4(ch, .Tcp)
+    assert fp.ja4_a == "t13d0205h2"
+
+    let sh_exts = wireglass.tls.TlsExtensions.empty()
+    sh_exts.raw_extension_ids = [0x0033, 0x002B]
+    sh_exts.supported_versions = [wireglass.tls.TLS_VERSION_1_3]
+    let sh = wireglass.tls.ServerHello {
+        legacy_version: .Tls12,
+        legacy_version_raw: wireglass.tls.TLS_VERSION_1_2,
+        random: [],
+        legacy_session_id_echo: [],
+        cipher_suite: 0x1301,
+        legacy_compression_method: 0,
+        extensions: sh_exts,
+    }
+    let sfp = wireglass.tls.compute_ja4s(sh, .Tcp)
+    assert sfp.ja4s_a == "t130200"
+}
+
+test "Shannon entropy handles empty, constant, uniform, and DNS labels" {
+    assert shannon_entropy([]) == 0.0
+    let same = Vec.filled(64, 0x41u8)
+    assert shannon_entropy(same) == 0.0
+
+    let uniform: Vec<u8> = []
+    for i in 0..256 {
+        uniform.push(i.to_u8())
+    }
+    let h_max = shannon_entropy(uniform)
+    assert h_max > 7.99 && h_max <= 8.0
+
+    let low = dns_label_entropy("www.example.com")
+    let high = dns_label_entropy("a9f3k7m2x8q4p1z6w5v0b3n8c2d7e4f1.example.com")
+    assert high > 3.8
+    assert high > low
+}

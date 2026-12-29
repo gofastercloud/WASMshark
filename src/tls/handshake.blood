@@ -1,4 +1,4 @@
-namespace wasmshark.tls
+namespace wireglass.tls
 
 /// RFC 8446 Section 4.1.3 HelloRetryRequest sentinel random (SHA-256("HelloRetryRequest")).
 priv const HRR_SENTINEL_RANDOM: [u8; 32] = [
@@ -15,13 +15,6 @@ priv const CTX_COMPRESSION: u8 = 3
 priv const CTX_SUPPORTED_GROUPS: u8 = 4
 priv const CTX_SIGNATURE_ALGS: u8 = 5
 priv const CTX_SUPPORTED_VERSIONS: u8 = 6
-
-/// Copies a borrowed `[u8]` slice into an owned `Vec<u8>` via `std.bytes.Bytes`.
-priv fn copy_bytes(slice: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    b.push_bytes(slice)
-    b.into_vec()
-}
 
 priv fn read_u8_checked(mut r: std.bytes.Reader) -> u8 fails { TlsParseError } {
     let avail = r.remaining()
@@ -61,8 +54,7 @@ priv fn read_slice_checked(mut r: std.bytes.Reader, len: u64) -> [u8] fails { Tl
 }
 
 priv fn read_bytes_vec(mut r: std.bytes.Reader, len: u64) -> Vec<u8> fails { TlsParseError } {
-    let slice = read_slice_checked(mut r, len)?
-    copy_bytes(slice)
+    read_slice_checked(mut r, len)?.to_vec()
 }
 
 /// Reads `byte_len` bytes as big-endian `u16` values, failing if `byte_len` is odd.
@@ -174,7 +166,7 @@ priv fn read_key_share_entry(mut r: std.bytes.Reader) -> KeyShareEntry fails { T
     KeyShareEntry {
         group,
         key_exchange_len,
-        key_exchange: copy_bytes(ke_slice),
+        key_exchange: ke_slice.to_vec(),
     }
 }
 
@@ -428,7 +420,7 @@ pub fn read_handshake(mut r: std.bytes.Reader) -> TlsHandshake fails { TlsParseE
     .Other {
         msg_type,
         length,
-        raw: copy_bytes(body),
+        raw: body.to_vec(),
     }
 }
 

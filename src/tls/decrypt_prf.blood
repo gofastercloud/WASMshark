@@ -1,0 +1,372 @@
+namespace wireglass.tls
+
+/// Supported TLS 1.2 AEAD cipher suite identifiers (RFC 5288 / RFC 5289 / RFC 7905).
+pub const TLS_RSA_WITH_AES_128_GCM_SHA256: u16 = 0x009C
+pub const TLS_RSA_WITH_AES_256_GCM_SHA384: u16 = 0x009D
+pub const TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: u16 = 0xC02B
+pub const TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: u16 = 0xC02C
+pub const TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: u16 = 0xC02F
+pub const TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: u16 = 0xC030
+pub const TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: u16 = 0xCCA8
+pub const TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: u16 = 0xCCA9
+
+/// Explicit nonce length carried in TLS 1.2 AES-GCM record payloads.
+pub const TLS12_EXPLICIT_NONCE_LEN: u64 = 8
+
+/// Fixed IV length used by TLS 1.2 AES-GCM cipher suites.
+pub const TLS12_FIXED_IV_LEN_GCM: u64 = 4
+
+/// Parameters for a supported TLS 1.2 AEAD cipher suite.
+@derive(Copy, Eq, Show)
+pub struct Tls12CipherParams {
+    pub aead: TlsAeadAlg,
+    pub hash: TlsHashAlg,
+    pub key_len: u64,
+    pub fixed_iv_len: u64,
+    pub explicit_nonce_len: u64,
+}
+
+/// Returns cipher parameters for supported TLS 1.2 AEAD cipher suites.
+pub fn tls12_cipher_params(cipher_suite: u16) -> Option<Tls12CipherParams> {
+    if cipher_suite == TLS_RSA_WITH_AES_128_GCM_SHA256 ||
+        cipher_suite == TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 ||
+        cipher_suite == TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 {
+        return .Some(Tls12CipherParams {
+            aead: .Aes128Gcm,
+            hash: .Sha256,
+            key_len: 16,
+            fixed_iv_len: TLS12_FIXED_IV_LEN_GCM,
+            explicit_nonce_len: TLS12_EXPLICIT_NONCE_LEN,
+        })
+    }
+    if cipher_suite == TLS_RSA_WITH_AES_256_GCM_SHA384 ||
+        cipher_suite == TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 ||
+        cipher_suite == TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 {
+        return .Some(Tls12CipherParams {
+            aead: .Aes256Gcm,
+            hash: .Sha384,
+            key_len: 32,
+            fixed_iv_len: TLS12_FIXED_IV_LEN_GCM,
+            explicit_nonce_len: TLS12_EXPLICIT_NONCE_LEN,
+        })
+    }
+    if cipher_suite == TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 ||
+        cipher_suite == TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 {
+        return .Some(Tls12CipherParams {
+            aead: .ChaCha20Poly1305,
+            hash: .Sha256,
+            key_len: 32,
+            fixed_iv_len: TLS_AEAD_NONCE_LEN,
+            explicit_nonce_len: 0,
+        })
+    }
+    .None
+}
+
+/// Derived TLS 1.2 key block wrapped in linear `std.crypto.Secret` slots.
+pub linear struct Tls12KeyBlock {
+    pub cipher_suite: u16,
+    pub params: Tls12CipherParams,
+    priv client_write_key: std.crypto.Secret<std.bytes.Bytes>,
+    priv server_write_key: std.crypto.Secret<std.bytes.Bytes>,
+    priv client_write_iv: std.crypto.Secret<std.bytes.Bytes>,
+    priv server_write_iv: std.crypto.Secret<std.bytes.Bytes>,
+}
+
+/// Borrows the derived client write key inside a scoped closure.
+pub fn Tls12KeyBlock.with_client_key<R: ?Discard>(
+    kb: Tls12KeyBlock,
+    f: |[u8]| -> R from { f },
+) -> R {
+    std.crypto.Secret.with_bytes(kb.client_write_key, f)
+}
+
+/// Borrows the derived server write key inside a scoped closure.
+pub fn Tls12KeyBlock.with_server_key<R: ?Discard>(
+    kb: Tls12KeyBlock,
+    f: |[u8]| -> R from { f },
+) -> R {
+    std.crypto.Secret.with_bytes(kb.server_write_key, f)
+}
+
+/// Borrows the derived client write IV inside a scoped closure.
+pub fn Tls12KeyBlock.with_client_iv<R: ?Discard>(
+    kb: Tls12KeyBlock,
+    f: |[u8]| -> R from { f },
+) -> R {
+    std.crypto.Secret.with_bytes(kb.client_write_iv, f)
+}
+
+/// Borrows the derived server write IV inside a scoped closure.
+pub fn Tls12KeyBlock.with_server_iv<R: ?Discard>(
+    kb: Tls12KeyBlock,
+    f: |[u8]| -> R from { f },
+) -> R {
+    std.crypto.Secret.with_bytes(kb.server_write_iv, f)
+}
+
+/// Wipes all derived key and IV secrets in place and consumes `kb`.
+pub fn Tls12KeyBlock.wipe(move kb: Tls12KeyBlock) {
+    let Tls12KeyBlock {
+        cipher_suite: _,
+        params: _,
+        client_write_key,
+        server_write_key,
+        client_write_iv,
+        server_write_iv,
+    } = kb
+    std.crypto.Secret.wipe(move client_write_key)
+    std.crypto.Secret.wipe(move server_write_key)
+    std.crypto.Secret.wipe(move client_write_iv)
+    std.crypto.Secret.wipe(move server_write_iv)
+}
+
+priv fn hmac_into(hash: TlsHashAlg, secret: [u8], data: [u8], mut out: [u8]) {
+    match hash {
+        .Sha256 => std.crypto.hmac_sha256_into(secret, data, mut out),
+        .Sha384 => std.crypto.hmac_sha384_into(secret, data, mut out),
+    }
+}
+
+/// RFC 5246 Section 5 `P_hash(secret, seed)` expansion using HMAC-SHA256 or HMAC-SHA384.
+pub fn tls12_p_hash(
+    hash: TlsHashAlg,
+    secret: [u8],
+    seed: [u8],
+    out_len: u64,
+) -> std.bytes.Bytes {
+    let hash_len = tls_hash_len(hash)
+    let out = std.bytes.Bytes.with_capacity(out_len)
+    let a_buf = std.bytes.Bytes.with_capacity(if seed.len() > hash_len { seed.len() } else { hash_len })
+    a_buf.push_bytes(seed)
+    let next_a = std.bytes.Bytes.zeroed(hash_len)
+    let p_in = std.bytes.Bytes.with_capacity(hash_len + seed.len())
+    let p_out = std.bytes.Bytes.zeroed(hash_len)
+
+    while out.len() < out_len {
+        hmac_into(hash, secret, a_buf.view_of(), mut next_a.slice_mut(0, hash_len))
+        a_buf.clear()
+        a_buf.push_bytes(next_a.view_of())
+
+        p_in.clear()
+        p_in.push_bytes(a_buf.view_of())
+        p_in.push_bytes(seed)
+        hmac_into(hash, secret, p_in.view_of(), mut p_out.slice_mut(0, hash_len))
+
+        let rem = out_len - out.len()
+        let take = if rem < hash_len { rem } else { hash_len }
+        out.push_bytes(p_out.view_range(0, take))
+    }
+
+    a_buf.zeroize()
+    next_a.zeroize()
+    p_in.zeroize()
+    p_out.zeroize()
+    out
+}
+
+/// RFC 5246 Section 5 `PRF(secret, label, seed) = P_hash(secret, label + seed)`.
+pub fn tls12_prf(
+    hash: TlsHashAlg,
+    secret: [u8],
+    label: str,
+    seed: [u8],
+    out_len: u64,
+) -> std.bytes.Bytes {
+    let label_seed = std.bytes.Bytes.with_capacity(label.len() + seed.len())
+    label_seed.push_str(label)
+    label_seed.push_bytes(seed)
+    let out = tls12_p_hash(hash, secret, label_seed.view_of(), out_len)
+    label_seed.zeroize()
+    out
+}
+
+/// Derives the raw TLS 1.2 key block (`PRF(master_secret, "key expansion", server_random || client_random)`).
+pub fn derive_tls12_key_block(
+    cipher_suite: u16,
+    master_secret: [u8],
+    server_random: [u8],
+    client_random: [u8],
+) -> std.bytes.Bytes fails { DecryptError } {
+    let .Some(params) = tls12_cipher_params(cipher_suite) else {
+        fail .UnsupportedCipherSuite { cipher_suite }
+    }
+    if master_secret.len() != TLS12_MASTER_SECRET_LEN {
+        fail .InvalidSecretLength { expected: TLS12_MASTER_SECRET_LEN, actual: master_secret.len() }
+    }
+    if server_random.len() != CLIENT_RANDOM_LEN {
+        fail .InvalidRandomLength { actual: server_random.len() }
+    }
+    if client_random.len() != CLIENT_RANDOM_LEN {
+        fail .InvalidRandomLength { actual: client_random.len() }
+    }
+    let seed = std.bytes.Bytes.with_capacity(CLIENT_RANDOM_LEN * 2)
+    seed.push_bytes(server_random)
+    seed.push_bytes(client_random)
+    let total_len = (params.key_len * 2) + (params.fixed_iv_len * 2)
+    let kb = tls12_prf(params.hash, master_secret, "key expansion", seed.view_of(), total_len)
+    seed.zeroize()
+    kb
+}
+
+priv fn slice_to_secret(src: [u8], start: u64, len: u64) -> std.crypto.Secret<std.bytes.Bytes> {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    buf.push_bytes(src[start..(start + len)])
+    std.crypto.Secret.from_mut(mut buf)
+}
+
+/// Derives TLS 1.2 client/server write keys and IVs wrapped in `std.crypto.Secret`.
+pub fn derive_tls12_traffic_keys(
+    cipher_suite: u16,
+    master_secret: [u8],
+    server_random: [u8],
+    client_random: [u8],
+) -> Tls12KeyBlock fails { DecryptError } {
+    let .Some(params) = tls12_cipher_params(cipher_suite) else {
+        fail .UnsupportedCipherSuite { cipher_suite }
+    }
+    let raw = derive_tls12_key_block(cipher_suite, master_secret, server_random, client_random)?
+    let rv = raw.view_of()
+    let kl = params.key_len
+    let il = params.fixed_iv_len
+    let ckey = slice_to_secret(rv, 0, kl)
+    let skey = slice_to_secret(rv, kl, kl)
+    let civ = slice_to_secret(rv, kl * 2, il)
+    let siv = slice_to_secret(rv, (kl * 2) + il, il)
+    raw.zeroize()
+    Tls12KeyBlock {
+        cipher_suite,
+        params,
+        client_write_key: ckey,
+        server_write_key: skey,
+        client_write_iv: civ,
+        server_write_iv: siv,
+    }
+}
+
+/// Builds a 12-byte TLS 1.2 AEAD nonce from fixed IV, optional explicit nonce, and sequence number.
+priv fn build_tls12_nonce(
+    params: Tls12CipherParams,
+    fixed_iv: [u8],
+    payload: [u8],
+    seq_num: u64,
+) -> [u8; 12] fails { DecryptError } {
+    if params.explicit_nonce_len == 0 {
+        return xor_seq_into_iv(fixed_iv, seq_num)?
+    }
+    if fixed_iv.len() != TLS12_FIXED_IV_LEN_GCM {
+        fail .InvalidNonceLength { actual: fixed_iv.len() }
+    }
+    if payload.len() < TLS12_EXPLICIT_NONCE_LEN {
+        fail .CiphertextTooShort { length: payload.len(), min: TLS12_EXPLICIT_NONCE_LEN + TLS_AEAD_TAG_LEN }
+    }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..4 {
+        nonce[i] = fixed_iv[i]
+    }
+    for i in 0..8 {
+        nonce[4 + i] = payload[i]
+    }
+    nonce
+}
+
+/// Decrypts a single TLS 1.2 AEAD record and marks the output non-exportable to AI prompts.
+pub fn decrypt_tls12_record(
+    keys: Tls12KeyBlock,
+    from_server: bool,
+    seq_num: u64,
+    record: TlsRecord,
+) -> DecryptedTlsRecord fails { DecryptError } {
+    if record.content_type != CONTENT_TYPE_APPLICATION_DATA {
+        fail .InvalidRecordType { content_type: record.content_type }
+    }
+    let min_len = keys.params.explicit_nonce_len + TLS_AEAD_TAG_LEN
+    if record.payload.len() < min_len {
+        fail .CiphertextTooShort { length: record.payload.len(), min: min_len }
+    }
+    let params = keys.params
+    let nonce_res = if from_server {
+        std.crypto.Secret.with_bytes(keys.server_write_iv) { iv =>
+            try { build_tls12_nonce(params, iv, record.payload, seq_num)? }
+        }
+    } else {
+        std.crypto.Secret.with_bytes(keys.client_write_iv) { iv =>
+            try { build_tls12_nonce(params, iv, record.payload, seq_num)? }
+        }
+    }
+    let nonce = nonce_res?
+    let sealed = record.payload[params.explicit_nonce_len..record.payload.len()]
+    let plain_len = sealed.len() - TLS_AEAD_TAG_LEN
+    if plain_len > 65535 {
+        fail .InputTooLong
+    }
+
+    let aad = std.bytes.Bytes.with_capacity(13)
+    aad.push_u64_be(seq_num)
+    aad.push_byte(record.content_type)
+    aad.push_u16_be(record.version_raw)
+    aad.push_u16_be(plain_len.to_u16())
+
+    let plain_buf = std.bytes.Bytes.with_capacity(plain_len)
+    let open_res = if from_server {
+        std.crypto.Secret.with_bytes(keys.server_write_key) { key =>
+            try { open_aead(params.aead, key, nonce, aad.view_of(), sealed, mut plain_buf)? }
+        }
+    } else {
+        std.crypto.Secret.with_bytes(keys.client_write_key) { key =>
+            try { open_aead(params.aead, key, nonce, aad.view_of(), sealed, mut plain_buf)? }
+        }
+    }
+    open_res?
+    DecryptedTlsRecord {
+        inner_content_type: record.content_type,
+        seq_num,
+        plaintext: plain_buf.into_vec(),
+        export_policy: .NonExportableToAi,
+        ai_exportable: false,
+    }
+}
+
+/// Decrypts a sequence of TLS 1.2 `application_data` records into a non-exportable stream.
+pub fn decrypt_tls12_stream(
+    keys: Tls12KeyBlock,
+    from_server: bool,
+    records: [TlsRecord],
+) -> DecryptedStream fails { DecryptError } {
+    let out = std.bytes.Bytes.new()
+    let seq: u64 = 0
+    for i in 0..records.len() {
+        let rec = decrypt_tls12_record(keys, from_server, seq, records[i]) catch {
+            err => {
+                out.zeroize()
+                fail err
+            }
+        }
+        out.push_bytes(rec.plaintext)
+        DecryptedTlsRecord.wipe(mut rec)
+        seq += 1
+    }
+    DecryptedStream {
+        plaintext: out.into_vec(),
+        record_count: seq,
+        export_policy: .NonExportableToAi,
+        ai_exportable: false,
+    }
+}
+
+/// Decrypts TLS 1.2 records locally and parses HTTP/2 frames marked non-exportable to AI prompts.
+pub fn decrypt_tls12_http2_frames(
+    keys: Tls12KeyBlock,
+    from_server: bool,
+    records: [TlsRecord],
+) -> DecryptedHttp2Stream fails { DecryptError } {
+    let stream = decrypt_tls12_stream(keys, from_server, records)?
+    let parsed = parse_decrypted_http2_frames(stream) catch {
+        err => {
+            DecryptedStream.wipe(mut stream)
+            fail err
+        }
+    }
+    DecryptedStream.wipe(mut stream)
+    parsed
+}

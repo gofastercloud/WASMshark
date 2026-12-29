@@ -1,0 +1,360 @@
+namespace wireglass.dissect.pipeline
+
+/// Intermediate output from L3 network-layer dissection (indices into `l3_slice`).
+pub struct NetworkStep {
+    pub network: NetworkSummary,
+    pub src_ip: wireglass.dissect.session.IpAddr,
+    pub dst_ip: wireglass.dissect.session.IpAddr,
+    pub proto: u8,
+    pub l4_start: u64,
+    pub l4_end: u64,
+    pub stop: bool,
+}
+
+/// Intermediate output from L4 transport + session + L7 application dissection.
+pub struct TransportStep {
+    pub transport: TransportSummary,
+    pub flow: Option<FlowInfo>,
+    pub app: AppSummary,
+}
+
+/// Maps a link-layer error to a pipeline diagnostic kind.
+pub fn link_error_kind(err: wireglass.dissect.l2l3.LinkError) -> DiagnosticKind {
+    match err {
+        .Truncated { needed: _, available: _ } => .Truncated,
+        .UnsupportedLinkType { link_type: _ } => .Unsupported,
+        .UnsupportedAddressFamily { family: _ } => .Unsupported,
+        _ => .Malformed,
+    }
+}
+
+priv fn network_error_kind(err: wireglass.dissect.l2l3.NetworkError) -> DiagnosticKind {
+    if err is .Truncated { needed: _, available: _ } { .Truncated } else { .Malformed }
+}
+
+priv fn tcp_error_kind(err: wireglass.dissect.l4.TcpError) -> DiagnosticKind {
+    if err is .Truncated { needed: _, available: _ } { .Truncated } else { .Malformed }
+}
+
+priv fn udp_icmp_error_kind(err: wireglass.dissect.l4.UdpIcmpError) -> DiagnosticKind {
+    if err is .Truncated { needed: _, available: _ } { .Truncated } else { .Malformed }
+}
+
+priv fn dns_error_kind(err: wireglass.dissect.dns.DnsError) -> DiagnosticKind {
+    if err is .Truncated { needed: _, available: _ } { .Truncated } else { .Malformed }
+}
+
+priv fn http_error_kind(err: wireglass.dissect.http.HttpError) -> DiagnosticKind {
+    if err is .Truncated { needed: _, available: _ } { .Truncated } else { .Malformed }
+}
+
+priv fn quic_error_kind(err: wireglass.dissect.quic.QuicError) -> DiagnosticKind {
+    match err {
+        .Truncated { needed: _, available: _ } => .Truncated,
+        .UnsupportedVersion { version: _ } => .Unsupported,
+        .UnsupportedPacketType { packet_type: _ } => .Unsupported,
+        .UnsupportedFrameType { frame_type: _ } => .Unsupported,
+        _ => .Malformed,
+    }
+}
+
+/// Dispatches L2 dissection via `wireglass.dissect.l2l3.parse_link`, enforcing
+/// strict network byte order for BSD `LINKTYPE_LOOP` (108).
+pub fn dissect_link(
+    data: [u8],
+    link_type: u32,
+) -> wireglass.dissect.l2l3.LinkFrame fails { wireglass.dissect.l2l3.LinkError } {
+    wireglass.dissect.l2l3.parse_link(link_type, data)?
+}
+
+priv fn copy_slice_to_vec(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..bytes.len() { out.push(bytes[i]) }
+    out
+}
+
+priv fn starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn looks_like_http1(payload: [u8]) -> bool {
+    starts_with_bytes(payload, b"HTTP/") || starts_with_bytes(payload, b"GET ") ||
+        starts_with_bytes(payload, b"POST ") || starts_with_bytes(payload, b"PUT ") ||
+        starts_with_bytes(payload, b"HEAD ") || starts_with_bytes(payload, b"DELETE ") ||
+        starts_with_bytes(payload, b"OPTIONS ") || starts_with_bytes(payload, b"PATCH ") ||
+        starts_with_bytes(payload, b"CONNECT ")
+}
+
+priv fn zero_ip() -> wireglass.dissect.session.IpAddr {
+    .V4(wireglass.dissect.l2l3.Ipv4Addr { b0: 0, b1: 0, b2: 0, b3: 0 })
+}
+
+priv fn stop_network(network: NetworkSummary) -> NetworkStep {
+    NetworkStep { network, src_ip: zero_ip(), dst_ip: zero_ip(), proto: 0, l4_start: 0, l4_end: 0, stop: true }
+}
+
+priv fn dissect_ipv4_layer(l3_slice: [u8], mut diags: Vec<DissectDiagnostic>) -> NetworkStep {
+    let v4_res = try { wireglass.dissect.l2l3.parse_ipv4(l3_slice)? }
+    let .Ok(v4) = v4_res else {
+        if v4_res is .Err(err) {
+            push_diag(mut diags, .Network, network_error_kind(err), "ipv4 dissection failed")
+        }
+        return stop_network(.None)
+    }
+    let payload_len = v4.payload.len()
+    let network = NetworkSummary.Ipv4(Ipv4Summary {
+        header_len: v4.header_len, dscp: v4.dscp, ecn: v4.ecn,
+        total_len: v4.total_len, identification: v4.identification,
+        dont_fragment: v4.dont_fragment, more_fragments: v4.more_fragments,
+        fragment_offset: v4.fragment_offset, ttl: v4.ttl, protocol: v4.protocol,
+        src_ip: v4.src_ip, dst_ip: v4.dst_ip, truncated: v4.truncated, payload_len,
+    })
+    if v4.truncated {
+        push_diag(mut diags, .Network, .Truncated, "ipv4 payload truncated")
+    }
+    if v4.fragment_offset > 0 { return stop_network(network) }
+    NetworkStep {
+        network, src_ip: .V4(v4.src_ip), dst_ip: .V4(v4.dst_ip),
+        proto: v4.protocol, l4_start: v4.header_len, l4_end: v4.header_len + payload_len, stop: false,
+    }
+}
+
+priv fn dissect_ipv6_layer(l3_slice: [u8], mut diags: Vec<DissectDiagnostic>) -> NetworkStep {
+    let v6_res = try { wireglass.dissect.l2l3.parse_ipv6(l3_slice)? }
+    let .Ok(v6) = v6_res else {
+        if v6_res is .Err(err) {
+            push_diag(mut diags, .Network, network_error_kind(err), "ipv6 dissection failed")
+        }
+        return stop_network(.None)
+    }
+    let l4_payload_len = v6.payload.len()
+    let network = NetworkSummary.Ipv6(Ipv6Summary {
+        traffic_class: v6.traffic_class, flow_label: v6.flow_label,
+        payload_len: v6.payload_len, hop_limit: v6.hop_limit,
+        src_ip: v6.src_ip, dst_ip: v6.dst_ip, ext_header_count: v6.ext_header_count,
+        upper_protocol: v6.upper_protocol, truncated: v6.truncated, l4_payload_len,
+    })
+    if v6.truncated {
+        push_diag(mut diags, .Network, .Truncated, "ipv6 payload truncated")
+    }
+    let avail = l3_slice.len() - 40
+    let clamped = if v6.payload_len.to_u64() > avail { avail } else { v6.payload_len.to_u64() }
+    let l4_end = 40 + clamped
+    NetworkStep {
+        network, src_ip: .V6(v6.src_ip), dst_ip: .V6(v6.dst_ip),
+        proto: v6.upper_protocol, l4_start: l4_end - l4_payload_len, l4_end, stop: false,
+    }
+}
+
+/// Dissects the L3 network layer (ARP, IPv4, IPv6) from `l3_slice`.
+pub fn dissect_network(
+    ethertype: u16,
+    l3_slice: [u8],
+    mut diags: Vec<DissectDiagnostic>,
+) -> NetworkStep {
+    if ethertype == wireglass.dissect.l2l3.ETHERTYPE_ARP {
+        let arp_res = try { wireglass.dissect.l2l3.parse_arp(l3_slice)? }
+        match arp_res {
+            .Ok(arp) => return stop_network(.Arp(arp)),
+            .Err(err) => {
+                push_diag(mut diags, .Network, network_error_kind(err), "arp dissection failed")
+                return stop_network(.None)
+            }
+        }
+    }
+    if ethertype == wireglass.dissect.l2l3.ETHERTYPE_IPV4 {
+        return dissect_ipv4_layer(l3_slice, mut diags)
+    }
+    if ethertype == wireglass.dissect.l2l3.ETHERTYPE_IPV6 {
+        return dissect_ipv6_layer(l3_slice, mut diags)
+    }
+    push_diag(mut diags, .Network, .Unsupported, "unsupported ethertype")
+    stop_network(.None)
+}
+
+priv fn dissect_udp_app(
+    src_port: u16,
+    dst_port: u16,
+    payload: [u8],
+    mut diags: Vec<DissectDiagnostic>,
+) -> AppSummary {
+    if payload.is_empty() { return .None }
+    if src_port == 53 || dst_port == 53 || src_port == 5353 || dst_port == 5353 {
+        match try { wireglass.dissect.dns.parse_dns(payload)? } {
+            .Ok(msg) => return .Dns(msg),
+            .Err(err) => {
+                push_diag(mut diags, .Application, dns_error_kind(err), "dns dissection failed")
+                return .None
+            }
+        }
+    }
+    let is_quic_port = src_port == 443 || dst_port == 443
+    if (is_quic_port && (payload[0] & 0x80) != 0) || wireglass.dissect.quic.is_quic_long_header(payload) {
+        match try { wireglass.dissect.quic.parse_quic_long_header(payload)? } {
+            .Ok(hdr) => return .Quic(QuicSummary {
+                fixed_bit: hdr.fixed_bit, packet_type: hdr.packet_type, version: hdr.version,
+                dcid: copy_slice_to_vec(hdr.dcid), scid: copy_slice_to_vec(hdr.scid),
+                token_len: hdr.token.len(), payload_len: hdr.payload_len,
+                pn_offset: hdr.pn_offset, packet_len: hdr.packet_len,
+            }),
+            .Err(err) => {
+                push_diag(mut diags, .Application, quic_error_kind(err), "quic dissection failed")
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn dissect_tcp_app(
+    src_port: u16,
+    dst_port: u16,
+    payload: [u8],
+    mut diags: Vec<DissectDiagnostic>,
+) -> AppSummary {
+    if payload.is_empty() { return .None }
+    if wireglass.dissect.http.is_http2_preface(payload) { return .Http2Preface }
+    let is_http_port = src_port == 80 || dst_port == 80 || src_port == 8080 || dst_port == 8080
+    if is_http_port || looks_like_http1(payload) {
+        match try { wireglass.dissect.http.parse_http1(payload)? } {
+            .Ok(msg) => return .Http1(Http1Summary {
+                kind: msg.kind, method: msg.method, target: msg.target,
+                version: msg.version, status_code: msg.status_code, reason: msg.reason,
+                headers: msg.headers, body_len: msg.body.len(),
+            }),
+            .Err(err) => {
+                push_diag(mut diags, .Application, http_error_kind(err), "http dissection failed")
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn observe_l4_flow(
+    src_ip: wireglass.dissect.session.IpAddr,
+    dst_ip: wireglass.dissect.session.IpAddr,
+    proto: u8,
+    src_port: u16,
+    dst_port: u16,
+    byte_len: u64,
+    timestamp_ns: u64,
+    tcp: Option<wireglass.dissect.session.TcpObservation>,
+    mut tracker: wireglass.dissect.session.SessionTracker,
+) -> FlowInfo {
+    let obs = wireglass.dissect.session.PacketObservation {
+        src_ip, dst_ip, proto, src_port, dst_port, byte_len, timestamp_ns, tcp,
+    }
+    let f = tracker.observe_flow(obs)
+    FlowInfo { key: f.key, direction: f.direction, tcp_retransmission: f.tcp_retransmission }
+}
+
+/// Dissects a TCP segment, updates `tracker`, and dispatches L7 TCP application dissection.
+pub fn dissect_tcp_layer(
+    src_ip: wireglass.dissect.session.IpAddr,
+    dst_ip: wireglass.dissect.session.IpAddr,
+    proto: u8,
+    l4_slice: [u8],
+    frame_len: u64,
+    timestamp_ns: u64,
+    mut tracker: wireglass.dissect.session.SessionTracker,
+    mut diags: Vec<DissectDiagnostic>,
+) -> TransportStep {
+    let tcp_res = try { wireglass.dissect.l4.parse_tcp(l4_slice)? }
+    let .Ok(tcp) = tcp_res else {
+        if tcp_res is .Err(err) {
+            push_diag(mut diags, .Transport, tcp_error_kind(err), "tcp dissection failed")
+        }
+        return TransportStep { transport: .None, flow: .None, app: .None }
+    }
+    let payload_len = tcp.payload.len()
+    let transport = TransportSummary.Tcp(TcpSummary {
+        src_port: tcp.src_port, dst_port: tcp.dst_port, seq: tcp.seq, ack: tcp.ack,
+        data_offset: tcp.data_offset, header_len: tcp.header_len, flags: tcp.flags,
+        window: tcp.window, options: tcp.options, payload_len,
+    })
+    let tcp_obs = wireglass.dissect.session.TcpObservation {
+        seq: tcp.seq, ack: tcp.ack, payload_len: payload_len.to_u32(), flags: tcp.flags,
+    }
+    let flow = observe_l4_flow(src_ip, dst_ip, proto, tcp.src_port, tcp.dst_port, frame_len, timestamp_ns, .Some(tcp_obs), mut tracker)
+    let app = dissect_tcp_app(tcp.src_port, tcp.dst_port, tcp.payload, mut diags)
+    TransportStep { transport, flow: .Some(flow), app }
+}
+
+priv fn dissect_udp_layer(
+    src_ip: wireglass.dissect.session.IpAddr,
+    dst_ip: wireglass.dissect.session.IpAddr,
+    proto: u8,
+    l4_slice: [u8],
+    frame_len: u64,
+    timestamp_ns: u64,
+    mut tracker: wireglass.dissect.session.SessionTracker,
+    mut diags: Vec<DissectDiagnostic>,
+) -> TransportStep {
+    let udp_res = try { wireglass.dissect.l4.parse_udp(l4_slice)? }
+    let .Ok(udp) = udp_res else {
+        if udp_res is .Err(err) {
+            push_diag(mut diags, .Transport, udp_icmp_error_kind(err), "udp dissection failed")
+        }
+        return TransportStep { transport: .None, flow: .None, app: .None }
+    }
+    let transport = TransportSummary.Udp(UdpSummary {
+        src_port: udp.src_port, dst_port: udp.dst_port,
+        length: udp.length, checksum: udp.checksum, payload_len: udp.payload.len(),
+    })
+    let flow = observe_l4_flow(src_ip, dst_ip, proto, udp.src_port, udp.dst_port, frame_len, timestamp_ns, .None, mut tracker)
+    let app = dissect_udp_app(udp.src_port, udp.dst_port, udp.payload, mut diags)
+    TransportStep { transport, flow: .Some(flow), app }
+}
+
+priv fn dissect_icmp_step(
+    icmp_res: Result<wireglass.dissect.l4.IcmpPacket, wireglass.dissect.l4.UdpIcmpError>,
+    label: str,
+    mut diags: Vec<DissectDiagnostic>,
+) -> TransportStep {
+    match icmp_res {
+        .Ok(icmp) => TransportStep {
+            transport: .Icmp(IcmpSummary {
+                version: icmp.version, icmp_type: icmp.icmp_type, code: icmp.code,
+                checksum: icmp.checksum, echo: icmp.echo, dest_unreach: icmp.dest_unreach,
+                payload_len: icmp.payload.len(),
+            }),
+            flow: .None, app: .None,
+        },
+        .Err(err) => {
+            push_diag(mut diags, .Transport, udp_icmp_error_kind(err), label)
+            TransportStep { transport: .None, flow: .None, app: .None }
+        }
+    }
+}
+
+/// Dispatches L4 transport dissection, session tracking, and L7 application parsing.
+pub fn dissect_transport(
+    proto: u8,
+    src_ip: wireglass.dissect.session.IpAddr,
+    dst_ip: wireglass.dissect.session.IpAddr,
+    l4_slice: [u8],
+    frame_len: u64,
+    timestamp_ns: u64,
+    mut tracker: wireglass.dissect.session.SessionTracker,
+    mut diags: Vec<DissectDiagnostic>,
+) -> TransportStep {
+    if proto == wireglass.dissect.l2l3.IP_PROTO_TCP {
+        return dissect_tcp_layer(src_ip, dst_ip, proto, l4_slice, frame_len, timestamp_ns, mut tracker, mut diags)
+    }
+    if proto == wireglass.dissect.l2l3.IP_PROTO_UDP {
+        return dissect_udp_layer(src_ip, dst_ip, proto, l4_slice, frame_len, timestamp_ns, mut tracker, mut diags)
+    }
+    if proto == wireglass.dissect.l2l3.IP_PROTO_ICMP {
+        return dissect_icmp_step(try { wireglass.dissect.l4.parse_icmp(l4_slice)? }, "icmp dissection failed", mut diags)
+    }
+    if proto == wireglass.dissect.l2l3.IP_PROTO_ICMPV6 {
+        return dissect_icmp_step(try { wireglass.dissect.l4.parse_icmpv6(l4_slice)? }, "icmpv6 dissection failed", mut diags)
+    }
+    push_diag(mut diags, .Transport, .Unsupported, "unsupported ip protocol")
+    TransportStep { transport: .None, flow: .None, app: .None }
+}

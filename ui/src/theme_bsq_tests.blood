@@ -1,0 +1,196 @@
+/// WCAG AAA contrast, swatch parity, accessibility toggle, and headless scene tests
+/// for Wireglass's BorderSquirrel Design System integration (pure 1P `pkg/color` + `pkg/ui`,
+/// zero wall-clock sleeps).
+namespace wireglass.ui
+
+@derive(Copy, Eq)
+priv enum TestMsg {
+    Primary
+    Secondary
+    ToggleMotion
+    ToggleContrast
+}
+
+@derive(Copy)
+priv struct CockpitModel {
+    target: BdsTarget = .Wireglass
+    prefs: CockpitPrefs = CockpitPrefs {}
+    primary_clicks: u64 = 0
+    secondary_clicks: u64 = 0
+}
+
+impl ui.App<TestMsg> for CockpitModel {
+    fn draw(s: CockpitModel, mut v: ui.View<TestMsg>) {
+        let t = cockpit_theme(s.target, s.prefs)
+        let samples: [f32; 4] = [2.4, 3.8, 3.1, 4.2]
+        cockpit_shell(mut v, "shell", s.target, s.prefs, t) { mut v =>
+            cockpit_header(mut v, "hdr", s.target, "Wireglass Cockpit", "Pure-Blood 0.0.25", "Live", .Success, t)
+            cockpit_a11y_toggles(mut v, "a11y", s.prefs, t, .ToggleMotion, .ToggleContrast)
+            cockpit_target_chips(mut v, "targets", s.target, t)
+            let spec = MetricSpec { kicker: "FRAME P95", value: "4.2 ms", note: "Nominal", role: .Success }
+            cockpit_spark_card(mut v, "latency", spec, samples, t, s.prefs.reduced_motion)
+            cockpit_status_banner(mut v, "banner", "Telemetry nominal", "All streams locked to Obsidian Noir.", .Success, t)
+            cockpit_progress_ring(mut v, "budget", "Budget", 0.72, .Accent, t)
+            cockpit_action_bar(mut v, "actions", "Inspect", "Export", t, .Primary, .Secondary)
+        }
+    }
+
+    fn on(mut s: CockpitModel, msg: TestMsg, mut _cmds: ui.Cmds<TestMsg>) {
+        match msg {
+            .Primary => s.primary_clicks += 1
+            .Secondary => s.secondary_clicks += 1
+            .ToggleMotion => s.prefs.reduced_motion = !s.prefs.reduced_motion
+            .ToggleContrast => s.prefs.high_contrast = !s.prefs.high_contrast
+        }
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 { return .Some((b - 48).to_u32()) }
+    if b >= 65 && b <= 70 { return .Some((b - 55).to_u32()) }
+    if b >= 97 && b <= 102 { return .Some((b - 87).to_u32()) }
+    .None
+}
+
+priv fn parse_hex_color(hex: str) -> Option<color.Rgba> {
+    if hex.len() != 7 || hex.byte(0) != 35 { return .None }
+    let r = (hex_nibble(hex.byte(1))? * 16 + hex_nibble(hex.byte(2))?) << 24
+    let g = (hex_nibble(hex.byte(3))? * 16 + hex_nibble(hex.byte(4))?) << 16
+    let b = (hex_nibble(hex.byte(5))? * 16 + hex_nibble(hex.byte(6))?) << 8
+    .Some(bds_rgba32(r | g | b | 0xFFu32))
+}
+
+priv fn channel_close(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn color_close(a: color.Rgba, b: color.Rgba, tol: f32) -> bool {
+    channel_close(a.r, b.r, tol)
+        && channel_close(a.g, b.g, tol)
+        && channel_close(a.b, b.b, tol)
+        && channel_close(a.a, b.a, tol)
+}
+
+test "canonical contrast invariants pass for all targets" {
+    let targets: [BdsTarget; 4] = [.Playground, .JugularWebUi, .Wireglass, .Pacemaker]
+    for target in targets {
+        let t = bds_theme(target)
+        assert(t.is_dark())
+        assert(t.preset == "ironbark-obsidian")
+        assert(bds_contrast_ok(t))
+        assert(bds_contrast(text_primary(), obsidian_void()) >= 7.0)
+        assert(bds_contrast(text_primary(), obsidian_surface()) >= 7.0)
+        assert(bds_contrast(crimson_text(), obsidian_surface()) >= 7.0)
+        assert(bds_contrast(cyan_core(), obsidian_surface()) >= 7.0)
+        assert(bds_contrast(telemetry_pacing(), obsidian_surface()) >= 7.0)
+    }
+}
+
+test "high contrast mode meets strict WCAG AAA across all UI roles" {
+    let hc_prefs = CockpitPrefs { high_contrast: true }
+    let t = cockpit_theme(.Wireglass, hc_prefs)
+    assert(t.is_dark())
+    assert(t.high_contrast)
+    assert(high_contrast_ok(t))
+    assert(bds_contrast(hc_crimson_text(), hc_surface()) >= 7.0)
+    assert(bds_contrast(hc_crimson_text(), hc_void()) >= 7.0)
+    let gp = gpu_palette(hc_prefs)
+    assert(bds_contrast(gp.selection, gp.clear_bg) >= 7.0)
+    assert(bds_contrast(gp.anomaly, gp.clear_bg) >= 7.0)
+    assert(bds_contrast(gp.pqc_flow, gp.clear_bg) >= 7.0)
+    assert(bds_contrast(gp.grid_line, gp.clear_bg) >= 7.0)
+}
+
+test "oklch swatch palette matches canonical hex references" {
+    let swatches = palette_swatches()
+    assert(swatches.len() == 21)
+    for sw in swatches {
+        assert(sw.css_var.starts_with("--bds-"))
+        assert(!sw.css_var.contains("bsq"))
+        let .Some(expected) = parse_hex_color(sw.hex_value) else {
+            assert(false)
+            continue
+        }
+        assert(color_close(sw.color, expected, 0.03))
+    }
+    assert(color_close(bds_mix_oklab(obsidian_void(), cyan_core(), 0.0), obsidian_void(), 0.002))
+    assert(color_close(bds_mix_oklab(obsidian_void(), cyan_core(), 1.0), cyan_core(), 0.002))
+}
+
+test "target secondary accents and ids match contract" {
+    assert(BdsTarget.Playground.id() == "bordersquirrel-playground-noir")
+    assert(BdsTarget.JugularWebUi.id() == "jugular-webui-noir")
+    assert(BdsTarget.Wireglass.id() == "wireglass-bds-obsidian")
+    assert(BdsTarget.Pacemaker.id() == "pacemaker-webui-noir")
+    assert(target_secondary_accent(.Wireglass) == cyan_core())
+    assert(target_secondary_accent(.Pacemaker) == telemetry_pacing())
+}
+
+test "theme json round trips through BdsThemeDocument" {
+    let json = bds_theme_json(.Wireglass)
+    assert(json.contains("ironbark-obsidian"))
+    assert(json.contains("Dark") || json.contains("dark"))
+    let doc = bds_theme_from_json(json)?
+    let resolved = doc.resolve()
+    assert(resolved.is_dark())
+    assert(resolved.preset == "ironbark-obsidian")
+    assert(bds_contrast_ok(resolved))
+    let ui_t = resolved.to_ui_theme()
+    assert(ui_t.bg == bds_ink(resolved.background))
+}
+
+test "typography scale, brand motif, and motion prefs obey contract" {
+    let ts = canonical_type_scale()
+    assert(ts.caption_pt == 12.0)
+    assert(ts.body_sm_pt == 14.0)
+    assert(ts.body_pt == 16.0)
+    assert(ts.heading_pt == 20.0)
+    assert(ts.title_pt == 30.0)
+    assert(ts.display_pt == 36.0)
+    assert(ts.line_height_ratio == 1.5)
+
+    let spec = bds_brand_spec()
+    assert(spec.watermark_opacity >= 0.03 && spec.watermark_opacity <= 0.06)
+    assert(!spec.monogram_path.is_empty())
+    assert(!spec.tail_divider_path.is_empty())
+    assert(spec.monogram_viewbox == "0 0 24 24")
+    assert(bds_island_spec(.Wireglass).mount_id == "bds-wireglass-island")
+
+    let reduced = CockpitPrefs { reduced_motion: true, high_contrast: true }
+    let adjusted = brand_spec_for(reduced)
+    assert(adjusted.tail_flick_deg == 0.0)
+    assert(adjusted.watermark_opacity == 0.0)
+    assert(reduced.motion_pref() == .Reduced)
+    assert((CockpitPrefs {}).motion_pref() == .Full)
+    let t_red = cockpit_theme(.Wireglass, reduced)
+    assert(t_red.scroll_behavior == .Instant)
+}
+
+test "cockpit widgets render and dispatch actions and a11y toggles" {
+    let scene = ui.Scene.open<TestMsg>(256, 960.0, 640.0)
+    let model = CockpitModel {}
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    scene.step_outline(model, mut shell, text)
+    assert(scene.a11y_count() > 0)
+    assert(shell.quads > 0)
+    assert(shell.strokes > 0)
+
+    let marker = ui.key("shell").child("content").child("target-marker")
+    let primary_id = marker.child("actions").child("primary")
+    let secondary_id = marker.child("actions").child("secondary")
+    let motion_id = marker.child("a11y").child("reduced-motion").child("action")
+    let contrast_id = marker.child("a11y").child("high-contrast").child("action")
+
+    scene.input(mut model, .Activate { id: primary_id })
+    assert(model.primary_clicks == 1)
+    scene.input(mut model, .Activate { id: secondary_id })
+    assert(model.secondary_clicks == 1)
+    scene.input(mut model, .Activate { id: motion_id })
+    assert(model.prefs.reduced_motion)
+    scene.input(mut model, .Activate { id: contrast_id })
+    assert(model.prefs.high_contrast)
+
+    scene.step_outline(model, mut shell, text)
+    assert(scene.a11y_count() > 0)
+}

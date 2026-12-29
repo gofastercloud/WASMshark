@@ -1,4 +1,4 @@
-namespace wasmshark.dissect.http
+namespace wireglass.dissect.http
 
 /// Maximum byte length allowed for a single HTTP/1.1 start line or header line.
 pub const MAX_HTTP_LINE_LEN: u64 = 8192
@@ -77,7 +77,7 @@ pub struct Http2Frame {
     pub payload: [u8],
 }
 
-priv fn http_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> HttpError {
+priv fn http_from_cursor_err(err: wireglass.dissect.cursor.CursorError) -> HttpError {
     match err {
         .Truncated { needed, available } => .Truncated { needed, available },
         .Overflow => .MalformedStartLine,
@@ -87,7 +87,7 @@ priv fn http_from_cursor_err(err: wasmshark.dissect.cursor.CursorError) -> HttpE
 }
 
 /// Reads a single LF-terminated (or CRLF-terminated) line up to `MAX_HTTP_LINE_LEN`.
-priv fn read_bounded_line(data: [u8], mut r: wasmshark.dissect.cursor.ByteReader) -> [u8] fails { HttpError } {
+priv fn read_bounded_line(data: [u8], mut r: wireglass.dissect.cursor.ByteReader) -> [u8] fails { HttpError } {
     let start = r.pos()
     if start >= data.len() {
         fail .Truncated { needed: 1, available: 0 }
@@ -161,70 +161,90 @@ priv fn starts_with_http_slash(bytes: [u8]) -> bool {
         bytes[4] == 0x2F
 }
 
-/// Parses an HTTP/1.x request or response message (start line, bounded headers, body).
-pub fn parse_http1(data: [u8]) -> Http1Message fails { HttpError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
-    let start_line = read_bounded_line(data, mut r)?
+priv struct Http1StartLine {
+    kind: Http1Kind,
+    method: Option<str>,
+    target: Option<str>,
+    version: str,
+    status_code: Option<u16>,
+    reason: Option<str>,
+}
+
+priv fn parse_http1_response_line(start_line: [u8]) -> Http1StartLine fails { HttpError } {
+    let .Some(sp1) = find_byte(start_line, 0x20) else {
+        fail .MalformedStartLine
+    }
+    let ver_bytes = start_line[0..sp1]
+    if ver_bytes.len() < 8 {
+        fail .MalformedStartLine
+    }
+    let version = std.text.from_utf8_lossy(ver_bytes)
+    let rest = start_line[(sp1 + 1)..start_line.len()]
+    let status_code: u16 = 0
+    let reason: str = ""
+    match find_byte(rest, 0x20) {
+        .Some(sp2) => {
+            status_code = parse_status_code(rest[0..sp2])?
+            reason = std.text.from_utf8_lossy(trim_ows(rest[(sp2 + 1)..rest.len()]))
+        }
+        .None => {
+            status_code = parse_status_code(rest)?
+        }
+    }
+    Http1StartLine {
+        kind: .Response,
+        method: .None,
+        target: .None,
+        version,
+        status_code: .Some(status_code),
+        reason: .Some(reason),
+    }
+}
+
+priv fn parse_http1_request_line(start_line: [u8]) -> Http1StartLine fails { HttpError } {
+    let .Some(sp1) = find_byte(start_line, 0x20) else {
+        fail .MalformedStartLine
+    }
+    if sp1 == 0 {
+        fail .MalformedStartLine
+    }
+    let method_bytes = start_line[0..sp1]
+    let rest = start_line[(sp1 + 1)..start_line.len()]
+    let .Some(sp2) = find_byte(rest, 0x20) else {
+        fail .MalformedStartLine
+    }
+    if sp2 == 0 {
+        fail .MalformedStartLine
+    }
+    let target_bytes = rest[0..sp2]
+    let ver_bytes = rest[(sp2 + 1)..rest.len()]
+    if !starts_with_http_slash(ver_bytes) || ver_bytes.len() < 8 {
+        fail .MalformedStartLine
+    }
+    Http1StartLine {
+        kind: .Request,
+        method: .Some(std.text.from_utf8_lossy(method_bytes)),
+        target: .Some(std.text.from_utf8_lossy(target_bytes)),
+        version: std.text.from_utf8_lossy(ver_bytes),
+        status_code: .None,
+        reason: .None,
+    }
+}
+
+priv fn parse_http1_start_line(start_line: [u8]) -> Http1StartLine fails { HttpError } {
     if start_line.is_empty() {
         fail .MalformedStartLine
     }
-
-    let kind: Http1Kind = .Request
-    let method: Option<str> = .None
-    let target: Option<str> = .None
-    let version: str = ""
-    let status_code: Option<u16> = .None
-    let reason: Option<str> = .None
-
     if starts_with_http_slash(start_line) {
-        kind = .Response
-        let .Some(sp1) = find_byte(start_line, 0x20) else {
-            fail .MalformedStartLine
-        }
-        let ver_bytes = start_line[0..sp1]
-        if ver_bytes.len() < 8 {
-            fail .MalformedStartLine
-        }
-        version = std.text.from_utf8_lossy(ver_bytes)
-        let rest = start_line[(sp1 + 1)..start_line.len()]
-        match find_byte(rest, 0x20) {
-            .Some(sp2) => {
-                let code = parse_status_code(rest[0..sp2])?
-                status_code = .Some(code)
-                let reason_bytes = trim_ows(rest[(sp2 + 1)..rest.len()])
-                reason = .Some(std.text.from_utf8_lossy(reason_bytes))
-            }
-            .None => {
-                let code = parse_status_code(rest)?
-                status_code = .Some(code)
-                reason = .Some("")
-            }
-        }
-    } else {
-        let .Some(sp1) = find_byte(start_line, 0x20) else {
-            fail .MalformedStartLine
-        }
-        if sp1 == 0 {
-            fail .MalformedStartLine
-        }
-        let method_bytes = start_line[0..sp1]
-        let rest = start_line[(sp1 + 1)..start_line.len()]
-        let .Some(sp2) = find_byte(rest, 0x20) else {
-            fail .MalformedStartLine
-        }
-        if sp2 == 0 {
-            fail .MalformedStartLine
-        }
-        let target_bytes = rest[0..sp2]
-        let ver_bytes = rest[(sp2 + 1)..rest.len()]
-        if !starts_with_http_slash(ver_bytes) || ver_bytes.len() < 8 {
-            fail .MalformedStartLine
-        }
-        method = .Some(std.text.from_utf8_lossy(method_bytes))
-        target = .Some(std.text.from_utf8_lossy(target_bytes))
-        version = std.text.from_utf8_lossy(ver_bytes)
+        return parse_http1_response_line(start_line)?
     }
+    parse_http1_request_line(start_line)?
+}
 
+priv fn parse_http1_headers(
+    data: [u8],
+    mut r: wireglass.dissect.cursor.ByteReader,
+) -> Vec<HttpHeader> fails { HttpError } {
     let headers: Vec<HttpHeader> = []
     loop {
         let line = read_bounded_line(data, mut r)?
@@ -244,18 +264,25 @@ pub fn parse_http1(data: [u8]) -> Http1Message fails { HttpError } {
         if name.is_empty() {
             fail .MalformedHeader
         }
-        let val_bytes = trim_ows(line[(colon + 1)..line.len()])
-        let value = std.text.from_utf8_lossy(val_bytes)
+        let value = std.text.from_utf8_lossy(trim_ows(line[(colon + 1)..line.len()]))
         headers.push(HttpHeader { name, value })
     }
+    headers
+}
+
+/// Parses an HTTP/1.x request or response message (start line, bounded headers, body).
+pub fn parse_http1(data: [u8]) -> Http1Message fails { HttpError } {
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
+    let start = parse_http1_start_line(read_bounded_line(data, mut r)?)?
+    let headers = parse_http1_headers(data, mut r)?
 
     Http1Message {
-        kind,
-        method,
-        target,
-        version,
-        status_code,
-        reason,
+        kind: start.kind,
+        method: start.method,
+        target: start.target,
+        version: start.version,
+        status_code: start.status_code,
+        reason: start.reason,
         headers,
         body: data[r.pos()..data.len()],
     }
@@ -277,7 +304,7 @@ pub fn is_http2_preface(data: [u8]) -> bool {
 }
 
 priv fn read_http2_frame_header_from_reader(
-    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut r: wireglass.dissect.cursor.ByteReader,
 ) -> Http2FrameHeader fails { HttpError } {
     if r.remaining() < HTTP2_FRAME_HEADER_LEN {
         fail .Truncated { needed: HTTP2_FRAME_HEADER_LEN, available: r.remaining() }
@@ -295,13 +322,13 @@ priv fn read_http2_frame_header_from_reader(
 
 /// Parses a 9-byte HTTP/2 frame header.
 pub fn parse_http2_frame_header(data: [u8]) -> Http2FrameHeader fails { HttpError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     read_http2_frame_header_from_reader(mut r)?
 }
 
 /// Parses a 9-byte HTTP/2 frame header and its bounded `length`-byte payload.
 pub fn parse_http2_frame(data: [u8]) -> Http2Frame fails { HttpError } {
-    let r = wasmshark.dissect.cursor.ByteReader.new(data)
+    let r = wireglass.dissect.cursor.ByteReader.new(data)
     let header = read_http2_frame_header_from_reader(mut r)?
     let len = header.length.to_u64()
     if r.remaining() < len {

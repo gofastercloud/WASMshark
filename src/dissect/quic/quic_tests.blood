@@ -1,8 +1,8 @@
-namespace wasmshark.dissect.quic
+namespace wireglass.dissect.quic
 
 test "read_varint 1, 2, 4, and 8 byte RFC 9000 encodings" {
     // 1-byte: 0x25 -> 37
-    let r1 = wasmshark.dissect.cursor.ByteReader.new(b"\x25")
+    let r1 = wireglass.dissect.cursor.ByteReader.new(b"\x25")
     let .Ok(v1) = try { read_varint(mut r1)? } else {
         assert false
         return
@@ -11,7 +11,7 @@ test "read_varint 1, 2, 4, and 8 byte RFC 9000 encodings" {
     assert r1.pos() == 1
 
     // 2-byte: 0x7B 0xBD -> 15293
-    let r2 = wasmshark.dissect.cursor.ByteReader.new(b"\x7B\xBD")
+    let r2 = wireglass.dissect.cursor.ByteReader.new(b"\x7B\xBD")
     let .Ok(v2) = try { read_varint(mut r2)? } else {
         assert false
         return
@@ -20,7 +20,7 @@ test "read_varint 1, 2, 4, and 8 byte RFC 9000 encodings" {
     assert r2.pos() == 2
 
     // 4-byte: 0x9D 0x7F 0x3E 0x7D -> 494878333
-    let r4 = wasmshark.dissect.cursor.ByteReader.new(b"\x9D\x7F\x3E\x7D")
+    let r4 = wireglass.dissect.cursor.ByteReader.new(b"\x9D\x7F\x3E\x7D")
     let .Ok(v4) = try { read_varint(mut r4)? } else {
         assert false
         return
@@ -29,7 +29,7 @@ test "read_varint 1, 2, 4, and 8 byte RFC 9000 encodings" {
     assert r4.pos() == 4
 
     // 8-byte: 0xC2 0x19 0x7C 0x5E 0xFF 0x14 0xE8 0x8C -> 151288809941952652
-    let r8 = wasmshark.dissect.cursor.ByteReader.new(b"\xC2\x19\x7C\x5E\xFF\x14\xE8\x8C")
+    let r8 = wireglass.dissect.cursor.ByteReader.new(b"\xC2\x19\x7C\x5E\xFF\x14\xE8\x8C")
     let .Ok(v8) = try { read_varint(mut r8)? } else {
         assert false
         return
@@ -39,7 +39,7 @@ test "read_varint 1, 2, 4, and 8 byte RFC 9000 encodings" {
 }
 
 test "read_varint rejects empty and truncated encodings" {
-    let r_empty = wasmshark.dissect.cursor.ByteReader.new(b"")
+    let r_empty = wireglass.dissect.cursor.ByteReader.new(b"")
     let .Err(e_empty) = try { read_varint(mut r_empty)? } else {
         assert false
         return
@@ -47,7 +47,7 @@ test "read_varint rejects empty and truncated encodings" {
     assert e_empty == .Truncated { needed: 1, available: 0 }
 
     // 8-byte prefix (0xC0) with only 4 bytes available
-    let r_trunc = wasmshark.dissect.cursor.ByteReader.new(b"\xC0\x01\x02\x03")
+    let r_trunc = wireglass.dissect.cursor.ByteReader.new(b"\xC0\x01\x02\x03")
     let .Err(e_trunc) = try { read_varint(mut r_trunc)? } else {
         assert false
         return

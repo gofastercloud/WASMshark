@@ -1,20 +1,20 @@
-namespace wasmshark.dissect.session
+namespace wireglass.dissect.session
 
 priv fn test_sip_key() -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
 }
 
 priv fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
-    .V4(wasmshark.dissect.l2l3.Ipv4Addr { b0: a, b1: b, b2: c, b3: d })
+    .V4(wireglass.dissect.l2l3.Ipv4Addr { b0: a, b1: b, b2: c, b3: d })
 }
 
-priv fn tcp_flags(syn: bool, ack: bool, fin: bool, rst: bool) -> wasmshark.dissect.l4.TcpFlags {
+priv fn tcp_flags(syn: bool, ack: bool, fin: bool, rst: bool) -> wireglass.dissect.l4.TcpFlags {
     let raw: u8 =
         (if syn { 0x02 } else { 0 }) |
         (if ack { 0x10 } else { 0 }) |
         (if fin { 0x01 } else { 0 }) |
         (if rst { 0x04 } else { 0 })
-    wasmshark.dissect.l4.TcpFlags.from_byte(raw)
+    wireglass.dissect.l4.TcpFlags.from_byte(raw)
 }
 
 test "canonical_flow_key and session_id_for_key are direction-invariant" {
@@ -32,8 +32,8 @@ test "canonical_flow_key and session_id_for_key are direction-invariant" {
     assert k_fwd != k_udp
 
     // IPv6 symmetry
-    let v6_a = IpAddr.V6(wasmshark.dissect.l2l3.Ipv6Addr { hi: 0x20010db800000000, lo: 1 })
-    let v6_b = IpAddr.V6(wasmshark.dissect.l2l3.Ipv6Addr { hi: 0xfe80000000000000, lo: 2 })
+    let v6_a = IpAddr.V6(wireglass.dissect.l2l3.Ipv6Addr { hi: 0x20010db800000000, lo: 1 })
+    let v6_b = IpAddr.V6(wireglass.dissect.l2l3.Ipv6Addr { hi: 0xfe80000000000000, lo: 2 })
     assert canonical_flow_key(v6_a, v6_b, 6, 8080, 80) == canonical_flow_key(v6_b, v6_a, 6, 80, 8080)
 }
 
@@ -225,4 +225,45 @@ test "observe_flow reports per-packet tcp_retransmission without sticking" {
         return
     }
     assert s.anomalies.retransmission
+}
+
+test "SessionTracker enforces MAX_FLOWS cap and still updates existing flows" {
+    assert MAX_FLOWS == 128_000
+    let tracker = SessionTracker.with_limit(test_sip_key(), 2)
+    let a = ip4(10, 0, 0, 1)
+    let b = ip4(10, 0, 0, 2)
+
+    let (k1, _) = tracker.observe(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 17, src_port: 1001, dst_port: 53,
+        byte_len: 50, timestamp_ns: 10, tcp: .None,
+    })
+    let (_k2, _) = tracker.observe(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 17, src_port: 1002, dst_port: 53,
+        byte_len: 50, timestamp_ns: 20, tcp: .None,
+    })
+    assert tracker.len() == 2
+    assert tracker.dropped_flows() == 0
+
+    // Third distinct flow is rejected once max_flows is reached.
+    let (k3, _) = tracker.observe(PacketObservation {
+        src_ip: a, dst_ip: b, proto: 17, src_port: 1003, dst_port: 53,
+        byte_len: 50, timestamp_ns: 30, tcp: .None,
+    })
+    assert tracker.len() == 2
+    assert tracker.dropped_flows() == 1
+    assert tracker.get(k3).is_none()
+
+    // Existing flow continues to update cleanly.
+    let (_, d1_rev) = tracker.observe(PacketObservation {
+        src_ip: b, dst_ip: a, proto: 17, src_port: 53, dst_port: 1001,
+        byte_len: 80, timestamp_ns: 40, tcp: .None,
+    })
+    assert d1_rev == .ResponderToInitiator
+    let .Some(s1) = tracker.get(k1) else {
+        assert false
+        return
+    }
+    assert s1.packet_count == 2
+    assert s1.byte_count == 130
+    assert tracker.dropped_flows() == 1
 }

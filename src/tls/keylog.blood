@@ -1,0 +1,347 @@
+namespace wireglass.tls
+
+/// Maximum accepted SSLKEYLOGFILE input size (16 MiB).
+pub const MAX_KEYLOG_BYTES: u64 = 16_777_216
+
+/// Maximum number of parsed SSLKEYLOGFILE entries retained in memory.
+pub const MAX_KEYLOG_ENTRIES: u64 = 65_536
+
+/// Required byte length of a TLS `client_random` value.
+pub const CLIENT_RANDOM_LEN: u64 = 32
+
+/// Required byte length of a TLS 1.2 `CLIENT_RANDOM` master secret.
+pub const TLS12_MASTER_SECRET_LEN: u64 = 48
+
+/// Byte length of a TLS 1.3 SHA-256 traffic secret.
+pub const TLS13_SECRET_LEN_SHA256: u64 = 32
+
+/// Byte length of a TLS 1.3 SHA-384 traffic secret.
+pub const TLS13_SECRET_LEN_SHA384: u64 = 48
+
+/// Supported SSLKEYLOGFILE label types.
+@derive(Copy, Eq, Show)
+pub enum KeylogLabel {
+    ClientRandom
+    ClientHandshakeTrafficSecret
+    ServerHandshakeTrafficSecret
+    ClientTrafficSecret0
+    ServerTrafficSecret0
+}
+
+/// Maps a wire label string to a supported `KeylogLabel`.
+pub fn KeylogLabel.from_str(label: str) -> Option<KeylogLabel> {
+    if label == "CLIENT_RANDOM" { return .Some(.ClientRandom) }
+    if label == "CLIENT_HANDSHAKE_TRAFFIC_SECRET" { return .Some(.ClientHandshakeTrafficSecret) }
+    if label == "SERVER_HANDSHAKE_TRAFFIC_SECRET" { return .Some(.ServerHandshakeTrafficSecret) }
+    if label == "CLIENT_TRAFFIC_SECRET_0" { return .Some(.ClientTrafficSecret0) }
+    if label == "SERVER_TRAFFIC_SECRET_0" { return .Some(.ServerTrafficSecret0) }
+    .None
+}
+
+/// Returns the canonical SSLKEYLOGFILE label string.
+pub fn KeylogLabel.as_str(label: KeylogLabel) -> str {
+    match label {
+        .ClientRandom => "CLIENT_RANDOM",
+        .ClientHandshakeTrafficSecret => "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
+        .ServerHandshakeTrafficSecret => "SERVER_HANDSHAKE_TRAFFIC_SECRET",
+        .ClientTrafficSecret0 => "CLIENT_TRAFFIC_SECRET_0",
+        .ServerTrafficSecret0 => "SERVER_TRAFFIC_SECRET_0",
+    }
+}
+
+/// Structured errors returned by the local SSLKEYLOGFILE parser.
+@derive(Copy, Eq, Show)
+pub enum KeylogError {
+    InputTooLarge { length: u64, max: u64 }
+    TooManyEntries { max: u64 }
+    InvalidHex { line: u64 }
+    MalformedLine { line: u64 }
+    InvalidClientRandomLength { line: u64, length: u64 }
+    InvalidSecretLength { line: u64, length: u64 }
+    InvalidUtf8 { line: u64 }
+}
+
+/// Single parsed SSLKEYLOGFILE record whose secret is wrapped in linear `std.crypto.Secret`.
+/// Intentionally does not derive `Copy`, `Show`, or `std.Json`.
+pub linear struct KeylogEntry {
+    pub label: KeylogLabel,
+    pub client_random: [u8; 32],
+    priv secret: std.crypto.Secret<std.bytes.Bytes>,
+    pub secret_len: u64,
+}
+
+/// Constructs a `KeylogEntry`, transferring `secret_buf` into `std.crypto.Secret` and wiping `secret_buf`.
+pub fn KeylogEntry.new(
+    label: KeylogLabel,
+    client_random: [u8; 32],
+    mut secret_buf: std.bytes.Bytes,
+) -> KeylogEntry {
+    let secret_len = secret_buf.len()
+    let secret = std.crypto.Secret.from_mut(mut secret_buf)
+    KeylogEntry {
+        label,
+        client_random,
+        secret,
+        secret_len,
+    }
+}
+
+/// Borrows the secret bytes of an entry inside a scoped closure without copying them out.
+pub fn KeylogEntry.with_secret_bytes<R: ?Discard>(
+    entry: KeylogEntry,
+    f: |[u8]| -> R from { f },
+) -> R {
+    std.crypto.Secret.with_bytes(entry.secret, f)
+}
+
+/// Fallible variant of `KeylogEntry.with_secret_bytes`.
+pub fn KeylogEntry.with_secret_bytes_try<R: ?Discard>(
+    entry: KeylogEntry,
+    f: |[u8]| -> R from { f } fails E,
+) -> R fails E {
+    std.crypto.Secret.with_bytes_try(entry.secret, f)?
+}
+
+/// Constant-time comparison against the entry's 32-byte `client_random`.
+pub fn KeylogEntry.matches_random(entry: KeylogEntry, random: [u8]) -> bool {
+    if random.len() != CLIENT_RANDOM_LEN {
+        return false
+    }
+    let cr: [u8; 32] = entry.client_random
+    std.crypto.ct_eq(cr[0..32], random)
+}
+
+/// Overwrites the entry's secret payload in place and consumes the linear entry.
+pub fn KeylogEntry.wipe(move entry: KeylogEntry) {
+    let KeylogEntry { label: _, client_random, secret, secret_len: _ } = entry
+    std.crypto.Wipe.wipe_in_place(mut client_random)
+    std.crypto.Secret.wipe(move secret)
+}
+
+/// Linear table of parsed SSLKEYLOGFILE entries bounded by `MAX_KEYLOG_ENTRIES`.
+pub linear struct KeylogTable {
+    priv entries: Vec<KeylogEntry>,
+}
+
+/// Returns an empty `KeylogTable`.
+pub fn KeylogTable.empty() -> KeylogTable {
+    KeylogTable {
+        entries: Vec.new_linear<KeylogEntry>(),
+    }
+}
+
+/// Returns the number of entries stored in `table`.
+pub fn KeylogTable.len(table: KeylogTable) -> u64 {
+    Vec.len_linear(table.entries)
+}
+
+/// Returns `true` when `table` holds no entries.
+pub fn KeylogTable.is_empty(table: KeylogTable) -> bool {
+    Vec.is_empty_linear(table.entries)
+}
+
+/// Appends a parsed entry while enforcing `max_entries`. Wipes `entry` on overflow.
+pub fn KeylogTable.push_with_limit(
+    mut table: KeylogTable,
+    move entry: KeylogEntry,
+    max_entries: u64,
+) fails { KeylogError } {
+    if Vec.len_linear(table.entries) >= max_entries {
+        KeylogEntry.wipe(move entry)
+        fail .TooManyEntries { max: max_entries }
+    }
+    Vec.push_linear(mut table.entries, move entry)
+}
+
+/// Appends a parsed entry while enforcing `MAX_KEYLOG_ENTRIES`.
+pub fn KeylogTable.push(mut table: KeylogTable, move entry: KeylogEntry) fails { KeylogError } {
+    KeylogTable.push_with_limit(mut table, move entry, MAX_KEYLOG_ENTRIES)?
+}
+
+/// Finds the latest entry index matching `label` and `client_random` using constant-time compare.
+pub fn KeylogTable.find_index(
+    table: KeylogTable,
+    label: KeylogLabel,
+    client_random: [u8],
+) -> Option<u64> {
+    if client_random.len() != CLIENT_RANDOM_LEN {
+        return .None
+    }
+    let view_entries = Vec.view_linear(table.entries)
+    let n = view_entries.len()
+    let found: Option<u64> = .None
+    for i in 0..n {
+        if view_entries[i].label == label && KeylogEntry.matches_random(view_entries[i], client_random) {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Returns the label of the entry at `idx`.
+pub fn KeylogTable.label_at(table: KeylogTable, idx: u64) -> KeylogLabel {
+    let view_entries = Vec.view_linear(table.entries)
+    view_entries[idx].label
+}
+
+/// Returns the secret length in bytes of the entry at `idx`.
+pub fn KeylogTable.secret_len_at(table: KeylogTable, idx: u64) -> u64 {
+    let view_entries = Vec.view_linear(table.entries)
+    view_entries[idx].secret_len
+}
+
+/// Borrows the secret bytes at `idx` inside a scoped closure without copying them out.
+pub fn KeylogTable.with_secret_at<R: ?Discard>(
+    table: KeylogTable,
+    idx: u64,
+    f: |[u8]| -> R from { f },
+) -> R {
+    let view_entries = Vec.view_linear(table.entries)
+    KeylogEntry.with_secret_bytes(view_entries[idx], f)
+}
+
+/// Fallible variant of `KeylogTable.with_secret_at`.
+pub fn KeylogTable.with_secret_at_try<R: ?Discard>(
+    table: KeylogTable,
+    idx: u64,
+    f: |[u8]| -> R from { f } fails E,
+) -> R fails E {
+    let view_entries = Vec.view_linear(table.entries)
+    KeylogEntry.with_secret_bytes_try(view_entries[idx], f)?
+}
+
+/// Wipes every entry's secret material in place and consumes the table.
+pub fn KeylogTable.wipe(move table: KeylogTable) {
+    let KeylogTable { entries } = table
+    Vec.drain_with(move entries) { move entry =>
+        KeylogEntry.wipe(move entry)
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0D
+}
+
+priv fn split_ws_tokens(line: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(line.byte(i)) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !is_ascii_ws(line.byte(i)) {
+            i += 1
+        }
+        tokens.push(line[start..i].clone())
+    }
+    tokens
+}
+
+priv fn decode_hex_buf(hex: str, line_no: u64) -> std.bytes.Bytes fails { KeylogError } {
+    let buf = std.bytes.Bytes.with_capacity(hex.len() >> 1)
+    let decoded_len = buf.push_hex_decoded(hex) catch {
+        std.Malformed { .. } => {
+            buf.zeroize()
+            fail .InvalidHex { line: line_no }
+        }
+    }
+    if decoded_len * 2 != hex.len() {
+        buf.zeroize()
+        fail .InvalidHex { line: line_no }
+    }
+    buf
+}
+
+priv fn is_valid_secret_len(label: KeylogLabel, len: u64) -> bool {
+    match label {
+        .ClientRandom => len == TLS12_MASTER_SECRET_LEN,
+        _ => len == TLS13_SECRET_LEN_SHA256 || len == TLS13_SECRET_LEN_SHA384,
+    }
+}
+
+priv fn parse_keylog_line(raw_line: str, line_no: u64) -> Option<KeylogEntry> fails { KeylogError } {
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() || trimmed.byte(0) == 0x23 {
+        return .None
+    }
+    let tokens = split_ws_tokens(trimmed)
+    if tokens.len() != 3 {
+        fail .MalformedLine { line: line_no }
+    }
+    let .Some(label) = KeylogLabel.from_str(tokens[0]) else {
+        return .None
+    }
+    let cr_buf = decode_hex_buf(tokens[1], line_no)?
+    if cr_buf.len() != CLIENT_RANDOM_LEN {
+        let bad_len = cr_buf.len()
+        cr_buf.zeroize()
+        fail .InvalidClientRandomLength { line: line_no, length: bad_len }
+    }
+    let cr: [u8; 32] = [0; 32]
+    let cr_view = cr_buf.view_of()
+    for i in 0..32 {
+        cr[i] = cr_view[i]
+    }
+    cr_buf.zeroize()
+
+    let secret_buf = decode_hex_buf(tokens[2], line_no)?
+    if !is_valid_secret_len(label, secret_buf.len()) {
+        let bad_len = secret_buf.len()
+        secret_buf.zeroize()
+        fail .InvalidSecretLength { line: line_no, length: bad_len }
+    }
+    .Some(KeylogEntry.new(label, cr, mut secret_buf))
+}
+
+/// Parses an SSLKEYLOGFILE string with explicit byte and entry caps.
+pub fn parse_keylog_str_with_limits(
+    text: str,
+    max_bytes: u64,
+    max_entries: u64,
+) -> KeylogTable fails { KeylogError } {
+    if text.len() > max_bytes {
+        fail .InputTooLarge { length: text.len(), max: max_bytes }
+    }
+    let table = KeylogTable.empty()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line_no = i + 1
+        let parsed = parse_keylog_line(lines[i], line_no) catch {
+            err => {
+                KeylogTable.wipe(move table)
+                fail err
+            }
+        }
+        let .Some(entry) = parsed else {
+            continue
+        }
+        KeylogTable.push_with_limit(mut table, move entry, max_entries) catch {
+            err => {
+                KeylogTable.wipe(move table)
+                fail err
+            }
+        }
+    }
+    table
+}
+
+/// Parses a local SSLKEYLOGFILE string enforcing `MAX_KEYLOG_BYTES` (16 MiB) and `MAX_KEYLOG_ENTRIES` (65,536).
+pub fn parse_keylog_str(text: str) -> KeylogTable fails { KeylogError } {
+    parse_keylog_str_with_limits(text, MAX_KEYLOG_BYTES, MAX_KEYLOG_ENTRIES)?
+}
+
+/// Parses local SSLKEYLOGFILE bytes enforcing `MAX_KEYLOG_BYTES` (16 MiB) and `MAX_KEYLOG_ENTRIES` (65,536).
+pub fn parse_keylog_bytes(data: [u8]) -> KeylogTable fails { KeylogError } {
+    if data.len() > MAX_KEYLOG_BYTES {
+        fail .InputTooLarge { length: data.len(), max: MAX_KEYLOG_BYTES }
+    }
+    let text = std.text.from_utf8_slice(data) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { line: 0 }
+    }
+    parse_keylog_str_with_limits(text, MAX_KEYLOG_BYTES, MAX_KEYLOG_ENTRIES)?
+}

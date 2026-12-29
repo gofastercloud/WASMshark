@@ -1,8 +1,8 @@
-namespace wasmshark.wasm_abi
+namespace wireglass.wasm_abi
 
 priv extern service DissectTestMemRt {
-    fn rt_write_span(dst_ptr: u32, @ptr src: [u8], len: u32) -> u32 = "wasmshark_rt_write_span"
-    fn rt_copy_in(src_ptr: u32, @ptr mut dst: [u8], len: u32) -> u32 = "wasmshark_rt_copy_in"
+    fn rt_write_span(dst_ptr: u32, @ptr src: [u8], len: u32) -> u32 = "wireglass_rt_write_span"
+    fn rt_copy_in(src_ptr: u32, @ptr mut dst: [u8], len: u32) -> u32 = "wireglass_rt_copy_in"
 }
 
 priv fn write_dissect_bytes(ptr: u32, data: [u8]) needs { DissectTestMemRt } {
@@ -123,7 +123,7 @@ priv fn d_ext_sni(host: str) -> std.bytes.Bytes {
     let list = std.bytes.Bytes.new()
     list.push_u16_be(entry.len().to_u16())
     list.push_bytes(entry.view_of())
-    d_ext_tlv(wasmshark.tls.EXT_SERVER_NAME, list.view_of())
+    d_ext_tlv(wireglass.tls.EXT_SERVER_NAME, list.view_of())
 }
 
 priv fn d_ext_alpn(proto: str) -> std.bytes.Bytes {
@@ -134,7 +134,7 @@ priv fn d_ext_alpn(proto: str) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_u16_be(list_body.len().to_u16())
     out.push_bytes(list_body.view_of())
-    d_ext_tlv(wasmshark.tls.EXT_ALPN, out.view_of())
+    d_ext_tlv(wireglass.tls.EXT_ALPN, out.view_of())
 }
 
 priv fn d_ext_u16_list(ext_type: u16, vals: [u16]) -> std.bytes.Bytes {
@@ -152,13 +152,13 @@ priv fn d_ext_client_versions(vers: [u16]) -> std.bytes.Bytes {
     for v in vers {
         body.push_u16_be(v)
     }
-    d_ext_tlv(wasmshark.tls.EXT_SUPPORTED_VERSIONS, body.view_of())
+    d_ext_tlv(wireglass.tls.EXT_SUPPORTED_VERSIONS, body.view_of())
 }
 
 priv fn d_ext_server_version(ver: u16) -> std.bytes.Bytes {
     let body = std.bytes.Bytes.new()
     body.push_u16_be(ver)
-    d_ext_tlv(wasmshark.tls.EXT_SUPPORTED_VERSIONS, body.view_of())
+    d_ext_tlv(wireglass.tls.EXT_SUPPORTED_VERSIONS, body.view_of())
 }
 
 priv fn d_ext_client_key_share(group: u16) -> std.bytes.Bytes {
@@ -169,7 +169,7 @@ priv fn d_ext_client_key_share(group: u16) -> std.bytes.Bytes {
     let body = std.bytes.Bytes.new()
     body.push_u16_be(entry.len().to_u16())
     body.push_bytes(entry.view_of())
-    d_ext_tlv(wasmshark.tls.EXT_KEY_SHARE, body.view_of())
+    d_ext_tlv(wireglass.tls.EXT_KEY_SHARE, body.view_of())
 }
 
 priv fn d_ext_server_key_share(group: u16) -> std.bytes.Bytes {
@@ -177,7 +177,7 @@ priv fn d_ext_server_key_share(group: u16) -> std.bytes.Bytes {
     body.push_u16_be(group)
     body.push_u16_be(4)
     body.push_bytes(b"\xAA\xBB\xCC\xDD")
-    d_ext_tlv(wasmshark.tls.EXT_KEY_SHARE, body.view_of())
+    d_ext_tlv(wireglass.tls.EXT_KEY_SHARE, body.view_of())
 }
 
 priv fn d_wrap_hs(msg_type: u8, body: [u8]) -> std.bytes.Bytes {
@@ -212,7 +212,7 @@ priv fn d_build_ch(legacy_ver: u16, ciphers: [u16], exts: [u8]) -> std.bytes.Byt
     body.push_byte(0)
     body.push_u16_be(exts.len().to_u16())
     body.push_bytes(exts)
-    d_wrap_hs(wasmshark.tls.HANDSHAKE_CLIENT_HELLO, body.view_of())
+    d_wrap_hs(wireglass.tls.HANDSHAKE_CLIENT_HELLO, body.view_of())
 }
 
 priv fn d_build_sh(legacy_ver: u16, cipher: u16, exts: [u8]) -> std.bytes.Bytes {
@@ -228,7 +228,7 @@ priv fn d_build_sh(legacy_ver: u16, cipher: u16, exts: [u8]) -> std.bytes.Bytes 
         body.push_u16_be(exts.len().to_u16())
         body.push_bytes(exts)
     }
-    d_wrap_hs(wasmshark.tls.HANDSHAKE_SERVER_HELLO, body.view_of())
+    d_wrap_hs(wireglass.tls.HANDSHAKE_SERVER_HELLO, body.view_of())
 }
 
 priv fn d_build_quic_initial(crypto_data: [u8]) -> Vec<u8> {
@@ -241,7 +241,7 @@ priv fn d_build_quic_initial(crypto_data: [u8]) -> Vec<u8> {
     let rem_len = 1 + frame.len()
     let pkt = std.bytes.Bytes.new()
     pkt.push_byte(0xC0)
-    pkt.push_u32_be(wasmshark.dissect.quic.QUIC_VERSION_1)
+    pkt.push_u32_be(wireglass.dissect.quic.QUIC_VERSION_1)
     pkt.push_byte(4)
     pkt.push_bytes(b"\x01\x02\x03\x04")
     pkt.push_byte(4)
@@ -341,10 +341,10 @@ test "dissect_capture decodes UDP/DNS and UDP/QUIC Initial packets" {
         let q_exts = std.bytes.Bytes.new()
         q_exts.push_bytes(d_ext_sni("quic.example.com").view_of())
         q_exts.push_bytes(d_ext_alpn("h3").view_of())
-        q_exts.push_bytes(d_ext_client_versions([wasmshark.tls.TLS_VERSION_1_3]).view_of())
-        q_exts.push_bytes(d_ext_u16_list(wasmshark.tls.EXT_SUPPORTED_GROUPS, [wasmshark.tls.KEM_X25519_MLKEM768]).view_of())
-        q_exts.push_bytes(d_ext_client_key_share(wasmshark.tls.KEM_X25519_MLKEM768).view_of())
-        let q_ch = d_build_ch(wasmshark.tls.TLS_VERSION_1_2, [0x1301], q_exts.view_of())
+        q_exts.push_bytes(d_ext_client_versions([wireglass.tls.TLS_VERSION_1_3]).view_of())
+        q_exts.push_bytes(d_ext_u16_list(wireglass.tls.EXT_SUPPORTED_GROUPS, [wireglass.tls.KEM_X25519_MLKEM768]).view_of())
+        q_exts.push_bytes(d_ext_client_key_share(wireglass.tls.KEM_X25519_MLKEM768).view_of())
+        let q_ch = d_build_ch(wireglass.tls.TLS_VERSION_1_2, [0x1301], q_exts.view_of())
         let quic_pkt = d_build_quic_initial(q_ch.view_of())
         let f_quic = build_udp_frame(cli, srv, 54000, 443, quic_pkt.view_of())
 
@@ -369,7 +369,7 @@ test "dissect_capture decodes UDP/DNS and UDP/QUIC Initial packets" {
         assert p0.app is .Some(.Dns(d0)) && d0.id == 0x1234 && d0.questions[0].qname == "example.com"
 
         let p1 = decoded.packets[1]
-        assert p1.app is .Some(.Quic(q1)) && q1.version == wasmshark.dissect.quic.QUIC_VERSION_1
+        assert p1.app is .Some(.Quic(q1)) && q1.version == wireglass.dissect.quic.QUIC_VERSION_1
         let .Some(t1) = p1.tls else { assert false
             return }
         assert t1.transport == .Quic && t1.sni == .Some("quic.example.com")
@@ -390,22 +390,22 @@ test "dissect_capture aggregates multi-packet TLS 1.3 PQC and classical handshak
         let pqc_ch_exts = std.bytes.Bytes.new()
         pqc_ch_exts.push_bytes(d_ext_sni("pq.example.com").view_of())
         pqc_ch_exts.push_bytes(d_ext_alpn("h2").view_of())
-        pqc_ch_exts.push_bytes(d_ext_client_versions([wasmshark.tls.TLS_VERSION_1_3, wasmshark.tls.TLS_VERSION_1_2]).view_of())
-        pqc_ch_exts.push_bytes(d_ext_u16_list(wasmshark.tls.EXT_SUPPORTED_GROUPS, [wasmshark.tls.KEM_X25519_MLKEM768, 0x001D]).view_of())
-        pqc_ch_exts.push_bytes(d_ext_client_key_share(wasmshark.tls.KEM_X25519_MLKEM768).view_of())
+        pqc_ch_exts.push_bytes(d_ext_client_versions([wireglass.tls.TLS_VERSION_1_3, wireglass.tls.TLS_VERSION_1_2]).view_of())
+        pqc_ch_exts.push_bytes(d_ext_u16_list(wireglass.tls.EXT_SUPPORTED_GROUPS, [wireglass.tls.KEM_X25519_MLKEM768, 0x001D]).view_of())
+        pqc_ch_exts.push_bytes(d_ext_client_key_share(wireglass.tls.KEM_X25519_MLKEM768).view_of())
         let pqc_ch_rec = d_wrap_record(
-            wasmshark.tls.CONTENT_TYPE_HANDSHAKE,
-            wasmshark.tls.TLS_VERSION_1_0,
-            d_build_ch(wasmshark.tls.TLS_VERSION_1_2, [0x1301, 0x1302], pqc_ch_exts.view_of()).view_of(),
+            wireglass.tls.CONTENT_TYPE_HANDSHAKE,
+            wireglass.tls.TLS_VERSION_1_0,
+            d_build_ch(wireglass.tls.TLS_VERSION_1_2, [0x1301, 0x1302], pqc_ch_exts.view_of()).view_of(),
         )
 
         let pqc_sh_exts = std.bytes.Bytes.new()
-        pqc_sh_exts.push_bytes(d_ext_server_version(wasmshark.tls.TLS_VERSION_1_3).view_of())
-        pqc_sh_exts.push_bytes(d_ext_server_key_share(wasmshark.tls.KEM_X25519_MLKEM768).view_of())
+        pqc_sh_exts.push_bytes(d_ext_server_version(wireglass.tls.TLS_VERSION_1_3).view_of())
+        pqc_sh_exts.push_bytes(d_ext_server_key_share(wireglass.tls.KEM_X25519_MLKEM768).view_of())
         let pqc_sh_rec = d_wrap_record(
-            wasmshark.tls.CONTENT_TYPE_HANDSHAKE,
-            wasmshark.tls.TLS_VERSION_1_2,
-            d_build_sh(wasmshark.tls.TLS_VERSION_1_2, 0x1301, pqc_sh_exts.view_of()).view_of(),
+            wireglass.tls.CONTENT_TYPE_HANDSHAKE,
+            wireglass.tls.TLS_VERSION_1_2,
+            d_build_sh(wireglass.tls.TLS_VERSION_1_2, 0x1301, pqc_sh_exts.view_of()).view_of(),
         )
 
         let f0 = build_tcp_frame(cli, srv, 51001, 443, 1, 1, 0x18, pqc_ch_rec.view_of())
@@ -413,12 +413,12 @@ test "dissect_capture aggregates multi-packet TLS 1.3 PQC and classical handshak
 
         // Flow 2: Classical TLS 1.3 handshake (PQC offered, classical X25519 selected)
         let cls_sh_exts = std.bytes.Bytes.new()
-        cls_sh_exts.push_bytes(d_ext_server_version(wasmshark.tls.TLS_VERSION_1_3).view_of())
+        cls_sh_exts.push_bytes(d_ext_server_version(wireglass.tls.TLS_VERSION_1_3).view_of())
         cls_sh_exts.push_bytes(d_ext_server_key_share(0x001D).view_of())
         let cls_sh_rec = d_wrap_record(
-            wasmshark.tls.CONTENT_TYPE_HANDSHAKE,
-            wasmshark.tls.TLS_VERSION_1_2,
-            d_build_sh(wasmshark.tls.TLS_VERSION_1_2, 0x1301, cls_sh_exts.view_of()).view_of(),
+            wireglass.tls.CONTENT_TYPE_HANDSHAKE,
+            wireglass.tls.TLS_VERSION_1_2,
+            d_build_sh(wireglass.tls.TLS_VERSION_1_2, 0x1301, cls_sh_exts.view_of()).view_of(),
         )
         let f2 = build_tcp_frame(cli, srv, 51002, 443, 1, 1, 0x18, pqc_ch_rec.view_of())
         let f3 = build_tcp_frame(srv, cli, 443, 51002, 1, 1 + pqc_ch_rec.len().to_u32(), 0x18, cls_sh_rec.view_of())

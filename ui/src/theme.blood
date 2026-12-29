@@ -1,0 +1,534 @@
+/// Wireglass pure-Blood cockpit theme on 1P `pkg/color` and `pkg/ui`
+/// following the BorderSquirrel Design System (Ironbark & Obsidian D65 OKLCH
+/// palette, typography scale, brand motifs, GPU palette, and a11y toggles).
+namespace wireglass.ui
+
+/// Consumer application targets sharing the canonical BDS theme contract.
+@derive(Copy, Eq, Hash, Show)
+pub enum BdsTarget { Playground, JugularWebUi, Wireglass, Pacemaker }
+
+pub fn BdsTarget.id(target: BdsTarget) -> str {
+    match target { .Playground => "bordersquirrel-playground-noir", .JugularWebUi => "jugular-webui-noir", .Wireglass => "wireglass-bds-obsidian", .Pacemaker => "pacemaker-webui-noir" }
+}
+pub fn BdsTarget.label(target: BdsTarget) -> str {
+    match target { .Playground => "Playground", .JugularWebUi => "Jugular", .Wireglass => "Wireglass", .Pacemaker => "Pacemaker" }
+}
+pub fn BdsTarget.display_name(target: BdsTarget) -> str {
+    match target { .Playground => "BorderSquirrel Obsidian Noir", .JugularWebUi => "Jugular Autonomous Factory", .Wireglass => "Wireglass Telemetry Studio", .Pacemaker => "Pacemaker Cardiac Monitor" }
+}
+
+/// Accessibility preferences toggled inside the cockpit header or drawer.
+@derive(Copy, Eq, Hash, Show)
+pub struct CockpitPrefs { pub reduced_motion: bool = false, pub high_contrast: bool = false }
+
+pub fn CockpitPrefs.motion_pref(prefs: CockpitPrefs) -> ui.MotionPref {
+    if prefs.reduced_motion { .Reduced } else { .Full }
+}
+
+/// Canonical typography scale (logical points) for the BDS cockpit.
+@derive(Copy, Eq, Show)
+pub struct TypeScale {
+    pub caption_pt: f32, pub body_sm_pt: f32, pub body_pt: f32
+    pub heading_pt: f32, pub title_pt: f32, pub display_pt: f32, pub line_height_ratio: f32
+}
+
+pub fn canonical_type_scale() -> TypeScale {
+    TypeScale { caption_pt: 12.0, body_sm_pt: 14.0, body_pt: 16.0, heading_pt: 20.0, title_pt: 30.0, display_pt: 36.0, line_height_ratio: 1.5 }
+}
+
+// --- First-Party Color Bridge & D65 OKLCH / OKLab Math ---
+
+pub fn bds_ink(c: color.Rgba) -> ui.Color { ui.Color { r: c.r, g: c.g, b: c.b, a: c.a } }
+pub fn bds_with_alpha(c: color.Rgba, a: f32) -> color.Rgba { color.Rgba.new(c.r, c.g, c.b, std.f32.clamp(a, 0.0, 1.0)) }
+pub fn bds_rgba32(bits: u32) -> color.Rgba { color.from_rgba_u32(bits) }
+pub fn bds_contrast(a: color.Rgba, b: color.Rgba) -> f64 { color.contrast_ratio(a.rgb(), b.rgb()) }
+
+priv fn cube_f64(v: f64) -> f64 { v * v * v }
+
+priv fn oklab_to_linear_rgba(l: f64, a: f64, b: f64, alpha: f32) -> color.Rgba {
+    let x = cube_f64(l + 0.3963377774 * a + 0.2158037573 * b)
+    let y = cube_f64(l - 0.1055613458 * a - 0.0638541728 * b)
+    let z = cube_f64(l - 0.0894841775 * a - 1.2914855480 * b)
+    let r = std.f64.clamp(4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z, 0.0, 1.0)
+    let g = std.f64.clamp(-1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z, 0.0, 1.0)
+    let bl = std.f64.clamp(-0.0041960863 * x - 0.7034186147 * y + 1.7076147010 * z, 0.0, 1.0)
+    color.Rgba.new(r.to_f32(), g.to_f32(), bl.to_f32(), std.f32.clamp(alpha, 0.0, 1.0))
+}
+
+priv fn linear_rgb_to_oklab(c: color.Rgba) -> (f64, f64, f64) {
+    let r = std.f64.clamp(c.r.to_f64(), 0.0, 1.0)
+    let g = std.f64.clamp(c.g.to_f64(), 0.0, 1.0)
+    let b = std.f64.clamp(c.b.to_f64(), 0.0, 1.0)
+    let l = std.f64.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = std.f64.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = std.f64.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
+}
+
+/// Convert D65 OKLCH (`L` in `0..1`, `C >= 0`, hue degrees) to linear `color.Rgba`.
+pub fn bds_oklch(l: f32, c: f32, h_deg: f32) -> color.Rgba {
+    let rad = h_deg.to_f64() * 0.017453292519943295
+    let cf = std.f64.max(0.0, c.to_f64())
+    oklab_to_linear_rgba(std.f64.clamp(l.to_f64(), 0.0, 1.0), cf * std.f64.cos(rad), cf * std.f64.sin(rad), 1.0)
+}
+
+/// Interpolate two linear `color.Rgba` swatches in Cartesian OKLab (per ADR-002).
+pub fn bds_mix_oklab(a: color.Rgba, b: color.Rgba, t: f32) -> color.Rgba {
+    let u = std.f32.clamp(t, 0.0, 1.0).to_f64()
+    let (l0, a0, b0) = linear_rgb_to_oklab(a)
+    let (l1, a1, b1) = linear_rgb_to_oklab(b)
+    oklab_to_linear_rgba(l0 + (l1 - l0) * u, a0 + (a1 - a0) * u, b0 + (b1 - b0) * u, a.a + (b.a - a.a) * u.to_f32())
+}
+
+// --- Canonical D65 OKLCH Palette (BDS Ironbark & Obsidian) ---
+pub fn obsidian_void() -> color.Rgba { bds_oklch(0.135, 0.007, 269.0) }
+pub fn obsidian_base() -> color.Rgba { bds_oklch(0.159, 0.011, 268.0) }
+pub fn obsidian_surface() -> color.Rgba { bds_oklch(0.192, 0.017, 268.7) }
+pub fn obsidian_elevated() -> color.Rgba { bds_oklch(0.223, 0.022, 269.0) }
+pub fn obsidian_overlay() -> color.Rgba { bds_oklch(0.258, 0.027, 269.2) }
+pub fn border_subtle() -> color.Rgba { bds_oklch(0.298, 0.031, 266.2) }
+pub fn border_ui() -> color.Rgba { bds_oklch(0.618, 0.041, 268.6) }
+pub fn border_strong() -> color.Rgba { bds_oklch(0.667, 0.039, 268.1) }
+pub fn text_primary() -> color.Rgba { bds_oklch(0.973, 0.006, 264.5) }
+pub fn text_secondary() -> color.Rgba { bds_oklch(0.856, 0.021, 264.5) }
+pub fn text_muted() -> color.Rgba { bds_oklch(0.730, 0.031, 264.4) }
+pub fn crimson_core() -> color.Rgba { bds_oklch(0.586, 0.222, 17.6) }
+pub fn crimson_action() -> color.Rgba { bds_oklch(0.514, 0.198, 16.9) }
+pub fn crimson_ui() -> color.Rgba { bds_oklch(0.645, 0.215, 16.4) }
+pub fn crimson_text() -> color.Rgba { bds_oklch(0.775, 0.136, 9.3) }
+pub fn cyan_core() -> color.Rgba { bds_oklch(0.797, 0.134, 211.5) }
+pub fn cyan_bright() -> color.Rgba { bds_oklch(0.865, 0.115, 207.1) }
+pub fn cyan_deep() -> color.Rgba { bds_oklch(0.609, 0.111, 221.7) }
+pub fn telemetry_pacing() -> color.Rgba { bds_oklch(0.773, 0.153, 163.2) }
+pub fn telemetry_arrhythmia() -> color.Rgba { bds_oklch(0.837, 0.164, 84.4) }
+pub fn telemetry_diastolic() -> color.Rgba { bds_oklch(0.785, 0.104, 274.7) }
+pub fn telemetry_flatline() -> color.Rgba { crimson_ui() }
+pub fn hc_void() -> color.Rgba { color.Rgba.new(0.0, 0.0, 0.0, 1.0) }
+pub fn hc_surface() -> color.Rgba { bds_oklch(0.140, 0.008, 269.0) }
+pub fn hc_text_primary() -> color.Rgba { color.Rgba.new(1.0, 1.0, 1.0, 1.0) }
+pub fn hc_text_muted() -> color.Rgba { bds_oklch(0.895, 0.012, 264.5) }
+pub fn hc_border() -> color.Rgba { bds_oklch(0.835, 0.020, 264.5) }
+pub fn hc_crimson_text() -> color.Rgba { bds_oklch(0.855, 0.110, 10.0) }
+
+// --- Palette Swatch Parity Table ---
+
+/// Named colour swatch linking canonical hex, CSS variable, and linear RGBA.
+pub struct SwatchEntry { pub name: str, pub css_var: str, pub hex_value: str, pub color: color.Rgba }
+
+pub fn palette_swatches() -> Vec<SwatchEntry> {
+    let list: Vec<SwatchEntry> = []
+    list.push(SwatchEntry { name: "obsidian_void", css_var: "--bds-obsidian-void", hex_value: "#07080B", color: obsidian_void() })
+    list.push(SwatchEntry { name: "obsidian_base", css_var: "--bds-obsidian-base", hex_value: "#0B0D12", color: obsidian_base() })
+    list.push(SwatchEntry { name: "obsidian_surface", css_var: "--bds-obsidian-surface", hex_value: "#11141C", color: obsidian_surface() })
+    list.push(SwatchEntry { name: "obsidian_elevated", css_var: "--bds-obsidian-elevated", hex_value: "#171B26", color: obsidian_elevated() })
+    list.push(SwatchEntry { name: "obsidian_overlay", css_var: "--bds-obsidian-overlay", hex_value: "#1E2331", color: obsidian_overlay() })
+    list.push(SwatchEntry { name: "border_subtle", css_var: "--bds-border-subtle", hex_value: "#262D3D", color: border_subtle() })
+    list.push(SwatchEntry { name: "border_ui", css_var: "--bds-border-ui", hex_value: "#7B859F", color: border_ui() })
+    list.push(SwatchEntry { name: "border_strong", css_var: "--bds-border-strong", hex_value: "#8A94AD", color: border_strong() })
+    list.push(SwatchEntry { name: "text_primary", css_var: "--bds-text-primary", hex_value: "#F4F6FA", color: text_primary() })
+    list.push(SwatchEntry { name: "text_secondary", css_var: "--bds-text-secondary", hex_value: "#C9D0DE", color: text_secondary() })
+    list.push(SwatchEntry { name: "text_muted", css_var: "--bds-text-muted", hex_value: "#9EA8BC", color: text_muted() })
+    list.push(SwatchEntry { name: "crimson_core", css_var: "--bds-crimson-core", hex_value: "#E11D48", color: crimson_core() })
+    list.push(SwatchEntry { name: "crimson_action", css_var: "--bds-crimson-action", hex_value: "#BE123C", color: crimson_action() })
+    list.push(SwatchEntry { name: "crimson_ui", css_var: "--bds-crimson-ui", hex_value: "#F43F5E", color: crimson_ui() })
+    list.push(SwatchEntry { name: "crimson_text", css_var: "--bds-crimson-text", hex_value: "#FF8FA3", color: crimson_text() })
+    list.push(SwatchEntry { name: "cyan_core", css_var: "--bds-cyan-core", hex_value: "#22D3EE", color: cyan_core() })
+    list.push(SwatchEntry { name: "cyan_bright", css_var: "--bds-cyan-bright", hex_value: "#67E8F9", color: cyan_bright() })
+    list.push(SwatchEntry { name: "cyan_deep", css_var: "--bds-cyan-deep", hex_value: "#0891B2", color: cyan_deep() })
+    list.push(SwatchEntry { name: "telemetry_pacing", css_var: "--bds-telemetry-pacing", hex_value: "#34D399", color: telemetry_pacing() })
+    list.push(SwatchEntry { name: "telemetry_arrhythmia", css_var: "--bds-telemetry-arrhythmia", hex_value: "#FBBF24", color: telemetry_arrhythmia() })
+    list.push(SwatchEntry { name: "telemetry_diastolic", css_var: "--bds-telemetry-diastolic", hex_value: "#A5B4FC", color: telemetry_diastolic() })
+    move list
+}
+
+// --- GPU Palette & Brand Motif Spec ---
+
+/// Synchronised linear RGBA palette for Wireglass constellation and waterfall shaders.
+@derive(Eq)
+pub struct GpuPalette {
+    pub clear_bg: color.Rgba, pub grid_line: color.Rgba, pub selection: color.Rgba
+    pub anomaly: color.Rgba, pub pqc_flow: color.Rgba, pub proto_tcp: color.Rgba
+    pub proto_udp: color.Rgba, pub proto_quic: color.Rgba, pub proto_dns: color.Rgba
+    pub proto_icmp: color.Rgba, pub proto_arp: color.Rgba, pub proto_http: color.Rgba
+}
+
+pub fn gpu_palette(prefs: CockpitPrefs) -> GpuPalette {
+    let hc = prefs.high_contrast
+    GpuPalette {
+        clear_bg: if hc { hc_void() } else { obsidian_void() },
+        grid_line: if hc { hc_border() } else { border_subtle() },
+        selection: if hc { cyan_bright() } else { cyan_core() },
+        anomaly: if hc { hc_crimson_text() } else { crimson_ui() },
+        pqc_flow: telemetry_pacing(), proto_tcp: telemetry_diastolic(), proto_udp: telemetry_arrhythmia(),
+        proto_quic: bds_oklch(0.765, 0.185, 328.0), proto_dns: bds_oklch(0.755, 0.155, 295.0),
+        proto_icmp: if hc { hc_crimson_text() } else { crimson_ui() },
+        proto_arp: bds_oklch(0.815, 0.165, 128.0), proto_http: if hc { cyan_bright() } else { cyan_core() },
+    }
+}
+
+/// Subtle industrial-noir squirrel brand motif parameters.
+pub struct BdsBrandSpec {
+    pub monogram_viewbox: str, pub monogram_path: str
+    pub tail_divider_viewbox: str, pub tail_divider_path: str
+    pub watermark_opacity: f32, pub watermark_tile_pt: f32, pub tail_flick_deg: f32
+}
+
+pub fn bds_brand_spec() -> BdsBrandSpec {
+    BdsBrandSpec {
+        monogram_viewbox: "0 0 24 24",
+        monogram_path: "M5 19c0-5 2.2-9.5 6.8-11.2 1.8-.7 3.7-.3 4.8.9l1.4-2.1 1.2.9-.8 2.4c.9 1 1.2 2.4.7 3.7-.5 1.2-1.7 2-3 2h-1.8c-1.1 0-2 .9-2 2v1.4H5zm5.2-6.8c-2 1.2-3 3-3.2 4.8h3.4c.5-1.5 1.6-2.7 3.2-3.2-1-.6-2.2-1-3.4-1.6z",
+        tail_divider_viewbox: "0 0 240 16", tail_divider_path: "M0 12h104c10 0 12-9 20-9s10 9 20 9h96",
+        watermark_opacity: 0.04, watermark_tile_pt: 192.0, tail_flick_deg: 2.0,
+    }
+}
+
+pub fn brand_spec_for(prefs: CockpitPrefs) -> BdsBrandSpec {
+    let base = bds_brand_spec()
+    BdsBrandSpec {
+        watermark_opacity: if prefs.high_contrast { 0.0 } else { base.watermark_opacity },
+        tail_flick_deg: if prefs.reduced_motion { 0.0 } else { base.tail_flick_deg },
+        ..base
+    }
+}
+
+pub fn target_secondary_accent(target: BdsTarget) -> color.Rgba {
+    match target { .Pacemaker => telemetry_pacing(), _ => cyan_core() }
+}
+
+// --- Theme Document, Resolution & WCAG Checks ---
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BdsColorRole { Default, Accent, Success, Warning, Danger }
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum BdsAppearance { Dark, Light }
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum BdsScrollBehavior { Smooth, Instant }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct BdsWireRgba { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+
+priv fn to_wire(c: color.Rgba) -> BdsWireRgba { BdsWireRgba { r: c.r, g: c.g, b: c.b, a: c.a } }
+priv fn from_wire(w: BdsWireRgba) -> color.Rgba { color.Rgba.new(w.r, w.g, w.b, w.a) }
+
+/// Serialisable BDS theme document encoding Obsidian Noir & Ironbark tokens.
+@derive(Eq, Show, std.Json)
+pub struct BdsThemeDocument {
+    pub appearance: BdsAppearance, pub preset: str
+    pub high_contrast: bool = false, pub scroll_behavior: BdsScrollBehavior = .Smooth
+    pub background: BdsWireRgba, pub foreground: BdsWireRgba, pub muted: BdsWireRgba
+    pub surface: BdsWireRgba, pub surface_secondary: BdsWireRgba, pub surface_tertiary: BdsWireRgba
+    pub overlay: BdsWireRgba, pub accent: BdsWireRgba
+    pub success: BdsWireRgba, pub warning: BdsWireRgba, pub danger: BdsWireRgba
+    pub border: BdsWireRgba, pub separator: BdsWireRgba, pub focus: BdsWireRgba, pub link: BdsWireRgba
+    pub spacing: f32 = 4.0, pub radius: f32 = 8.0
+}
+
+/// Resolved BDS runtime theme backed solely by 1P `color.Rgba`.
+@derive(Eq)
+pub struct BdsTheme {
+    pub appearance: BdsAppearance, pub preset: str, pub high_contrast: bool
+    pub scroll_behavior: BdsScrollBehavior
+    pub background: color.Rgba, pub foreground: color.Rgba, pub muted: color.Rgba
+    pub surface: color.Rgba, pub surface_secondary: color.Rgba, pub surface_tertiary: color.Rgba
+    pub overlay: color.Rgba, pub accent: color.Rgba
+    pub success: color.Rgba, pub warning: color.Rgba, pub danger: color.Rgba
+    pub border: color.Rgba, pub separator: color.Rgba, pub focus: color.Rgba, pub link: color.Rgba
+    pub border_width: f32, pub spacing: f32, pub radius: f32
+    pub font_xs: f32, pub font_sm: f32, pub font_md: f32, pub font_lg: f32, pub font_xl: f32
+}
+
+pub fn BdsTheme.is_dark(t: BdsTheme) -> bool { t.appearance == .Dark }
+pub fn BdsTheme.token_theme(t: BdsTheme) -> ui.tokens.Theme { if t.is_dark() { .Dark } else { .Light } }
+pub fn BdsTheme.to_ui_theme(t: BdsTheme) -> ui.Theme {
+    ui.Theme {
+        bg: bds_ink(t.background), surface: bds_ink(t.surface), border: bds_ink(t.border),
+        text: bds_ink(t.foreground), muted: bds_ink(t.muted), subtle: bds_ink(t.separator), accent: bds_ink(t.accent),
+    }
+}
+
+priv fn role_color(role: BdsColorRole, t: BdsTheme) -> color.Rgba {
+    match role { .Default => t.muted, .Accent => t.accent, .Success => t.success, .Warning => t.warning, .Danger => t.danger }
+}
+
+priv fn role_feedback_tone(role: BdsColorRole) -> ui.kit.FeedbackTone {
+    match role { .Default => .Info, .Accent => .Info, .Success => .Ok, .Warning => .Warn, .Danger => .Danger }
+}
+
+pub fn bds_theme_document(target: BdsTarget) -> BdsThemeDocument { cockpit_theme_document(target, CockpitPrefs {}) }
+
+pub fn cockpit_theme_document(target: BdsTarget, prefs: CockpitPrefs) -> BdsThemeDocument {
+    let hc = prefs.high_contrast
+    let secondary = if hc && target != .Pacemaker { cyan_bright() } else { target_secondary_accent(target) }
+    BdsThemeDocument {
+        appearance: .Dark, preset: "ironbark-obsidian", high_contrast: hc,
+        scroll_behavior: if prefs.reduced_motion { .Instant } else { .Smooth },
+        background: to_wire(if hc { hc_void() } else { obsidian_void() }),
+        foreground: to_wire(if hc { hc_text_primary() } else { text_primary() }),
+        muted: to_wire(if hc { hc_text_muted() } else { text_muted() }),
+        surface: to_wire(if hc { hc_surface() } else { obsidian_surface() }),
+        surface_secondary: to_wire(if hc { hc_void() } else { obsidian_base() }),
+        surface_tertiary: to_wire(obsidian_elevated()), overlay: to_wire(obsidian_overlay()),
+        accent: to_wire(crimson_core()), success: to_wire(telemetry_pacing()),
+        warning: to_wire(telemetry_arrhythmia()), danger: to_wire(telemetry_flatline()),
+        border: to_wire(if hc { hc_border() } else { border_ui() }),
+        separator: to_wire(if hc { border_strong() } else { border_subtle() }),
+        focus: to_wire(if hc { cyan_bright() } else { cyan_core() }), link: to_wire(secondary),
+        spacing: 4.0, radius: 8.0,
+    }
+}
+
+pub fn BdsThemeDocument.resolve(d: BdsThemeDocument) -> BdsTheme {
+    BdsTheme {
+        appearance: d.appearance, preset: d.preset.clone(), high_contrast: d.high_contrast, scroll_behavior: d.scroll_behavior,
+        background: from_wire(d.background), foreground: from_wire(d.foreground), muted: from_wire(d.muted),
+        surface: from_wire(d.surface), surface_secondary: from_wire(d.surface_secondary),
+        surface_tertiary: from_wire(d.surface_tertiary), overlay: from_wire(d.overlay),
+        accent: from_wire(d.accent), success: from_wire(d.success), warning: from_wire(d.warning),
+        danger: from_wire(d.danger), border: from_wire(d.border), separator: from_wire(d.separator),
+        focus: from_wire(d.focus), link: from_wire(d.link),
+        border_width: 1.0, spacing: d.spacing, radius: d.radius,
+        font_xs: 12.0, font_sm: 14.0, font_md: 16.0, font_lg: 20.0, font_xl: 30.0,
+    }
+}
+
+pub fn bds_theme(target: BdsTarget) -> BdsTheme { bds_theme_document(target).resolve() }
+pub fn cockpit_theme(target: BdsTarget, prefs: CockpitPrefs) -> BdsTheme { cockpit_theme_document(target, prefs).resolve() }
+pub fn bds_theme_json(target: BdsTarget) -> str { std.json.encode(bds_theme_document(target)) }
+pub fn bds_theme_from_json(source: str) -> BdsThemeDocument fails { std.json.Bad } { std.json.decode<BdsThemeDocument>(source)? }
+
+priv fn roles_meet_min(t: BdsTheme, floor: f64) -> bool {
+    bds_contrast(t.foreground, t.background) >= 7.0 && bds_contrast(t.foreground, t.surface) >= 7.0
+        && bds_contrast(t.muted, t.background) >= floor && bds_contrast(t.muted, t.surface) >= floor
+        && bds_contrast(t.border, t.background) >= floor && bds_contrast(t.border, t.surface) >= floor
+        && bds_contrast(t.focus, t.background) >= floor && bds_contrast(t.focus, t.surface) >= floor
+}
+
+pub fn bds_contrast_ok(t: BdsTheme) -> bool { roles_meet_min(t, 4.5) }
+pub fn high_contrast_ok(t: BdsTheme) -> bool { roles_meet_min(t, 7.0) }
+
+// --- Canvas Painters ---
+
+pub fn paint_squirrel_monogram(mut ctx: ui.canvas.Ctx, size: f32, col: color.Rgba) {
+    let s = if size > 0.0 { size / 24.0 } else { 1.0 }
+    let st = ui.canvas.StrokeStyle { width: std.f32.max(1.25, 1.6 * s), ink: bds_ink(col), caps: ui.CAP_ROUND }
+    let inner = ui.canvas.StrokeStyle { width: std.f32.max(1.0, 1.2 * s), ink: bds_ink(bds_with_alpha(col, col.a * 0.72)), caps: ui.CAP_ROUND }
+    ctx.cubic_bezier(ui.canvas.Pt.new(5.0 * s, 19.0 * s), ui.canvas.Pt.new(5.0 * s, 13.0 * s), ui.canvas.Pt.new(7.4 * s, 9.0 * s), ui.canvas.Pt.new(11.8 * s, 7.6 * s), st)
+    ctx.quad_bezier(ui.canvas.Pt.new(11.8 * s, 7.6 * s), ui.canvas.Pt.new(14.8 * s, 6.8 * s), ui.canvas.Pt.new(16.6 * s, 8.7 * s), st)
+    ctx.line(ui.canvas.Pt.new(16.6 * s, 8.7 * s), ui.canvas.Pt.new(18.0 * s, 6.6 * s), st)
+    ctx.line(ui.canvas.Pt.new(18.0 * s, 6.6 * s), ui.canvas.Pt.new(18.8 * s, 9.2 * s), st)
+    ctx.quad_bezier(ui.canvas.Pt.new(18.8 * s, 9.2 * s), ui.canvas.Pt.new(20.1 * s, 12.6 * s), ui.canvas.Pt.new(16.0 * s, 15.6 * s), st)
+    ctx.line(ui.canvas.Pt.new(16.0 * s, 15.6 * s), ui.canvas.Pt.new(12.2 * s, 19.0 * s), st)
+    ctx.line(ui.canvas.Pt.new(12.2 * s, 19.0 * s), ui.canvas.Pt.new(5.0 * s, 19.0 * s), st)
+    ctx.quad_bezier(ui.canvas.Pt.new(8.2 * s, 16.6 * s), ui.canvas.Pt.new(9.2 * s, 13.0 * s), ui.canvas.Pt.new(12.8 * s, 12.0 * s), inner)
+}
+
+pub fn paint_obsidian_watermark(mut ctx: ui.canvas.Ctx, width: f32, height: f32, fg: color.Rgba) {
+    let spec = bds_brand_spec()
+    let tile = spec.watermark_tile_pt
+    let stroke = ui.canvas.StrokeStyle { width: 1.0, ink: bds_ink(bds_with_alpha(fg, spec.watermark_opacity)) }
+    let x: f32 = 0.0
+    while x < width {
+        let y: f32 = 0.0
+        while y < height {
+            ctx.line(ui.canvas.Pt.new(x, y + tile * 0.5), ui.canvas.Pt.new(x + tile * 0.5, y), stroke)
+            ctx.arc(ui.canvas.Pt.new(x + 24.0, y + 24.0), 1.5, 0.0, std.f32.TAU, stroke)
+            y += tile
+        }
+        x += tile
+    }
+}
+
+pub fn paint_tail_divider(mut ctx: ui.canvas.Ctx, width: f32, height: f32, col: color.Rgba) {
+    let w = if width > 24.0 { width } else { 240.0 }
+    let mid_y = height * 0.72
+    let crest_y = height * 0.22
+    let cx = w * 0.5
+    let st = ui.canvas.StrokeStyle { width: 1.25, ink: bds_ink(col), caps: ui.CAP_ROUND }
+    ctx.line(ui.canvas.Pt.new(0.0, mid_y), ui.canvas.Pt.new(cx - 22.0, mid_y), st)
+    ctx.cubic_bezier(ui.canvas.Pt.new(cx - 22.0, mid_y), ui.canvas.Pt.new(cx - 10.0, mid_y), ui.canvas.Pt.new(cx - 10.0, crest_y), ui.canvas.Pt.new(cx, crest_y), st)
+    ctx.cubic_bezier(ui.canvas.Pt.new(cx, crest_y), ui.canvas.Pt.new(cx + 10.0, crest_y), ui.canvas.Pt.new(cx + 10.0, mid_y), ui.canvas.Pt.new(cx + 22.0, mid_y), st)
+    ctx.line(ui.canvas.Pt.new(cx + 22.0, mid_y), ui.canvas.Pt.new(w, mid_y), st)
+}
+
+// --- WASM Island Mount & Cockpit Component Primitives ---
+
+pub struct BdsIslandSpec { pub target: BdsTarget, pub mount_id: str, pub width: f32, pub height: f32, pub label: str }
+pub struct MetricSpec { pub kicker: str, pub value: str, pub note: str = "", pub role: BdsColorRole = .Default }
+pub struct EmptyPanelSpec { pub title: str, pub description: str, pub cta_label: str }
+
+pub fn bds_island_spec(target: BdsTarget) -> BdsIslandSpec {
+    let mount = match target { .Playground => "bds-playground-island", .JugularWebUi => "bds-jugular-island", .Wireglass => "bds-wireglass-island", .Pacemaker => "bds-pacemaker-island" }
+    BdsIslandSpec { target, mount_id: mount, width: 1024.0, height: 640.0, label: target.display_name() }
+}
+
+pub fn bds_open_web_surface<Msg>(spec: BdsIslandSpec, reduced_motion: bool) -> ui.web.Surface<Msg> {
+    ui.web.Surface.open<Msg>(spec.width, spec.height, reduced_motion)
+}
+
+pub fn squirrel_monogram<Msg>(mut v: ui.View<Msg>, slot: str, size: f32, col: color.Rgba, label: str) {
+    let side = if size > 0.0 { size } else { 24.0 }
+    v.stack(slot, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        v.canvas_static("mark", ui.Size { w: side, h: side }) { mut ctx => paint_squirrel_monogram(mut ctx, side, col) }
+    }
+    if label.is_empty() { v.decorative() } else { v.describe(ui.READ_ONLY, label) }
+}
+
+pub fn tail_divider<Msg>(mut v: ui.View<Msg>, slot: str, width: f32, col: color.Rgba) {
+    let w = if width > 24.0 { width } else { 240.0 }
+    v.stack(slot, ui.Box { w: .Fixed(w), h: .Fixed(16.0) }) { mut v =>
+        v.canvas_static("curve", ui.Size { w, h: 16.0 }) { mut ctx => paint_tail_divider(mut ctx, w, 16.0, col) }
+    }
+    v.decorative()
+}
+
+pub fn cockpit_shell<Msg>(mut v: ui.View<Msg>, slot: str, target: BdsTarget, prefs: CockpitPrefs, t: BdsTheme, body: (mut ui.View<Msg>) -> ()) {
+    v.stack(slot, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(bds_ink(t.background)) }) }) { mut v =>
+        if !prefs.high_contrast {
+            let safe_w = if v.width() > 0.0 { v.width() } else { 960.0 }
+            let safe_h = if v.height() > 0.0 { v.height() } else { 600.0 }
+            v.col("watermark", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.canvas_static("obsidian-grid", ui.Size { w: safe_w, h: safe_h }) { mut ctx => paint_obsidian_watermark(mut ctx, safe_w, safe_h, t.foreground) }
+            }
+            v.decorative()
+        }
+        v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(20.0) }) { mut v =>
+            v.col("target-marker", ui.Box { w: .Fill, gap: 12.0 }) { mut v => body(mut v) }
+        }
+    }
+    v.describe(ui.READ_ONLY, target.display_name())
+}
+
+/// High-contrast opaque BDS status pill meeting WCAG AA (>= 4.5:1) across surfaces and selected rows.
+pub fn cockpit_badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, role: BdsColorRole, t: BdsTheme) {
+    let fg = match role {
+        .Default => t.muted
+        .Accent => if t.high_contrast { hc_crimson_text() } else { crimson_text() }
+        .Success => t.success
+        .Warning => t.warning
+        .Danger => if t.high_contrast { hc_crimson_text() } else { crimson_text() }
+    }
+    let bg = if t.high_contrast {
+        hc_surface()
+    } else if role == .Default {
+        obsidian_elevated()
+    } else {
+        bds_mix_oklab(obsidian_void(), fg, 0.14)
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bds_ink(bg)),
+        border: .Some(bds_ink(bds_with_alpha(fg, 0.42))),
+        border_w: 1.0,
+        radius: 4.0,
+        corners: .Rounded,
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        let text_st = v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+            color: .Some(bds_ink(fg)),
+        })
+        v.text("label", label, text_st)
+    }
+}
+
+pub fn cockpit_header<Msg>(mut v: ui.View<Msg>, slot: str, target: BdsTarget, title: str, subtitle: str, status_label: str, status_role: BdsColorRole, t: BdsTheme) {
+    v.row(slot, ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("brand", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            squirrel_monogram(mut v, "monogram", 26.0, target_secondary_accent(target), "BorderSquirrel")
+            v.col("titles", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("title", title, v.style(ui.Style { color: .Some(bds_ink(t.foreground)), font: ui.Font.sized(t.font_lg, ui.FACE_SEMIBOLD) }))
+                v.describe_heading()
+                if !subtitle.is_empty() { v.text("subtitle", subtitle, v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_REGULAR) })) }
+            }
+        }
+        cockpit_badge(mut v, "status", status_label, status_role, t)
+    }
+}
+
+pub fn cockpit_a11y_toggles<Msg>(mut v: ui.View<Msg>, slot: str, prefs: CockpitPrefs, t: BdsTheme, move on_toggle_motion: Msg, move on_toggle_contrast: Msg) {
+    let tt = t.token_theme()
+    v.row(slot, ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        ui.kit.switch(mut v, "reduced-motion", "Reduced motion", prefs.reduced_motion, move on_toggle_motion, tt)
+        ui.kit.switch(mut v, "high-contrast", "High contrast", prefs.high_contrast, move on_toggle_contrast, tt)
+    }
+}
+
+pub fn cockpit_metric_card<Msg>(mut v: ui.View<Msg>, slot: str, spec: MetricSpec, t: BdsTheme) {
+    let style = ui.Style { bg: .Some(bds_ink(t.surface)), border: .Some(bds_ink(t.border)), border_w: t.border_width, radius: t.radius }
+    v.col(slot, ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.all(14.0), style: v.style(style) }) { mut v =>
+        v.row("kicker-row", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("kicker", spec.kicker, v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_MEDIUM) }))
+            if !spec.note.is_empty() { cockpit_badge(mut v, "note", spec.note, spec.role, t) }
+        }
+        v.text("value", spec.value, v.style(ui.Style { color: .Some(bds_ink(t.foreground)), font: ui.Font.sized(t.font_xl, ui.FACE_SEMIBOLD) }))
+    }
+}
+
+pub fn cockpit_spark_card<Msg>(mut v: ui.View<Msg>, slot: str, spec: MetricSpec, samples: [f32], t: BdsTheme, reduced_motion: bool) {
+    let stroke_col = role_color(spec.role, t)
+    cockpit_metric_card(mut v, slot, spec, t)
+    let drift = if reduced_motion { ui.canvas.Drift.Still } else { ui.canvas.Drift.Breathe { period_ns: 2_000_000_000u64, low: 0.72 } }
+    let st = ui.canvas.StrokeStyle { width: 1.6, ink: bds_ink(stroke_col), caps: ui.CAP_ROUND, drift }
+    v.canvas_static("${slot}-spark", ui.Size { w: 180.0, h: 30.0 }) { mut ctx =>
+        if samples.len() >= 2 {
+            let lo = samples[0]
+            let hi = samples[0]
+            for s in samples {
+                lo = std.f32.min(lo, s)
+                hi = std.f32.max(hi, s)
+            }
+            let span = std.f32.max(0.001, hi - lo)
+            let denom = (samples.len() - 1).to_f32()
+            for i in 1..samples.len() {
+                ctx.line(ui.canvas.Pt.new(((i - 1).to_f32() / denom) * 180.0, 27.0 - ((samples[i - 1] - lo) / span) * 24.0), ui.canvas.Pt.new((i.to_f32() / denom) * 180.0, 27.0 - ((samples[i] - lo) / span) * 24.0), st)
+            }
+        }
+    }
+}
+
+pub fn cockpit_status_banner<Msg>(mut v: ui.View<Msg>, slot: str, title: str, description: str, role: BdsColorRole, t: BdsTheme) {
+    ui.kit.callout(mut v, slot, role_feedback_tone(role), title, description, t.token_theme())
+}
+
+pub fn cockpit_progress_ring<Msg>(mut v: ui.View<Msg>, slot: str, label: str, value: f32, role: BdsColorRole, t: BdsTheme) {
+    let frac = std.f32.clamp(value, 0.0, 1.0)
+    let track = ui.canvas.StrokeStyle { width: 5.0, ink: bds_ink(t.separator), caps: ui.CAP_ROUND }
+    let arc = ui.canvas.StrokeStyle { width: 5.0, ink: bds_ink(role_color(role, t)), caps: ui.CAP_ROUND }
+    v.col(slot, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.canvas_static("ring", ui.Size { w: 56.0, h: 56.0 }) { mut ctx =>
+            let c = ui.canvas.Pt.new(28.0, 28.0)
+            ctx.arc(c, 22.0, 0.0, std.f32.TAU, track)
+            ctx.arc(c, 22.0, -std.f32.HALF_PI, -std.f32.HALF_PI + frac * std.f32.TAU, arc)
+        }
+        v.text("caption", label, v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_MEDIUM) }))
+    }
+}
+
+pub fn cockpit_action_bar<Msg>(mut v: ui.View<Msg>, slot: str, primary_label: str, secondary_label: str, t: BdsTheme, move on_primary: Msg, move on_secondary: Msg) {
+    let tt = t.token_theme()
+    v.row(slot, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        ui.kit.button(mut v, "primary", primary_label, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tt, move on_primary)
+        ui.kit.button(mut v, "secondary", secondary_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tt, move on_secondary)
+    }
+}
+
+pub fn cockpit_target_chips<Msg>(mut v: ui.View<Msg>, slot: str, active: BdsTarget, t: BdsTheme) {
+    let targets: [BdsTarget; 4] = [.Playground, .JugularWebUi, .Wireglass, .Pacemaker]
+    v.row(slot, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        for target in targets { cockpit_badge(mut v, target.id(), target.label(), if target == active { .Accent } else { .Default }, t) }
+    }
+}
+
+pub fn cockpit_empty_panel<Msg>(mut v: ui.View<Msg>, slot: str, spec: EmptyPanelSpec, t: BdsTheme, move cta: Msg) {
+    let tt = t.token_theme()
+    ui.kit.card_toned(mut v, slot, .Elevated, tt) { mut v =>
+        squirrel_monogram(mut v, "mark", 36.0, t.focus, "BorderSquirrel")
+        tail_divider(mut v, "divider", 180.0, t.border)
+        v.text("title", spec.title, v.style(ui.Style { color: .Some(bds_ink(t.foreground)), font: ui.Font.sized(t.font_md, ui.FACE_SEMIBOLD) }))
+        v.describe_heading()
+        v.text("desc", spec.description, v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_sm, ui.FACE_REGULAR) }))
+    }
+    ui.kit.button(mut v, "${slot}-cta", spec.cta_label, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, tt, move cta)
+}

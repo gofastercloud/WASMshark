@@ -1,12 +1,12 @@
 name: Bug Report
-description: Report a bug in WASMshark's parser, dissectors, or web UI
+description: Report a bug in Wireglass's parser, dissectors, or web UI
 title: "[Bug]: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug! If you are reporting a **security vulnerability**, please use [GitHub Security Advisories](https://github.com/gofastercloud/wasmshark/security/advisories/new) instead of a public issue.
+        Thanks for reporting a bug! If you are reporting a **security vulnerability**, please use [GitHub Security Advisories](https://github.com/gofastercloud/wireglass/security/advisories/new) instead of a public issue.
   - type: textarea
     id: summary
     attributes:
@@ -20,7 +20,7 @@ body:
       label: Steps to reproduce
       description: Steps to reproduce the behaviour (please do not attach sensitive or private packet captures).
       placeholder: |
-        1. Open WASMshark in ...
+        1. Open Wireglass in ...
         2. Load a .pcap / .pcapng capture with ...
         3. Observe ...
     validations:

@@ -1,77 +1,69 @@
-<p align="center"><img src="docs/assets/wasmshark-logo.png" alt="WASMshark logo" width="160" height="160" /></p>
+<p align="center"><img src="docs/assets/wireglass-logo.png" alt="BorderSquirrel / Wireglass logo" width="160" height="160" /></p>
 
-# WASMshark
+# Wireglass
 
-**Client-side, zero-upload `.pcap` / `.pcapng` packet capture analyser and 3D visualiser powered by [Blood](https://blood-lang.org/) → WASM32.**
+**Pure-Blood, zero-upload `.pcap` / `.pcapng` packet capture analyser, post-quantum cryptography (PQC) auditor, and telemetry cockpit compiled to WASM32.**
 
-WASMshark brings high-throughput network forensics directly to your browser—combining a bounds-checked WebAssembly packet dissector, post-quantum cryptography (PQC) TLS posture analysis, JA4 fingerprinting, interactive 3D traffic visualisations, and opt-in local WebGPU/WASM AI under a strict Content Security Policy.
+- **Repository:** <https://github.com/gofastercloud/wireglass>
+- **Site:** <https://wireglass.bordersquirrel.io>
+- **License:** [MIT License](LICENSE) (MIT Open Source)
+- **Toolchain:** [Blood](https://blood-lang.org/) `0.0.26` — **zero npm dependencies**
+
+Wireglass replaces the legacy npm/Vite/TypeScript/Three.js/SmolLM2-135M web shell with a 100% pure-Blood stack: a zero-capability (`caps: []`) packet dissection and security core (`src/`) paired with an isolated pure-Blood UI cockpit (`ui/`) built on first-party `pkg/color`, `pkg/ui`, and `pkg/ui.web` following the `bordersquirrel_design` (BDS) Ironbark & Obsidian theme contract.
 
 ---
 
-## Why WASMshark?
+## Why Wireglass?
 
-- **Zero-upload client-side analysis:** Every `.pcap` and `.pcapng` file is validated, parsed, and dissected locally in a browser Web Worker running Blood compiled to `wasm32`. Capture bytes never leave your machine.
-- **PQC TLS posture & JA4 fingerprinting:** Inspect TLS 1.3 hybrid key exchange (such as `X25519MLKEM768`), classify Harvest-Now-Decrypt-Later (HNDL) exposure and deprecated TLS versions, and compute JA4 client fingerprints.
-- **Opt-in local AI with strict CSP:** Run on-device session classification and insights via `@huggingface/transformers` (WebGPU with WASM fallback), self-hosted ONNX Runtime assets, and explicit CSP allowlists—enabled only when you opt in.
+- **Zero npm, zero third-party JS runtime:** No `node_modules`, no Vite/TypeScript build chain, no Three.js bundle, and no in-browser SmolLM2-135M/ONNX model downloads.
+- **Zero ambient capabilities (`caps: []`):** Both the core package (`bordersquirrel_wireglass` in [`package.blood`](package.blood)) and the UI package (`bordersquirrel_wireglass_ui` in [`ui/package.blood`](ui/package.blood)) declare `caps: []`—no ambient filesystem, network, clock, or process authority inside the core dissector.
+- **Zero-upload client-side analysis:** Captures are validated, indexed, dissected, filtered, and optionally decrypted locally in WebAssembly (`dist/wireglass.wasm`) linear memory. Capture bytes never leave your machine.
+- **PQC posture, fingerprinting & threat detection:** Inspect TLS 1.3 hybrid key exchanges (such as `X25519MLKEM768`), classify Harvest-Now-Decrypt-Later (HNDL) exposure, compute JA4/JA4S/JA4H fingerprints, and run deterministic threat and anomaly detectors across sessions.
 
 ---
 
 ## Features
 
-- **L2–L7, TLS, QUIC, PQC & JA4 Dissection:** Bounds-checked Blood WASM32 parsers for libpcap (`.pcap`) and PCAPNG (`.pcapng`) captures covering Ethernet, IPv4/IPv6, TCP/UDP, DNS, HTTP, QUIC, TLS records/handshakes, PQC posture classification, and JA4 fingerprinting (`src/`).
-- **Cockpit Header, Popovers & View Transitions:** Sticky smoked-glass cockpit bar (`z-index: 30`) with live capture, packet count, and PQC/HNDL posture telemetry pills, responsive two-row wrapping on narrow/mobile viewports (`<= 1080px` / `<= 540px`), native `[popover]` controls for `ASN Table` and `AI Settings`, an `Intake` view toggle, and `startViewTransition()` transitions (respecting `prefers-reduced-motion: reduce`) across intake, workspace, and 3D views (`web/src/App.ts`, `web/src/viz3d/ui/Viz3dViewport.ts`).
-- **Keyboard Shortcuts:** Fast workspace navigation with `/` (focus filter), `j`/`↓` and `k`/`↑` (step packets), `1`/`2` (switch 3D Constellation / Waterfall), `e`/`c` (expand / collapse dissection tree), `?` (shortcuts dialog), and `Esc` (close dialog).
-- **3D Constellation & Waterfall Views:** Interactive Three.js WebGL2 visualisations for exploring host/ASN topology (`3D Constellation`) and time-ordered packet/flow sequences (`3D Waterfall`) (`web/src/viz3d/`).
-- **Virtualised Packet Inspector:** High-frame-rate virtualised packet list with relative capture timestamps (`+0.000000s` from the first packet, with absolute timestamps on hover), hierarchical protocol tree, and hex/ASCII byte inspector (`web/src/components/inspector/`).
-- **Display Filter Bar:** Fast client-side expression filtering over protocol, IP, port, ASN, PQC posture, and packet metadata (`web/src/filter/`).
-- **Session Stream Follower:** Reassemble and inspect TCP/application payload streams across client and server directions (`web/src/components/stream/`).
-- **Offline ASN Lookup:** Built-in, zero-network IPv4/ASN prefix resolution for instant autonomous system attribution (`web/src/asn/`).
+- **Capture Containers (`src/pcap.blood`, `src/pcapng.blood`):** Classic libpcap (LE/BE, microsecond/nanosecond) and PCAPNG (SHB/IDB/SPB/EPB) parsers with exact `if_tsresol` scaling, saturating nanosecond timestamp arithmetic, and graceful truncation.
+- **L2–L7 Protocol Dissection (`src/dissect/`):** Bounds-checked parsers for Ethernet, 802.1Q/QinQ VLAN stacks, Linux SLL, BSD loopback, ARP, IPv4/IPv6 (with extension headers), TCP, UDP, ICMP/ICMPv6, DNS, HTTP/1 & HTTP/2 framing, and QUIC v1/v2.
+- **HashDoS-Safe Session Tracking (`src/dissect/session/tracker.blood`):** Bidirectional 5-tuple tracker backed by `std.SecureMap` + `std.SipHash` (`std.crypto.SipKey`), capped at `MAX_FLOWS = 128_000`.
+- **TLS, X.509, PQC & Keylog Decryption (`src/tls/`):** TLS 1.0–1.3 records and handshakes, bounded DER/ASN.1 and X.509 parsing, PQC posture classification, RFC 9001 QUIC Initial AEAD unprotection, and linear `std.crypto.Secret<T>` `SSLKEYLOGFILE` decryption (RFC 5246 / RFC 8448 KAT-verified) fenced with `ExportPolicy.NonExportableToAi`.
+- **Fingerprinting & Threat Detection (`src/security/`):** JA4/JA4S/JA4H fingerprinting (cookie values redacted from `Show`/`std.Json` output) and deterministic detectors for cleartext credentials, DNS tunnelling, C2 beaconing, SYN floods, port scans, and suspicious TLS certificates.
+- **Display Filter & Stream Reassembly (`src/filter/`, `src/stream/`):** Compound predicate display filter with fail-closed field allowlist and protocol-gated port lookups, plus bidirectional TCP/L7 stream reassembly enforcing an aggregate `MAX_STREAM_BYTES = 16 MiB` cap (including out-of-order segments).
+- **Opt-In Local AI Endpoint Client & Scrubber (`src/ai/`):** Default loopback-only OpenAI-compatible client (Ollama / LM Studio / vLLM / custom) with strict URL/SSRF validation, zero redirects (`MAX_REDIRECTS = 0`), sensitive header redaction, and control-character/query-value sanitisation—never sending raw or decrypted payloads.
+- **Pure-Blood Wireglass Cockpit (`ui/`):** Isolated Blood `0.0.26` UI package built on first-party `pkg/color`, `pkg/ui`, `pkg/ui.tokens`, and `pkg/ui.web` using the `bordersquirrel_design` (BDS) Ironbark & Obsidian D65 OKLCH palette, WCAG contrast and reduced-motion preferences, Constellation/Waterfall/Timeline/Hex visualisations, packet table, and opt-in AI drawer (`wireglass_*` local state prefix, window title `Wireglass`). A native desktop entrypoint is not yet implemented in `ui/`.
 
 ---
 
 ## Screenshots
 
-### 3D ASN Constellation & Post-Quantum TLS Posture Audit
-![WASMshark 3D ASN Constellation and Post-Quantum TLS Posture Audit](docs/assets/screenshot-constellation.png)
+*Rendered directly from the pure-Blood `ui/` (`wireglass.ui`) `ui.web.Surface` frame draw list using the built-in deterministic sample capture (`wireglass-sample-pqc.pcapng`) under the `bordersquirrel_design` (BDS) Ironbark & Obsidian theme.*
 
-### 3D Time-Strata Waterfall View
-![WASMshark 3D Time-Strata Waterfall View](docs/assets/screenshot-waterfall.png)
+### Pure-Blood BDS Cockpit Overview
+![Wireglass Pure-Blood BDS Cockpit Overview showing PQC metrics, timeline chart, packet table, and collapsed AI Capsule](docs/assets/wireglass-ui.png)
 
-### 4-Pane Deep Inspector, Synchronised Hex Dump & On-Device AI
-![WASMshark 4-Pane Deep Inspector, Synchronised Hex Dump and On-Device AI](docs/assets/screenshot-inspector-ai.png)
+### Pure-Blood BDS ASN Constellation View
+![Wireglass Pure-Blood BDS ASN Constellation View showing orbital rings, host nodes, and curved flow conduits coloured by posture](docs/assets/wireglass-constellation.png)
+
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Capture["Capture (.pcap/.pcapng)"] --> Worker["Blood WASM32 Worker"]
-    Worker --> Store["Indexed Store"]
-    Store --> Views["3D Constellation/Waterfall + Virtualised Inspector + Optional Local AI"]
+    Capture["Capture (.pcap / .pcapng)"] --> Abi["WASM32 ABI & C Shim (dist/wireglass.wasm)"]
+    Abi --> Core["Pure Blood 0.0.26 Core (src/, caps: [])"]
+    Core --> Ui["Pure-Blood Wireglass Cockpit (ui/, BDS / caps: [])"]
+    Core -. "Redacted metadata only" .-> Ai["Opt-In Loopback AI Client (src/ai/)"]
 ```
 
-1. **Intake & Validation:** Captures are checked client-side for `.pcap`/`.pcapng` extensions, size bounds (`512 MiB` default cap), and libpcap/PCAPNG magic bytes before entering the worker.
-2. **Blood WASM32 Worker:** The compiled `wasmshark.wasm` module (`src/` → `web/public/wasm/wasmshark.wasm`) dissects frames in linear memory inside a dedicated Web Worker (`web/src/worker/`), using zero-copy raw byte slicing and lazy `DissectionNode` tree construction on packet selection to keep load times and memory low.
-3. **Indexed Store:** Dissected packet summaries, flows, ASN attributions, and TLS/PQC metadata are indexed in browser memory for instant filtering, stream reassembly, and 3D rendering.
-4. **Visualisation & Optional Local AI:** The store feeds the Three.js 3D Constellation/Waterfall views, the virtualised packet/hex inspector, and—only when explicitly enabled—the local WebGPU/WASM AI pipeline (`web/src/ai/`).
-5. **Blood-Sonar Obsidian Design System:** The UI is styled via [`web/src/styles.css`](web/src/styles.css) using a five-layer CSS cascade (`@layer tokens, base, layout, components, utilities`), perceptual `oklch()` / `color-mix(in oklab, ...)` tokens, compositor-only `prefers-reduced-motion: no-preference` animations, `forced-colors: active` fallbacks, an isolated `.viz3d-stage-host` stacking context (`isolation: isolate`) beneath the sticky cockpit header, and zero external style/font dependencies—documented in [`web/DESIGN_SYSTEM.md`](web/DESIGN_SYSTEM.md).
-
----
-
-## Benchmarks
-
-End-to-end browser benchmarks measured from file drop through Blood WASM32 parsing, ASN/TLS/PQC indexing, and first virtualised table render (Apple Silicon macOS, Chromium, single-threaded Web Worker, zero console/runtime errors, `512 MiB` default intake cap):
-
-| Capture Size | Packets | Parse & Load | Throughput | Packet Rate | JS Heap (Used) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `10.0 MiB` | `10,052` | `0.31 s` | `32.8 MiB/s` | `32,957 pkt/s` | `75.4 MB` |
-| `50.0 MiB` | `50,256` | `0.92 s` | `54.3 MiB/s` | `54,508 pkt/s` | `197.5 MB` |
-| `99.0 MiB` | `99,506` | `1.73 s` | `57.3 MiB/s` | `57,551 pkt/s` | `339.5 MB` |
-| `100.1 MiB` | `100,600` | `1.75 s` | `57.4 MiB/s` | `57,650 pkt/s` | `354.1 MB` |
-| `250.2 MiB` | `251,500` | `4.20 s` | `59.5 MiB/s` | `59,852 pkt/s` | `832.6 MB` |
-
-- **Linear throughput up to `250+ MiB`:** Sustains `~60 MiB/s` (`~60k packets/sec`) inside the browser with no server upload or native helper daemon.
-- **Low heap overhead:** Lazy `DissectionNode` tree construction on packet selection and zero-copy `Uint8Array.subarray()` slicing keep steady-state JS heap to `~3.3×` raw file size (down `36–40%` vs eager dissection).
-- **Security & CSP:** All privacy, zero-upload sandbox, self-hosted ONNX Runtime, and strict Content Security Policy guarantees are documented in [SECURITY.md](SECURITY.md).
+| Path | Package / Role |
+| --- | --- |
+| [`package.blood`](package.blood) | Root manifest `bordersquirrel_wireglass` (`toolchain: "0.0.26"`, `caps: []`) with declared WASM32 `ffi.symbols` and minimal freestanding shim `src/wasm_abi_state.c`. |
+| `src/` | Pure-Blood capture parsers, L2–L7 dissectors, TLS/QUIC/X.509/PQC/keylog engine, JA4H & threat detectors, display filter, stream reassembly, loopback AI client/scrubber, and WASM32 ABI. |
+| [`ui/package.blood`](ui/package.blood) | Isolated pure-Blood cockpit package (`bordersquirrel_wireglass_ui`, `toolchain: "0.0.26"`, `caps: []`) linking first-party `pkg/ui`, `pkg/ui.web`, `pkg/ui.tokens`, and `pkg/color` under the BDS Ironbark & Obsidian contract (library and headless scene tests; native desktop entrypoint not yet implemented). |
+| [`scripts/build-wasm.sh`](scripts/build-wasm.sh) | Builds `bordersquirrel_wireglass` to `dist/wireglass.wasm` (`--target wasm32 --emit cdylib`). |
+| `docs/` | Architecture Decision Records ([`ADR Index`](docs/adr/INDEX.md)), Security Decision Records ([`SDR Index`](docs/sdr/INDEX.md)), [`REQUIREMENTS.md`](docs/REQUIREMENTS.md), [`THREAT_MODEL.md`](docs/THREAT_MODEL.md), and [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md). |
 
 ---
 
@@ -79,58 +71,33 @@ End-to-end browser benchmarks measured from file drop through Blood WASM32 parsi
 
 ### Prerequisites
 
-- **[Blood](https://blood-lang.org/) toolchain** (`blood`, v0.0.23+) for compiling `src/` to `wasm32` and running Blood unit tests.
-- **Node.js & npm** (LTS recommended) for the `web/` TypeScript + Vite application and Vitest suite.
+- **[Blood](https://blood-lang.org/) toolchain `0.0.26`** (plus Clang 16+ as required by Blood for native builds/tests).
+- **No Node.js or npm required.**
 
-### Build, Run & Test
+### Build & Test
 
 ```sh
-# 1. Build the Blood -> WASM32 dissector (outputs web/public/wasm/wasmshark.wasm)
+# 1. Build the Blood -> WASM32 dissector (outputs dist/wireglass.wasm)
 ./scripts/build-wasm.sh
 
-# 2. Install web dependencies
-npm --prefix web install
-
-# 3. Start the local Vite dev server
-npm --prefix web run dev
-
-# 4. Run TypeScript type-check and production bundle
-npm --prefix web run build
-
-# 5. Run the web unit & integration test suite (Vitest)
-npm --prefix web run test
-
-# 6. Run the Blood dissector unit tests
+# 2. Run the Blood dissector core unit tests
 env -u BLOOD_DB blood --db .blood-db test
+
+# 3. Check & lint the Blood core
+env -u BLOOD_DB blood --db .blood-db check
+env -u BLOOD_DB blood --db .blood-db lint
+
+# 4. Run the pure-Blood UI cockpit tests
+(cd ui && env -u BLOOD_DB blood --db ../.blood-db test)
 ```
 
-### Built-in Synthetic Sample Captures
-
-No capture file on hand? Load any of the deterministic synthetic captures built into [`web/src/samples/index.ts`](web/src/samples/index.ts) directly from the hero intake stage (each sample card displays format, packet count, and protocol highlight pills):
-
-| Filename | Format | Highlights |
-| --- | --- | --- |
-| `dns-http.pcap` | `pcap` | 8-packet deterministic DNS lookup, TCP handshake, HTTP `GET`/`200`, and teardown in libpcap format |
-| `dns-http.pcapng` | `pcapng` | 8-packet deterministic DNS lookup, TCP handshake, HTTP `GET`/`200`, and teardown in PCAPNG format |
-| `multi-asn-pqc-showcase.pcapng` | `pcapng` | Multi-ASN showcase featuring `X25519MLKEM768` TLS 1.3 (`PQC_PROTECTED`), QUIC v1, classical TLS 1.2 ECDHE (`CLASSICAL_HNDL_EXPOSED`), DNS tunnelling/NXDOMAIN anomaly, and weak TLS 1.0 + TCP retransmit/RST burst |
-
----
-
-## Browser Compatibility
-
-| Platform | Browser | WebAssembly (Core Dissector) | WebGL2 (3D Constellation & Waterfall) | WebGPU (Opt-in Local AI) |
-| --- | --- | --- | --- | --- |
-| **Desktop** | Chrome / Edge 113+ | Supported | Supported | Supported (WASM fallback available) |
-| **Desktop** | Firefox 115+ | Supported | Supported | Experimental / WASM fallback |
-| **Desktop** | Safari 17+ (macOS) | Supported | Supported | Partial / WASM fallback |
-| **Mobile** | Chrome (Android) | Supported | Supported | Supported on modern devices / WASM fallback |
-| **Mobile** | Safari (iOS 17+) | Supported | Supported | Partial / WASM fallback |
+> **Note:** On environments where `BLOOD_DB` points inside the checkout, pass `--db <path>` with `env -u BLOOD_DB` as shown above (handled automatically by [`scripts/build-wasm.sh`](scripts/build-wasm.sh)).
 
 ---
 
 ## Governance & Community
 
 - **License:** [MIT License](LICENSE)
-- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for development workflow, coding standards, and pre-push checks.
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for development workflow and repository standards.
 - **Code of Conduct:** Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
-- **Security & CSP:** See [SECURITY.md](SECURITY.md) for our browser security model, strict Content Security Policy (CSP), and private vulnerability reporting.
+- **Security Policy:** See [SECURITY.md](SECURITY.md) for our threat model, pure-Blood security guarantees, strict CSP baseline for `wireglass.bordersquirrel.io`, and private vulnerability reporting.

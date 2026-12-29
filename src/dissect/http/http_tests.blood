@@ -1,7 +1,7 @@
-namespace wasmshark.dissect.http
+namespace wireglass.dissect.http
 
 test "parse_http1 valid request with headers and body" {
-    let raw = b"GET /api/v1/packets?limit=10 HTTP/1.1\r\nHost: localhost:8080\r\nUser-Agent:   wasmshark/1.0  \r\n\r\npayload"
+    let raw = b"GET /api/v1/packets?limit=10 HTTP/1.1\r\nHost: localhost:8080\r\nUser-Agent:   wireglass/1.0  \r\n\r\npayload"
     let msg = parse_http1(raw)?
     assert msg.kind == .Request
     assert msg.method == .Some("GET")
@@ -12,7 +12,7 @@ test "parse_http1 valid request with headers and body" {
     assert msg.headers[0].name == "Host"
     assert msg.headers[0].value == "localhost:8080"
     assert msg.headers[1].name == "User-Agent"
-    assert msg.headers[1].value == "wasmshark/1.0"
+    assert msg.headers[1].value == "wireglass/1.0"
     assert msg.body.len() == 7
 }
 

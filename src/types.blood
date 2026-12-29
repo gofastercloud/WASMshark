@@ -1,4 +1,7 @@
-namespace wasmshark.types
+namespace wireglass.types
+
+/// Maximum packet count matching the 512 MiB / 36-byte `u32` ABI record bound.
+pub const MAX_PACKETS: u64 = 119_304_646
 
 /// Supported packet capture container formats.
 @derive(Copy, Eq, Show)
@@ -30,6 +33,12 @@ pub struct PacketMeta {
     pub interface_id: u32
 }
 
+/// Returns the packet timestamp in nanoseconds, saturating at `std.u64.MAX` on overflow.
+pub fn PacketMeta.timestamp_ns(m: PacketMeta) -> u64 {
+    let sec_ns = std.u64.saturating_mul(m.ts_sec, 1_000_000_000)
+    std.u64.saturating_add(sec_ns, m.ts_nsec.to_u64())
+}
+
 /// Parsed packet index for a capture buffer.
 pub struct CaptureIndex {
     pub format: CaptureFormat
@@ -38,84 +47,55 @@ pub struct CaptureIndex {
     pub truncated: bool
 }
 
-/// Reads a little-endian `u16` at `offset`, returning `.None` if out of bounds.
-pub fn read_u16_le(data: [u8], offset: u64) -> Option<u16> {
-    if offset > data.len() || data.len() - offset < 2 {
+priv fn reader_at(data: [u8], offset: u64) -> Option<std.bytes.Reader> {
+    if offset > data.len() {
         return .None
     }
-    let b0: u16 = data[offset].to_u16()
-    let b1: u16 = data[offset + 1].to_u16()
-    .Some(b0 | (b1 << 8))
+    .Some(std.bytes.Reader.new(data[offset..data.len()]))
+}
+
+/// Reads a little-endian `u16` at `offset`, returning `.None` if out of bounds.
+pub fn read_u16_le(data: [u8], offset: u64) -> Option<u16> {
+    let .Some(r) = reader_at(data, offset) else { return .None }
+    r.u16_le()
 }
 
 /// Reads a big-endian `u16` at `offset`, returning `.None` if out of bounds.
 pub fn read_u16_be(data: [u8], offset: u64) -> Option<u16> {
-    if offset > data.len() || data.len() - offset < 2 {
-        return .None
-    }
-    let b0: u16 = data[offset].to_u16()
-    let b1: u16 = data[offset + 1].to_u16()
-    .Some((b0 << 8) | b1)
+    let .Some(r) = reader_at(data, offset) else { return .None }
+    r.u16_be()
+}
+
+/// Reads a `u16` at `offset` in the specified endianness, returning `.None` if out of bounds.
+pub fn read_u16_endian(data: [u8], offset: u64, is_le: bool) -> Option<u16> {
+    if is_le { read_u16_le(data, offset) } else { read_u16_be(data, offset) }
 }
 
 /// Reads a little-endian `u32` at `offset`, returning `.None` if out of bounds.
 pub fn read_u32_le(data: [u8], offset: u64) -> Option<u32> {
-    if offset > data.len() || data.len() - offset < 4 {
-        return .None
-    }
-    let b0: u32 = data[offset].to_u32()
-    let b1: u32 = data[offset + 1].to_u32()
-    let b2: u32 = data[offset + 2].to_u32()
-    let b3: u32 = data[offset + 3].to_u32()
-    .Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    let .Some(r) = reader_at(data, offset) else { return .None }
+    r.u32_le()
 }
 
 /// Reads a big-endian `u32` at `offset`, returning `.None` if out of bounds.
 pub fn read_u32_be(data: [u8], offset: u64) -> Option<u32> {
-    if offset > data.len() || data.len() - offset < 4 {
-        return .None
-    }
-    let b0: u32 = data[offset].to_u32()
-    let b1: u32 = data[offset + 1].to_u32()
-    let b2: u32 = data[offset + 2].to_u32()
-    let b3: u32 = data[offset + 3].to_u32()
-    .Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+    let .Some(r) = reader_at(data, offset) else { return .None }
+    r.u32_be()
+}
+
+/// Reads a `u32` at `offset` in the specified endianness, returning `.None` if out of bounds.
+pub fn read_u32_endian(data: [u8], offset: u64, is_le: bool) -> Option<u32> {
+    if is_le { read_u32_le(data, offset) } else { read_u32_be(data, offset) }
 }
 
 /// Reads a little-endian `u64` at `offset`, returning `.None` if out of bounds.
 pub fn read_u64_le(data: [u8], offset: u64) -> Option<u64> {
-    if offset > data.len() || data.len() - offset < 8 {
-        return .None
-    }
-    let b0: u64 = data[offset].to_u64()
-    let b1: u64 = data[offset + 1].to_u64()
-    let b2: u64 = data[offset + 2].to_u64()
-    let b3: u64 = data[offset + 3].to_u64()
-    let b4: u64 = data[offset + 4].to_u64()
-    let b5: u64 = data[offset + 5].to_u64()
-    let b6: u64 = data[offset + 6].to_u64()
-    let b7: u64 = data[offset + 7].to_u64()
-    .Some(
-        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) |
-        (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
-    )
+    let .Some(r) = reader_at(data, offset) else { return .None }
+    r.u64_le()
 }
 
 /// Reads a big-endian `u64` at `offset`, returning `.None` if out of bounds.
 pub fn read_u64_be(data: [u8], offset: u64) -> Option<u64> {
-    if offset > data.len() || data.len() - offset < 8 {
-        return .None
-    }
-    let b0: u64 = data[offset].to_u64()
-    let b1: u64 = data[offset + 1].to_u64()
-    let b2: u64 = data[offset + 2].to_u64()
-    let b3: u64 = data[offset + 3].to_u64()
-    let b4: u64 = data[offset + 4].to_u64()
-    let b5: u64 = data[offset + 5].to_u64()
-    let b6: u64 = data[offset + 6].to_u64()
-    let b7: u64 = data[offset + 7].to_u64()
-    .Some(
-        (b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) |
-        (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
-    )
+    let .Some(r) = reader_at(data, offset) else { return .None }
+    r.u64_be()
 }
