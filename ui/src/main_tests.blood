@@ -1,0 +1,79 @@
+/// Deterministic headless smoke tests for the native Wireglass desktop entrypoint.
+/// Uses `ui.Window.headless`, `ui.FakeShell`, and `ui.OutlineText` with zero
+/// wall-clock sleeps and zero `pub` items.
+namespace wireglass.ui
+
+priv fn step_desktop_frame(
+    mut scene: ui.Scene<WireglassMsg>,
+    app: WireglassApp,
+    mut shell: ui.FakeShell,
+) {
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline(app, mut shell, text)
+}
+
+priv fn desktop_contrast_findings(scene: ui.Scene<WireglassMsg>) -> Vec<ui.LayoutFinding> {
+    let out: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(scene, ui.ContrastConfig { theme: .Dark, min_text: 4.5, min_ui: 3.0 }, mut out)
+    move out
+}
+
+test "desktop entrypoint configuration matches Wireglass window contract" {
+    let mode = desktop_surface_mode()
+    let (min_w, min_h) = mode.min_size_pt()
+    assert(min_w == DESKTOP_MIN_WIDTH)
+    assert(min_h == DESKTOP_MIN_HEIGHT)
+    assert(DESKTOP_INITIAL_WIDTH >= DESKTOP_MIN_WIDTH)
+    assert(DESKTOP_INITIAL_HEIGHT >= DESKTOP_MIN_HEIGHT)
+    assert(DESKTOP_POLL_WAIT_MS > 0)
+    assert(mode is ui.SurfaceMode.Standard)
+
+    let app = desktop_initial_app()
+    assert(app.window_title == WINDOW_TITLE)
+    assert(app.packets.len() == 8)
+    assert(app.filtered_indices.len() == 8)
+}
+
+test "headless desktop window and initial scene render first frame cleanly" {
+    let win = ui.Window.headless(.Dark)
+    assert(!win.is_open())
+
+    let scene = desktop_open_scene()
+    let app = desktop_initial_app()
+    let shell = ui.FakeShell {}
+    step_desktop_frame(mut scene, app, mut shell)
+
+    assert(scene.a11y_count() > 0)
+    assert(shell.quads > 0)
+    assert(shell.strokes > 0)
+
+    let .Some(root_rect) = scene.rect_of(ui.key("root")) else {
+        assert(false)
+        return
+    }
+    assert(root_rect.w == DESKTOP_INITIAL_WIDTH)
+    assert(root_rect.h == DESKTOP_INITIAL_HEIGHT)
+
+    let findings = desktop_contrast_findings(scene)
+    assert(findings.len() == 0)
+}
+
+test "headless desktop smoke navigates tabs and toggles AI drawer cleanly" {
+    let scene = desktop_open_scene()
+    let app = desktop_initial_app()
+    let shell = ui.FakeShell {}
+    let tabs_id = ui.key("root").child("shell").child("content").child("target-marker").child("nav").child("items")
+    let drawer_btn = ui.key("root").child("shell").child("content").child("target-marker").child("toolbar").child("controls").child("ai-capsule")
+
+    step_desktop_frame(mut scene, app, mut shell)
+    scene.input(mut app, .Activate { id: tabs_id.index(CockpitTab.index(.Packets)).child("tab") })
+    assert(app.active_tab == .Packets)
+    step_desktop_frame(mut scene, app, mut shell)
+    assert(desktop_contrast_findings(scene).len() == 0)
+
+    scene.input(mut app, .Activate { id: drawer_btn })
+    assert(app.ai_drawer.open)
+    step_desktop_frame(mut scene, app, mut shell)
+    assert(scene.a11y_count() > 0)
+    assert(desktop_contrast_findings(scene).len() == 0)
+}
