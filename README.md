@@ -7,7 +7,7 @@
 - **Repository:** <https://github.com/gofastercloud/wireglass>
 - **Site:** <https://wireglass.bordersquirrel.io>
 - **License:** [MIT License](LICENSE) (MIT Open Source)
-- **Toolchain:** [Blood](https://blood-lang.org/) `0.0.25` — **zero npm dependencies**
+- **Toolchain:** [Blood](https://blood-lang.org/) `0.0.26` — **zero npm dependencies**
 
 Wireglass replaces the legacy npm/Vite/TypeScript/Three.js/SmolLM2-135M web shell with a 100% pure-Blood stack: a zero-capability (`caps: []`) packet dissection and security core (`src/`) paired with an isolated pure-Blood UI cockpit (`ui/`) built on first-party `pkg/color`, `pkg/ui`, and `pkg/ui.web` following the `bordersquirrel_design` (BDS) Ironbark & Obsidian theme contract.
 
@@ -31,7 +31,7 @@ Wireglass replaces the legacy npm/Vite/TypeScript/Three.js/SmolLM2-135M web shel
 - **Fingerprinting & Threat Detection (`src/security/`):** JA4/JA4S/JA4H fingerprinting (cookie values redacted from `Show`/`std.Json` output) and deterministic detectors for cleartext credentials, DNS tunnelling, C2 beaconing, SYN floods, port scans, and suspicious TLS certificates.
 - **Display Filter & Stream Reassembly (`src/filter/`, `src/stream/`):** Compound predicate display filter with fail-closed field allowlist and protocol-gated port lookups, plus bidirectional TCP/L7 stream reassembly enforcing an aggregate `MAX_STREAM_BYTES = 16 MiB` cap (including out-of-order segments).
 - **Opt-In Local AI Endpoint Client & Scrubber (`src/ai/`):** Default loopback-only OpenAI-compatible client (Ollama / LM Studio / vLLM / custom) with strict URL/SSRF validation, zero redirects (`MAX_REDIRECTS = 0`), sensitive header redaction, and control-character/query-value sanitisation—never sending raw or decrypted payloads.
-- **Pure-Blood Wireglass Cockpit (`ui/`):** Isolated Blood `0.0.25` UI package built on first-party `pkg/color`, `pkg/ui`, and `pkg/ui.web` using the `bordersquirrel_design` (BDS) Ironbark & Obsidian D65 OKLCH palette, WCAG contrast and reduced-motion preferences, Constellation/Waterfall/Timeline/Hex visualisations, packet table, and opt-in AI drawer (`wireglass_*` local state prefix, window title `Wireglass`).
+- **Pure-Blood Wireglass Cockpit (`ui/`):** Isolated Blood `0.0.26` UI package built on first-party `pkg/color`, `pkg/ui`, `pkg/ui.tokens`, and `pkg/ui.web` using the `bordersquirrel_design` (BDS) Ironbark & Obsidian D65 OKLCH palette, WCAG contrast and reduced-motion preferences, Constellation/Waterfall/Timeline/Hex visualisations, packet table, and opt-in AI drawer (`wireglass_*` local state prefix, window title `Wireglass`). A native desktop entrypoint is not yet implemented in `ui/`.
 
 ---
 
@@ -52,18 +52,18 @@ Wireglass replaces the legacy npm/Vite/TypeScript/Three.js/SmolLM2-135M web shel
 ```mermaid
 flowchart LR
     Capture["Capture (.pcap / .pcapng)"] --> Abi["WASM32 ABI & C Shim (dist/wireglass.wasm)"]
-    Abi --> Core["Pure Blood 0.0.25 Core (src/, caps: [])"]
+    Abi --> Core["Pure Blood 0.0.26 Core (src/, caps: [])"]
     Core --> Ui["Pure-Blood Wireglass Cockpit (ui/, BDS / caps: [])"]
     Core -. "Redacted metadata only" .-> Ai["Opt-In Loopback AI Client (src/ai/)"]
 ```
 
 | Path | Package / Role |
 | --- | --- |
-| [`package.blood`](package.blood) | Root manifest `bordersquirrel_wireglass` (`toolchain: "0.0.25"`, `caps: []`) with declared WASM32 `ffi.symbols` and minimal freestanding shim `src/wasm_abi_state.c`. |
+| [`package.blood`](package.blood) | Root manifest `bordersquirrel_wireglass` (`toolchain: "0.0.26"`, `caps: []`) with declared WASM32 `ffi.symbols` and minimal freestanding shim `src/wasm_abi_state.c`. |
 | `src/` | Pure-Blood capture parsers, L2–L7 dissectors, TLS/QUIC/X.509/PQC/keylog engine, JA4H & threat detectors, display filter, stream reassembly, loopback AI client/scrubber, and WASM32 ABI. |
-| [`ui/package.blood`](ui/package.blood) | Isolated pure-Blood cockpit package (`bordersquirrel_wireglass_ui`, `caps: []`) linking first-party `pkg/ui`, `pkg/ui.web`, and `pkg/color` under the BDS Ironbark & Obsidian contract. |
+| [`ui/package.blood`](ui/package.blood) | Isolated pure-Blood cockpit package (`bordersquirrel_wireglass_ui`, `toolchain: "0.0.26"`, `caps: []`) linking first-party `pkg/ui`, `pkg/ui.web`, `pkg/ui.tokens`, and `pkg/color` under the BDS Ironbark & Obsidian contract (library and headless scene tests; native desktop entrypoint not yet implemented). |
 | [`scripts/build-wasm.sh`](scripts/build-wasm.sh) | Builds `bordersquirrel_wireglass` to `dist/wireglass.wasm` (`--target wasm32 --emit cdylib`). |
-| `docs/` | Architecture Decision Records ([`ADR-001`](docs/adr/ADR-001-pure-blood-zero-caps-core-and-direct-ui-linkage.md), [`ADR-002`](docs/adr/ADR-002-bordersquirrel-design-system-and-compact-ai-capsule.md)), Security Decision Records ([`SDR-001`](docs/sdr/SDR-001-untrusted-pcap-dos-bounds-and-saturating-time.md), [`SDR-002`](docs/sdr/SDR-002-linear-secret-keylog-and-local-llm-ssrf-fence.md)), [`REQUIREMENTS.md`](docs/REQUIREMENTS.md), and [`THREAT_MODEL.md`](docs/THREAT_MODEL.md). |
+| `docs/` | Architecture Decision Records ([`ADR Index`](docs/adr/INDEX.md)), Security Decision Records ([`SDR Index`](docs/sdr/INDEX.md)), [`REQUIREMENTS.md`](docs/REQUIREMENTS.md), [`THREAT_MODEL.md`](docs/THREAT_MODEL.md), and [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md). |
 
 ---
 
@@ -71,7 +71,7 @@ flowchart LR
 
 ### Prerequisites
 
-- **[Blood](https://blood-lang.org/) toolchain `0.0.25`** (plus Clang 16+ as required by Blood for native builds/tests).
+- **[Blood](https://blood-lang.org/) toolchain `0.0.26`** (plus Clang 16+ as required by Blood for native builds/tests).
 - **No Node.js or npm required.**
 
 ### Build & Test
