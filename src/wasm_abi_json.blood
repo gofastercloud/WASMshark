@@ -1,0 +1,311 @@
+namespace wasmshark.wasm_abi
+
+// JSON Data Transfer Objects (DTOs) for the WASMshark `dissect_capture` ABI.
+
+@derive(std.Json)
+priv struct DissectErrorJson {
+    pub status: u32,
+    pub error: str,
+    pub format: str,
+}
+
+@derive(std.Json)
+priv struct VlanJson {
+    pub tpid: u16,
+    pub pcp: u8,
+    pub dei: bool,
+    pub vid: u16,
+}
+
+@derive(std.Json)
+priv struct LinkJson {
+    pub kind: str,
+    pub src_mac: Option<str>,
+    pub dst_mac: Option<str>,
+    pub vlan_count: u8,
+    pub outer_vlan: Option<VlanJson>,
+    pub inner_vlan: Option<VlanJson>,
+    pub ethertype: u16,
+    pub header_len: u64,
+}
+
+@derive(std.Json)
+priv struct ArpJson {
+    pub htype: u16,
+    pub ptype: u16,
+    pub hlen: u8,
+    pub plen: u8,
+    pub opcode: u16,
+    pub sender_mac: str,
+    pub sender_ip: str,
+    pub target_mac: str,
+    pub target_ip: str,
+}
+
+@derive(std.Json)
+priv struct Ipv4Json {
+    pub header_len: u64,
+    pub dscp: u8,
+    pub ecn: u8,
+    pub total_len: u16,
+    pub identification: u16,
+    pub dont_fragment: bool,
+    pub more_fragments: bool,
+    pub fragment_offset: u16,
+    pub ttl: u8,
+    pub protocol: u8,
+    pub src_ip: str,
+    pub dst_ip: str,
+    pub truncated: bool,
+    pub payload_len: u64,
+}
+
+@derive(std.Json)
+priv struct Ipv6Json {
+    pub traffic_class: u8,
+    pub flow_label: u32,
+    pub payload_len: u16,
+    pub hop_limit: u8,
+    pub src_ip: str,
+    pub dst_ip: str,
+    pub ext_header_count: u8,
+    pub upper_protocol: u8,
+    pub truncated: bool,
+    pub l4_payload_len: u64,
+}
+
+@derive(std.Json)
+priv enum NetworkJson {
+    Arp(ArpJson)
+    Ipv4(Ipv4Json)
+    Ipv6(Ipv6Json)
+}
+
+@derive(std.Json)
+priv struct TcpFlagsJson {
+    pub cwr: bool,
+    pub ece: bool,
+    pub urg: bool,
+    pub ack: bool,
+    pub psh: bool,
+    pub rst: bool,
+    pub syn: bool,
+    pub fin: bool,
+    pub raw: u8,
+}
+
+@derive(std.Json)
+priv struct TcpOptionsJson {
+    pub mss: Option<u16>,
+    pub wscale: Option<u8>,
+    pub sack_permitted: bool,
+    pub ts_val: Option<u32>,
+    pub ts_ecr: Option<u32>,
+    pub unknown_count: u8,
+}
+
+@derive(std.Json)
+priv struct TcpJson {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub data_offset: u8,
+    pub header_len: u64,
+    pub flags: TcpFlagsJson,
+    pub window: u16,
+    pub options: TcpOptionsJson,
+    pub payload_len: u64,
+}
+
+@derive(std.Json)
+priv struct UdpJson {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub length: u16,
+    pub checksum: u16,
+    pub header_len: u64,
+    pub payload_len: u64,
+}
+
+@derive(std.Json)
+priv struct IcmpJson {
+    pub version: str,
+    pub icmp_type: u8,
+    pub code: u8,
+    pub checksum: u16,
+    pub payload_len: u64,
+}
+
+@derive(std.Json)
+priv enum TransportJson {
+    Tcp(TcpJson)
+    Udp(UdpJson)
+    Icmp(IcmpJson)
+}
+
+@derive(std.Json)
+priv struct DnsQuestionJson {
+    pub qname: str,
+    pub qtype: u16,
+    pub qclass: u16,
+}
+
+@derive(std.Json)
+priv struct DnsAnswerJson {
+    pub name: str,
+    pub rtype: u16,
+    pub rclass: u16,
+    pub ttl: u32,
+    pub value: str,
+}
+
+@derive(std.Json)
+priv struct DnsAnomaliesJson {
+    pub nxdomain: bool,
+    pub tunnelling_suspected: bool,
+    pub max_label_len: u8,
+    pub max_label_entropy_x100: u32,
+}
+
+@derive(std.Json)
+priv struct DnsJson {
+    pub id: u16,
+    pub qr: bool,
+    pub opcode: u8,
+    pub aa: bool,
+    pub tc: bool,
+    pub rd: bool,
+    pub ra: bool,
+    pub rcode: u8,
+    pub qdcount: u16,
+    pub ancount: u16,
+    pub questions: Vec<DnsQuestionJson>,
+    pub answers: Vec<DnsAnswerJson>,
+    pub anomalies: DnsAnomaliesJson,
+}
+
+@derive(std.Json)
+priv struct HttpHeaderJson {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(std.Json)
+priv struct Http1Json {
+    pub kind: str,
+    pub method: Option<str>,
+    pub target: Option<str>,
+    pub version: str,
+    pub status_code: Option<u16>,
+    pub reason: Option<str>,
+    pub headers: Vec<HttpHeaderJson>,
+    pub body_len: u64,
+}
+
+@derive(std.Json)
+priv struct QuicJson {
+    pub fixed_bit: bool,
+    pub packet_type: str,
+    pub version: u32,
+    pub dcid: str,
+    pub scid: str,
+    pub token_len: u64,
+    pub payload_len: u64,
+    pub pn_offset: u64,
+    pub packet_len: u64,
+}
+
+@derive(std.Json)
+priv enum AppJson {
+    Dns(DnsJson)
+    Http1(Http1Json)
+    Http2Preface
+    Quic(QuicJson)
+}
+
+@derive(std.Json)
+priv struct PacketFlowJson {
+    pub flow_id: u64,
+    pub direction: str,
+    pub tcp_retransmission: bool,
+    pub tcp_rst: bool,
+}
+
+@derive(std.Json)
+priv struct DiagnosticJson {
+    pub layer: str,
+    pub kind: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct TlsSummaryJson {
+    pub transport: wasmshark.tls.Ja4Transport,
+    pub ja4: Option<wasmshark.tls.Ja4Fingerprint>,
+    pub ja4s: Option<wasmshark.tls.Ja4sFingerprint>,
+    pub posture: wasmshark.tls.PostureReport,
+    pub sni: Option<str>,
+    pub alpn: Option<str>,
+    pub tls_version: Option<wasmshark.tls.TlsVersion>,
+    pub pqc_key_exchange: Option<wasmshark.tls.PqcKemGroup>,
+    pub certificate_count: u64,
+}
+
+@derive(std.Json)
+priv struct DissectedPacketJson {
+    pub index: u32,
+    pub ts_sec: u64,
+    pub ts_nsec: u32,
+    pub cap_len: u32,
+    pub orig_len: u32,
+    pub data_offset: u32,
+    pub link_type: u32,
+    pub interface_id: u32,
+    pub link: Option<LinkJson>,
+    pub network: Option<NetworkJson>,
+    pub transport: Option<TransportJson>,
+    pub app: Option<AppJson>,
+    pub flow: Option<PacketFlowJson>,
+    pub tls: Option<TlsSummaryJson>,
+    pub diagnostics: Vec<DiagnosticJson>,
+}
+
+@derive(std.Json)
+priv struct TcpAnomaliesJson {
+    pub retransmission: bool,
+    pub out_of_order: bool,
+    pub rst_abort: bool,
+    pub syn_only_scan: bool,
+}
+
+@derive(std.Json)
+priv struct DissectedSessionJson {
+    pub flow_id: u64,
+    pub proto: u8,
+    pub initiator_ip: str,
+    pub initiator_port: u16,
+    pub responder_ip: str,
+    pub responder_port: u16,
+    pub packet_count: u64,
+    pub byte_count: u64,
+    pub fwd_packets: u64,
+    pub fwd_bytes: u64,
+    pub rev_packets: u64,
+    pub rev_bytes: u64,
+    pub start_ts_ns: u64,
+    pub end_ts_ns: u64,
+    pub duration_ns: u64,
+    pub anomalies: TcpAnomaliesJson,
+    pub tls: Option<TlsSummaryJson>,
+}
+
+@derive(std.Json)
+priv struct DissectCaptureResultJson {
+    pub status: u32,
+    pub format: str,
+    pub truncated: bool,
+    pub packet_count: u64,
+    pub packets: Vec<DissectedPacketJson>,
+    pub sessions: Vec<DissectedSessionJson>,
+}

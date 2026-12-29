@@ -1,0 +1,388 @@
+namespace wasmshark.wasm_abi
+
+// Dissection summary conversion, formatting, and per-flow TLS aggregation.
+
+const MAX_CERT_CHAIN_LEN: u64 = 32
+
+priv struct FlowTlsState {
+    pub client_hello: Option<wasmshark.tls.ClientHello>,
+    pub server_hello: Option<wasmshark.tls.ServerHello>,
+    pub encrypted_extensions: Option<wasmshark.tls.EncryptedExtensions>,
+    pub certificates: Vec<wasmshark.tls.X509Certificate>,
+    pub transport: wasmshark.tls.Ja4Transport,
+    pub now_unix_seconds: i64,
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+priv fn push_hex_byte(mut b: std.bytes.Bytes, v: u8) {
+    b.push_byte(hex_nibble((v >> 4) & 0x0f))
+    b.push_byte(hex_nibble(v & 0x0f))
+}
+
+priv fn format_hex(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for byte in bytes {
+        push_hex_byte(mut b, byte)
+    }
+    b.to_str() catch { std.Malformed => "" }
+}
+
+priv fn format_mac(m: wasmshark.dissect.l2l3.MacAddr) -> str {
+    let b = std.bytes.Bytes.with_capacity(17)
+    let octets: [u8; 6] = [m.b0, m.b1, m.b2, m.b3, m.b4, m.b5]
+    for i in 0..6 {
+        if i > 0 { b.push_byte(58) }
+        push_hex_byte(mut b, octets[i])
+    }
+    b.to_str() catch { std.Malformed => "" }
+}
+
+priv fn format_ipv4(ip: wasmshark.dissect.l2l3.Ipv4Addr) -> str {
+    "${ip.b0}.${ip.b1}.${ip.b2}.${ip.b3}"
+}
+
+priv fn push_u16_hex(mut b: std.bytes.Bytes, v: u16) {
+    push_hex_byte(mut b, ((v >> 8) & 0xff).to_u8())
+    push_hex_byte(mut b, (v & 0xff).to_u8())
+}
+
+priv fn format_ipv6(ip: wasmshark.dissect.l2l3.Ipv6Addr) -> str {
+    let b = std.bytes.Bytes.with_capacity(39)
+    let groups: [u16; 8] = [
+        ((ip.hi >> 48) & 0xffff).to_u16(),
+        ((ip.hi >> 32) & 0xffff).to_u16(),
+        ((ip.hi >> 16) & 0xffff).to_u16(),
+        (ip.hi & 0xffff).to_u16(),
+        ((ip.lo >> 48) & 0xffff).to_u16(),
+        ((ip.lo >> 32) & 0xffff).to_u16(),
+        ((ip.lo >> 16) & 0xffff).to_u16(),
+        (ip.lo & 0xffff).to_u16(),
+    ]
+    for i in 0..8 {
+        if i > 0 { b.push_byte(58) }
+        push_u16_hex(mut b, groups[i])
+    }
+    b.to_str() catch { std.Malformed => "" }
+}
+
+priv fn format_ip(ip: wasmshark.dissect.session.IpAddr) -> str {
+    match ip {
+        .V4(v4) => format_ipv4(v4),
+        .V6(v6) => format_ipv6(v6),
+    }
+}
+
+priv fn convert_vlan(v: wasmshark.dissect.l2l3.VlanTag) -> VlanJson {
+    VlanJson { tpid: v.tpid, pcp: v.pcp, dei: v.dei, vid: v.vid }
+}
+
+priv fn convert_link(link: wasmshark.dissect.pipeline.LinkSummary) -> LinkJson {
+    let kind = match link.kind {
+        .Ethernet => "ethernet",
+        .LinuxSll => "linux_sll",
+        .Loopback => "loopback",
+    }
+    let src_mac: Option<str> = if link.src_mac is .Some(m) { .Some(format_mac(m)) } else { .None }
+    let dst_mac: Option<str> = if link.dst_mac is .Some(m) { .Some(format_mac(m)) } else { .None }
+    let outer_vlan: Option<VlanJson> = if link.outer_vlan is .Some(v) { .Some(convert_vlan(v)) } else { .None }
+    let inner_vlan: Option<VlanJson> = if link.inner_vlan is .Some(v) { .Some(convert_vlan(v)) } else { .None }
+    LinkJson {
+        kind, src_mac, dst_mac, vlan_count: link.vlan_count,
+        outer_vlan, inner_vlan, ethertype: link.ethertype, header_len: link.header_len,
+    }
+}
+
+priv fn convert_network(net: wasmshark.dissect.pipeline.NetworkSummary) -> Option<NetworkJson> {
+    match net {
+        .None => .None,
+        .Arp(a) => .Some(.Arp(ArpJson {
+            htype: a.htype, ptype: a.ptype, hlen: a.hlen, plen: a.plen, opcode: a.opcode,
+            sender_mac: format_mac(a.sender_mac), sender_ip: format_ipv4(a.sender_ip),
+            target_mac: format_mac(a.target_mac), target_ip: format_ipv4(a.target_ip),
+        })),
+        .Ipv4(v4) => .Some(.Ipv4(Ipv4Json {
+            header_len: v4.header_len, dscp: v4.dscp, ecn: v4.ecn,
+            total_len: v4.total_len, identification: v4.identification,
+            dont_fragment: v4.dont_fragment, more_fragments: v4.more_fragments,
+            fragment_offset: v4.fragment_offset, ttl: v4.ttl, protocol: v4.protocol,
+            src_ip: format_ipv4(v4.src_ip), dst_ip: format_ipv4(v4.dst_ip),
+            truncated: v4.truncated, payload_len: v4.payload_len,
+        })),
+        .Ipv6(v6) => .Some(.Ipv6(Ipv6Json {
+            traffic_class: v6.traffic_class, flow_label: v6.flow_label,
+            payload_len: v6.payload_len, hop_limit: v6.hop_limit,
+            src_ip: format_ipv6(v6.src_ip), dst_ip: format_ipv6(v6.dst_ip),
+            ext_header_count: v6.ext_header_count, upper_protocol: v6.upper_protocol,
+            truncated: v6.truncated, l4_payload_len: v6.l4_payload_len,
+        })),
+    }
+}
+
+priv fn convert_transport(tr: wasmshark.dissect.pipeline.TransportSummary) -> Option<TransportJson> {
+    match tr {
+        .None => .None,
+        .Tcp(t) => .Some(.Tcp(TcpJson {
+            src_port: t.src_port, dst_port: t.dst_port, seq: t.seq, ack: t.ack,
+            data_offset: t.data_offset, header_len: t.header_len,
+            flags: TcpFlagsJson {
+                cwr: t.flags.cwr, ece: t.flags.ece, urg: t.flags.urg, ack: t.flags.ack,
+                psh: t.flags.psh, rst: t.flags.rst, syn: t.flags.syn, fin: t.flags.fin,
+                raw: t.flags.raw,
+            },
+            window: t.window,
+            options: TcpOptionsJson {
+                mss: t.options.mss, wscale: t.options.wscale,
+                sack_permitted: t.options.sack_permitted,
+                ts_val: t.options.ts_val, ts_ecr: t.options.ts_ecr,
+                unknown_count: t.options.unknown_count,
+            },
+            payload_len: t.payload_len,
+        })),
+        .Udp(u) => .Some(.Udp(UdpJson {
+            src_port: u.src_port, dst_port: u.dst_port, length: u.length,
+            checksum: u.checksum, header_len: 8, payload_len: u.payload_len,
+        })),
+        .Icmp(i) => {
+            let ver = match i.version {
+                .V4 => "v4",
+                .V6 => "v6",
+            }
+            .Some(.Icmp(IcmpJson {
+                version: ver, icmp_type: i.icmp_type, code: i.code,
+                checksum: i.checksum, payload_len: i.payload_len,
+            }))
+        }
+    }
+}
+
+priv fn convert_dns_rdata(rdata: wasmshark.dissect.dns.DnsRdata) -> str {
+    match rdata {
+        .A(ip) => format_ipv4(ip),
+        .AAAA(ip) => format_ipv6(ip),
+        .CNAME(s) => s.clone(),
+        .TXT(s) => s.clone(),
+        .HTTPS { priority: _, target, svc_params_len: _, svc_params: _ } => target.clone(),
+        .SVCB { priority: _, target, svc_params_len: _, svc_params: _ } => target.clone(),
+        .Unknown { rtype: _, data } => format_hex(data.view_of()),
+    }
+}
+
+priv fn convert_app(move app: wasmshark.dissect.pipeline.AppSummary) -> Option<AppJson> {
+    match app {
+        .None => .None,
+        .Http2Preface => .Some(.Http2Preface),
+        .Dns(d) => {
+            let questions: Vec<DnsQuestionJson> = []
+            for q in d.questions {
+                questions.push(DnsQuestionJson {
+                    qname: q.qname.clone(),
+                    qtype: q.qtype,
+                    qclass: q.qclass,
+                })
+            }
+            let answers: Vec<DnsAnswerJson> = []
+            for a in d.answers {
+                answers.push(DnsAnswerJson {
+                    name: a.name.clone(),
+                    rtype: a.rtype,
+                    rclass: a.rclass,
+                    ttl: a.ttl,
+                    value: convert_dns_rdata(a.rdata),
+                })
+            }
+            .Some(.Dns(DnsJson {
+                id: d.header.id, qr: d.header.flags.qr, opcode: d.header.flags.opcode,
+                aa: d.header.flags.aa, tc: d.header.flags.tc, rd: d.header.flags.rd,
+                ra: d.header.flags.ra, rcode: d.header.flags.rcode,
+                qdcount: d.header.qdcount, ancount: d.header.ancount,
+                questions, answers,
+                anomalies: DnsAnomaliesJson {
+                    nxdomain: d.anomalies.nxdomain,
+                    tunnelling_suspected: d.anomalies.tunnelling_suspected,
+                    max_label_len: d.anomalies.max_label_len,
+                    max_label_entropy_x100: d.anomalies.max_label_entropy_x100,
+                },
+            }))
+        }
+        .Http1(h) => {
+            let kind = match h.kind {
+                .Request => "request",
+                .Response => "response",
+            }
+            let headers: Vec<HttpHeaderJson> = []
+            for hdr in h.headers {
+                headers.push(HttpHeaderJson { name: hdr.name.clone(), value: hdr.value.clone() })
+            }
+            .Some(.Http1(Http1Json {
+                kind, method: h.method, target: h.target, version: h.version,
+                status_code: h.status_code, reason: h.reason, headers, body_len: h.body_len,
+            }))
+        }
+        .Quic(q) => {
+            let pkt_type = match q.packet_type {
+                .Initial => "initial",
+                .ZeroRtt => "0rtt",
+                .Handshake => "handshake",
+                .Retry => "retry",
+                .VersionNegotiation => "version_negotiation",
+            }
+            .Some(.Quic(QuicJson {
+                fixed_bit: q.fixed_bit, packet_type: pkt_type, version: q.version,
+                dcid: format_hex(q.dcid.view_of()), scid: format_hex(q.scid.view_of()),
+                token_len: q.token_len, payload_len: q.payload_len,
+                pn_offset: q.pn_offset, packet_len: q.packet_len,
+            }))
+        }
+    }
+}
+
+priv fn convert_diagnostics(diags: [wasmshark.dissect.pipeline.DissectDiagnostic]) -> Vec<DiagnosticJson> {
+    let out: Vec<DiagnosticJson> = []
+    for d in diags {
+        let layer = match d.layer {
+            .Link => "link",
+            .Network => "network",
+            .Transport => "transport",
+            .Application => "application",
+        }
+        let kind = match d.kind {
+            .Truncated => "truncated",
+            .Malformed => "malformed",
+            .Unsupported => "unsupported",
+        }
+        out.push(DiagnosticJson { layer, kind, message: d.message.clone() })
+    }
+    out
+}
+
+priv fn first_non_empty(items: [str]) -> Option<str> {
+    for s in items {
+        if !s.is_empty() { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn resolve_sni(ch: Option<wasmshark.tls.ClientHello>) -> Option<str> {
+    if ch is .Some(c) { return first_non_empty(c.extensions.sni.view_of()) }
+    .None
+}
+
+priv fn resolve_alpn(
+    ch: Option<wasmshark.tls.ClientHello>,
+    sh: Option<wasmshark.tls.ServerHello>,
+    ee: Option<wasmshark.tls.EncryptedExtensions>,
+) -> Option<str> {
+    if sh is .Some(s) {
+        if first_non_empty(s.extensions.alpn.view_of()) is .Some(a) { return .Some(a) }
+    }
+    if ee is .Some(e) {
+        if first_non_empty(e.extensions.alpn.view_of()) is .Some(a) { return .Some(a) }
+    }
+    if ch is .Some(c) {
+        if first_non_empty(c.extensions.alpn.view_of()) is .Some(a) { return .Some(a) }
+    }
+    .None
+}
+
+priv fn build_tls_summary(
+    move analysis: wasmshark.tls.TlsSessionAnalysis,
+    ch: Option<wasmshark.tls.ClientHello>,
+    sh: Option<wasmshark.tls.ServerHello>,
+    ee: Option<wasmshark.tls.EncryptedExtensions>,
+    cert_count: u64,
+) -> TlsSummaryJson {
+    let sni = resolve_sni(ch.clone())
+    let alpn = resolve_alpn(ch, sh, ee)
+    let tls_version = analysis.posture.negotiated_version
+    let pqc_key_exchange = analysis.posture.server_selected_kem
+    TlsSummaryJson {
+        transport: analysis.transport,
+        ja4: analysis.ja4,
+        ja4s: analysis.ja4s,
+        posture: analysis.posture,
+        sni,
+        alpn,
+        tls_version,
+        pqc_key_exchange,
+        certificate_count: cert_count,
+    }
+}
+
+priv fn packet_tls_summary(move t: wasmshark.tls.TlsDissectionResult) -> TlsSummaryJson {
+    let analysis = wasmshark.tls.TlsSessionAnalysis {
+        transport: t.transport, ja4: t.ja4, ja4s: t.ja4s, posture: t.posture,
+    }
+    build_tls_summary(
+        move analysis, t.client_hello, t.server_hello,
+        t.encrypted_extensions, t.certificates.len(),
+    )
+}
+
+priv fn safe_ts_i64(ts_sec: u64) -> i64 {
+    let max_u64: u64 = std.i64.MAX.to_u64()
+    if ts_sec > max_u64 { std.i64.MAX } else { ts_sec.to_i64() }
+}
+
+priv fn merge_flow_tls(
+    mut tls_map: std.SecureMap<wasmshark.dissect.session.FlowKey, FlowTlsState>,
+    key: wasmshark.dissect.session.FlowKey,
+    t: wasmshark.tls.TlsDissectionResult,
+    ts_sec: i64,
+) {
+    let state: FlowTlsState = if tls_map.get_cloned(key) is .Some(existing) {
+        existing
+    } else {
+        FlowTlsState {
+            client_hello: .None,
+            server_hello: .None,
+            encrypted_extensions: .None,
+            certificates: [],
+            transport: t.transport,
+            now_unix_seconds: ts_sec,
+        }
+    }
+    if state.client_hello.is_none() && t.client_hello is .Some(ch) {
+        state.client_hello = .Some(ch.clone())
+    }
+    if state.server_hello.is_none() && t.server_hello is .Some(sh) {
+        state.server_hello = .Some(sh.clone())
+    }
+    if state.encrypted_extensions.is_none() && t.encrypted_extensions is .Some(ee) {
+        state.encrypted_extensions = .Some(ee.clone())
+    }
+    for c in t.certificates {
+        if state.certificates.len() >= MAX_CERT_CHAIN_LEN {
+            break
+        }
+        state.certificates.push(c.clone())
+    }
+    if t.transport == .Quic { state.transport = .Quic }
+    if ts_sec > state.now_unix_seconds { state.now_unix_seconds = ts_sec }
+    tls_map.insert(key, move state)
+}
+
+priv fn session_tls_summary(
+    tls_map: std.SecureMap<wasmshark.dissect.session.FlowKey, FlowTlsState>,
+    key: wasmshark.dissect.session.FlowKey,
+) -> Option<TlsSummaryJson> {
+    if tls_map.get_cloned(key) is .Some(st) {
+        let analysis = wasmshark.tls.analyze_session(
+            st.client_hello.clone(),
+            st.server_hello.clone(),
+            st.certificates.clone(),
+            st.transport,
+            st.now_unix_seconds,
+        )
+        return .Some(build_tls_summary(
+            move analysis,
+            st.client_hello.clone(),
+            st.server_hello.clone(),
+            st.encrypted_extensions.clone(),
+            st.certificates.len(),
+        ))
+    }
+    .None
+}
