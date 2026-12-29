@@ -1,0 +1,412 @@
+namespace wireglass.wasm_abi
+
+// Deterministic WASM ABI binary and JSON QA harness for Wireglass.
+// Covers parse_capture / dissect_capture determinism, PCAP vs PCAPNG parity,
+// error-schema stability, flow_id consistency, and zero-legacy-name output.
+
+priv fn qa_legacy_needles() -> Vec<str> {
+    let n1: str = "wasm"
+    n1.push("shark")
+    let n2: str = "wasm"
+    n2.push("_shark")
+    let n3: str = "smol"
+    n3.push("lm")
+    let n4: str = "three"
+    n4.push(".js")
+    [n1, n2, n3, n4]
+}
+
+priv fn qa_find_legacy_name(text: str) -> Option<str> {
+    let lower = wireglass.filter.to_lower_ascii(text)
+    for needle in qa_legacy_needles() {
+        if lower.contains(needle) {
+            return .Some(needle.clone())
+        }
+    }
+    .None
+}
+
+priv fn qa_copy_result(rptr: u32, rlen: u32) -> std.bytes.Bytes needs { DissectTestMemRt } {
+    assert rptr != 0 && rlen >= HEADER_LEN
+    let out = std.bytes.Bytes.zeroed(rlen.to_u64())
+    let dst = out.slice_mut(0, rlen.to_u64())
+    let ok = DissectTestMemRt.rt_copy_in(rptr, mut dst, rlen)
+    assert ok == 1
+    out
+}
+
+priv fn qa_decode_result(json_text: str) -> DissectCaptureResultJson fails { std.json.Bad } {
+    std.json.decode<DissectCaptureResultJson>(json_text)?
+}
+
+priv fn qa_decode_error(json_text: str) -> DissectErrorJson fails { std.json.Bad } {
+    std.json.decode<DissectErrorJson>(json_text)?
+}
+
+priv fn qa_build_pcapng_eth_capture(frames: [Vec<u8>]) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.new()
+    // SHB (28 bytes)
+    buf.push_u32_le(0x0a0d0d0a)
+    buf.push_u32_le(28)
+    buf.push_u32_le(0x1a2b3c4d)
+    buf.push_u16_le(1)
+    buf.push_u16_le(0)
+    buf.push_u64_le(0xffff_ffff_ffff_ffff)
+    buf.push_u32_le(28)
+    // IDB 0: Ethernet (link_type=1), 20 bytes
+    buf.push_u32_le(0x00000001)
+    buf.push_u32_le(20)
+    buf.push_u16_le(1)
+    buf.push_u16_le(0)
+    buf.push_u32_le(65535)
+    buf.push_u32_le(20)
+    let ts_sec: u64 = 1_750_000_000
+    for f in frames {
+        let raw_len: u64 = f.len()
+        let pad: u64 = (4 - (raw_len % 4)) % 4
+        let total: u32 = (32 + raw_len + pad).to_u32()
+        let ticks: u64 = (ts_sec * 1_000_000) + 1
+        buf.push_u32_le(0x00000006)
+        buf.push_u32_le(total)
+        buf.push_u32_le(0)
+        buf.push_u32_le((ticks >> 32).to_u32())
+        buf.push_u32_le((ticks & 0xffff_ffff).to_u32())
+        buf.push_u32_le(raw_len.to_u32())
+        buf.push_u32_le(raw_len.to_u32())
+        buf.push_bytes(f.view_of())
+        for _ in 0..pad { buf.push_byte(0) }
+        buf.push_u32_le(total)
+        ts_sec += 1
+    }
+    buf
+}
+
+priv fn qa_build_dns_query(tx_id: u16, label1: [u8], label2: [u8]) -> std.bytes.Bytes {
+    let dns = std.bytes.Bytes.new()
+    dns.push_u16_be(tx_id)
+    dns.push_u16_be(0x0100)
+    dns.push_u16_be(1)
+    dns.push_u16_be(0)
+    dns.push_u16_be(0)
+    dns.push_u16_be(0)
+    dns.push_byte(label1.len().to_u8())
+    dns.push_bytes(label1)
+    dns.push_byte(label2.len().to_u8())
+    dns.push_bytes(label2)
+    dns.push_byte(0)
+    dns.push_u16_be(1)
+    dns.push_u16_be(1)
+    dns
+}
+
+priv fn qa_build_multi_proto_frames() -> Vec<Vec<u8>> {
+    let cli = b"\x0A\x14\x00\x05"
+    let srv = b"\x5D\xB8\xD8\x22"
+    let req = b"GET /health HTTP/1.1\r\nHost: qa.example.test\r\n\r\n"
+    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+    let f_http_req = build_tcp_frame(cli, srv, 49152, 80, 100, 1, 0x18, req)
+    let f_http_retx = build_tcp_frame(cli, srv, 49152, 80, 100, 1, 0x18, req)
+    let f_http_rst = build_tcp_frame(srv, cli, 80, 49152, 1, 100 + req.len().to_u32(), 0x14, resp)
+
+    let dns = qa_build_dns_query(0x4242, b"wireglass", b"test")
+    let f_dns = build_udp_frame(cli, b"\x01\x01\x01\x01", 53123, 53, dns.view_of())
+
+    let q_exts = std.bytes.Bytes.new()
+    q_exts.push_bytes(d_ext_sni("pq.qa.example.test").view_of())
+    q_exts.push_bytes(d_ext_alpn("h3").view_of())
+    q_exts.push_bytes(d_ext_client_versions([wireglass.tls.TLS_VERSION_1_3]).view_of())
+    q_exts.push_bytes(d_ext_u16_list(wireglass.tls.EXT_SUPPORTED_GROUPS, [wireglass.tls.KEM_X25519_MLKEM768]).view_of())
+    q_exts.push_bytes(d_ext_client_key_share(wireglass.tls.KEM_X25519_MLKEM768).view_of())
+    let q_ch = d_build_ch(wireglass.tls.TLS_VERSION_1_2, [0x1301], q_exts.view_of())
+    let f_quic = build_udp_frame(cli, srv, 54123, 443, d_build_quic_initial(q_ch.view_of()).view_of())
+
+    let ch_rec = d_wrap_record(
+        wireglass.tls.CONTENT_TYPE_HANDSHAKE,
+        wireglass.tls.TLS_VERSION_1_0,
+        d_build_ch(wireglass.tls.TLS_VERSION_1_2, [0x1301, 0x1302], q_exts.view_of()).view_of(),
+    )
+    let sh_exts = std.bytes.Bytes.new()
+    sh_exts.push_bytes(d_ext_server_version(wireglass.tls.TLS_VERSION_1_3).view_of())
+    sh_exts.push_bytes(d_ext_server_key_share(wireglass.tls.KEM_X25519_MLKEM768).view_of())
+    let sh_rec = d_wrap_record(
+        wireglass.tls.CONTENT_TYPE_HANDSHAKE,
+        wireglass.tls.TLS_VERSION_1_2,
+        d_build_sh(wireglass.tls.TLS_VERSION_1_2, 0x1301, sh_exts.view_of()).view_of(),
+    )
+    let f_tls_ch = build_tcp_frame(cli, srv, 51234, 443, 1, 1, 0x18, ch_rec.view_of())
+    let f_tls_sh = build_tcp_frame(srv, cli, 443, 51234, 1, 1 + ch_rec.len().to_u32(), 0x18, sh_rec.view_of())
+
+    let f_trunc = wrap_eth_ipv4_frame(cli, srv, 6, b"\x00\x50\x01\xBB")
+    [f_http_req, f_http_retx, f_http_rst, f_dns, f_quic, f_tls_ch, f_tls_sh, f_trunc]
+}
+
+test "qa wasm_abi parse_capture is byte-for-byte deterministic across repeated runs" {
+    provide { DissectTestMemRt } {
+        let pcap = build_sample_pcap_le()
+        let p_len: u32 = pcap.len().to_u32()
+        let p1: u32 = alloc(p_len)
+        write_dissect_bytes(p1, pcap.view_of())
+        let st1: u32 = parse_capture(p1, p_len)
+        dealloc(p1, p_len)
+        let b1 = qa_copy_result(result_ptr(), result_len())
+
+        let p2: u32 = alloc(p_len)
+        write_dissect_bytes(p2, pcap.view_of())
+        let st2: u32 = parse_capture(p2, p_len)
+        dealloc(p2, p_len)
+        let b2 = qa_copy_result(result_ptr(), result_len())
+        assert st1 == STATUS_OK && st2 == STATUS_OK
+        assert b1.view_of() == b2.view_of()
+        assert b1.len().to_u32() == HEADER_LEN + (2 * RECORD_LEN)
+
+        let ng = build_sample_pcapng_le()
+        let n_len: u32 = ng.len().to_u32()
+        let n1: u32 = alloc(n_len)
+        write_dissect_bytes(n1, ng.view_of())
+        let ns1: u32 = parse_capture(n1, n_len)
+        dealloc(n1, n_len)
+        let nb1 = qa_copy_result(result_ptr(), result_len())
+
+        let n2: u32 = alloc(n_len)
+        write_dissect_bytes(n2, ng.view_of())
+        let ns2: u32 = parse_capture(n2, n_len)
+        dealloc(n2, n_len)
+        let nb2 = qa_copy_result(result_ptr(), result_len())
+        assert ns1 == STATUS_OK && ns2 == STATUS_OK
+        assert nb1.view_of() == nb2.view_of()
+        assert nb1.len().to_u32() == HEADER_LEN + RECORD_LEN
+
+        dealloc(result_ptr(), result_len())
+        assert result_ptr() == 0 && result_len() == 0
+    }
+}
+
+test "qa wasm_abi dissect_capture JSON is byte-for-byte deterministic across repeated runs" {
+    provide { DissectTestMemRt } {
+        let cap = build_pcap_from_frames(qa_build_multi_proto_frames())
+        let c_len: u32 = cap.len().to_u32()
+        let p1 = alloc(c_len)
+        write_dissect_bytes(p1, cap.view_of())
+        let s1 = dissect_capture(p1, c_len)
+        dealloc(p1, c_len)
+        let j1 = read_dissect_result_str(result_ptr(), result_len())
+
+        let p2 = alloc(c_len)
+        write_dissect_bytes(p2, cap.view_of())
+        let s2 = dissect_capture(p2, c_len)
+        dealloc(p2, c_len)
+        let j2 = read_dissect_result_str(result_ptr(), result_len())
+
+        let p3 = alloc(c_len)
+        write_dissect_bytes(p3, cap.view_of())
+        let s3 = dissect_capture(p3, c_len)
+        dealloc(p3, c_len)
+        let j3 = read_dissect_result_str(result_ptr(), result_len())
+
+        assert s1 == STATUS_OK && s2 == STATUS_OK && s3 == STATUS_OK
+        assert j1 == j2 && j2 == j3
+        assert qa_find_legacy_name(j1).is_none()
+
+        // Confirm raw JSON exposes expected top-level contract keys via Cursor.
+        let root = std.json.Cursor.new(std.bytes.of_str(j1).view_of())
+        assert root.field("status")?.as_u64()? == STATUS_OK.to_u64()
+        assert root.field("format")?.as_str()? == "pcap"
+        assert root.field("packet_count")?.as_u64()? == 8
+
+        let decoded = qa_decode_result(j1)?
+        assert decoded.packets.len() == 8
+        assert decoded.sessions.len() == 4
+        assert !decoded.truncated
+        for s in decoded.sessions {
+            assert s.flow_id != 0
+        }
+    }
+}
+
+test "qa wasm_abi dissect_capture matches across pcap and pcapng wrappers" {
+    provide { DissectTestMemRt } {
+        let frames = qa_build_multi_proto_frames()
+        let cap_p = build_pcap_from_frames(frames.clone())
+        let pl = cap_p.len().to_u32()
+        let pp = alloc(pl)
+        write_dissect_bytes(pp, cap_p.view_of())
+        let sp = dissect_capture(pp, pl)
+        dealloc(pp, pl)
+        let jp = read_dissect_result_str(result_ptr(), result_len())
+
+        let cap_n = qa_build_pcapng_eth_capture(frames)
+        let nl = cap_n.len().to_u32()
+        let pn = alloc(nl)
+        write_dissect_bytes(pn, cap_n.view_of())
+        let sn = dissect_capture(pn, nl)
+        dealloc(pn, nl)
+        let jn = read_dissect_result_str(result_ptr(), result_len())
+
+        assert sp == STATUS_OK && sn == STATUS_OK
+        assert qa_find_legacy_name(jp).is_none()
+        assert qa_find_legacy_name(jn).is_none()
+
+        let dp = qa_decode_result(jp)?
+        let dn = qa_decode_result(jn)?
+        assert dp.format == "pcap" && dn.format == "pcapng"
+        assert dp.packet_count == dn.packet_count && dp.truncated == dn.truncated
+        assert dp.sessions.len() == dn.sessions.len()
+
+        for i in 0..dp.packets.len() {
+            assert dp.packets[i].index == dn.packets[i].index
+            assert dp.packets[i].cap_len == dn.packets[i].cap_len
+            assert std.json.encode(dp.packets[i].network) == std.json.encode(dn.packets[i].network)
+            assert std.json.encode(dp.packets[i].transport) == std.json.encode(dn.packets[i].transport)
+            assert std.json.encode(dp.packets[i].app) == std.json.encode(dn.packets[i].app)
+            assert std.json.encode(dp.packets[i].flow) == std.json.encode(dn.packets[i].flow)
+            assert std.json.encode(dp.packets[i].tls) == std.json.encode(dn.packets[i].tls)
+            assert std.json.encode(dp.packets[i].diagnostics) == std.json.encode(dn.packets[i].diagnostics)
+        }
+        for i in 0..dp.sessions.len() {
+            assert dp.sessions[i].flow_id == dn.sessions[i].flow_id
+            assert dp.sessions[i].packet_count == dn.sessions[i].packet_count
+            assert dp.sessions[i].byte_count == dn.sessions[i].byte_count
+            assert std.json.encode(dp.sessions[i].anomalies) == std.json.encode(dn.sessions[i].anomalies)
+            assert std.json.encode(dp.sessions[i].tls) == std.json.encode(dn.sessions[i].tls)
+        }
+    }
+}
+
+test "qa wasm_abi JSON round-trip preserves PQC, HTTP, DNS, QUIC, and diagnostics" {
+    provide { DissectTestMemRt } {
+        let cap = build_pcap_from_frames(qa_build_multi_proto_frames())
+        let c_len: u32 = cap.len().to_u32()
+        let ptr = alloc(c_len)
+        write_dissect_bytes(ptr, cap.view_of())
+        let status = dissect_capture(ptr, c_len)
+        dealloc(ptr, c_len)
+        assert status == STATUS_OK
+        let j1 = read_dissect_result_str(result_ptr(), result_len())
+        let d1 = qa_decode_result(j1)?
+        let j2 = std.json.encode(d1)
+        let d2 = qa_decode_result(j2)?
+        assert d1.status == d2.status && d1.packet_count == d2.packet_count
+        assert d1.packets.len() == d2.packets.len() && d1.sessions.len() == d2.sessions.len()
+        assert qa_find_legacy_name(j2).is_none()
+
+        assert d2.packets[0].app is .Some(.Http1(_))
+        assert d2.packets[1].flow is .Some(fl1) && fl1.tcp_retransmission
+        assert d2.packets[2].flow is .Some(fl2) && fl2.tcp_rst
+        assert d2.packets[3].app is .Some(.Dns(dns)) && dns.questions[0].qname == "wireglass.test"
+        assert d2.packets[4].app is .Some(.Quic(_))
+        assert d2.packets[7].transport.is_none() && !d2.packets[7].diagnostics.is_empty()
+
+        let .Some(tls_sess) = d2.sessions[3].tls else {
+            assert false
+            return
+        }
+        assert tls_sess.posture.posture == .PQC_PROTECTED
+        assert tls_sess.pqc_key_exchange == .Some(.X25519MLKEM768)
+        assert tls_sess.sni == .Some("pq.qa.example.test") && tls_sess.alpn == .Some("h3")
+    }
+}
+
+test "qa wasm_abi error JSON schema is deterministic and free of legacy names" {
+    provide { DissectTestMemRt } {
+        assert dissect_capture(0, 64) == STATUS_NULL_OR_EMPTY
+        let e_null_1 = read_dissect_result_str(result_ptr(), result_len())
+        assert dissect_capture(0, 64) == STATUS_NULL_OR_EMPTY
+        let e_null_2 = read_dissect_result_str(result_ptr(), result_len())
+        assert e_null_1 == e_null_2
+        let d_null = qa_decode_error(e_null_1)?
+        assert d_null.status == STATUS_NULL_OR_EMPTY && d_null.error == "null_or_empty" && d_null.format == "unknown"
+        assert qa_find_legacy_name(e_null_1).is_none()
+
+        assert dissect_capture(0xffff_fff0, 64) == STATUS_OUT_OF_BOUNDS
+        let d_oob = qa_decode_error(read_dissect_result_str(result_ptr(), result_len()))?
+        assert d_oob.status == STATUS_OUT_OF_BOUNDS && d_oob.error == "out_of_bounds"
+
+        let bad_ptr = alloc(12)
+        write_dissect_bytes(bad_ptr, b"NOT_A_PCAP_!")
+        assert dissect_capture(bad_ptr, 12) == STATUS_INVALID_MAGIC
+        dealloc(bad_ptr, 12)
+        let e_magic = read_dissect_result_str(result_ptr(), result_len())
+        let d_magic = qa_decode_error(e_magic)?
+        assert d_magic.status == STATUS_INVALID_MAGIC && d_magic.error == "invalid_magic"
+        assert qa_find_legacy_name(e_magic).is_none()
+
+        let short_pcap = std.bytes.Bytes.new()
+        short_pcap.push_u32_le(0xa1b2c3d4)
+        short_pcap.push_bytes(b"\x00\x02\x00\x04\x00\x00")
+        let sp = alloc(short_pcap.len().to_u32())
+        write_dissect_bytes(sp, short_pcap.view_of())
+        assert dissect_capture(sp, short_pcap.len().to_u32()) == STATUS_TOO_SHORT
+        dealloc(sp, short_pcap.len().to_u32())
+        let e_short = read_dissect_result_str(result_ptr(), result_len())
+        let d_short = qa_decode_error(e_short)?
+        assert d_short.status == STATUS_TOO_SHORT && d_short.error == "too_short"
+        assert qa_find_legacy_name(e_short).is_none()
+
+        let bad_shb = std.bytes.Bytes.new()
+        bad_shb.push_u32_le(0x0a0d0d0a)
+        bad_shb.push_u32_le(30)
+        bad_shb.push_u32_le(0x1a2b3c4d)
+        let bp = alloc(bad_shb.len().to_u32())
+        write_dissect_bytes(bp, bad_shb.view_of())
+        assert dissect_capture(bp, bad_shb.len().to_u32()) == STATUS_CORRUPT_HEADER
+        dealloc(bp, bad_shb.len().to_u32())
+        let e_shb = read_dissect_result_str(result_ptr(), result_len())
+        let d_shb = qa_decode_error(e_shb)?
+        assert d_shb.status == STATUS_CORRUPT_HEADER && d_shb.error == "corrupt_header" && d_shb.format == "pcapng"
+        assert qa_find_legacy_name(e_shb).is_none()
+    }
+}
+
+test "qa wasm_abi empty and truncated captures stay deterministic across alternating calls" {
+    provide { DissectTestMemRt } {
+        let empty_ng = qa_build_pcapng_eth_capture([])
+        let el = empty_ng.len().to_u32()
+        let ep1 = alloc(el)
+        write_dissect_bytes(ep1, empty_ng.view_of())
+        let se1 = dissect_capture(ep1, el)
+        dealloc(ep1, el)
+        let je1 = read_dissect_result_str(result_ptr(), result_len())
+
+        let ep2 = alloc(el)
+        write_dissect_bytes(ep2, empty_ng.view_of())
+        let se2 = dissect_capture(ep2, el)
+        dealloc(ep2, el)
+        let je2 = read_dissect_result_str(result_ptr(), result_len())
+        assert se1 == STATUS_OK && se2 == STATUS_OK && je1 == je2
+        let de = qa_decode_result(je1)?
+        assert de.format == "pcapng" && !de.truncated && de.packet_count == 0
+        assert de.packets.is_empty() && de.sessions.is_empty()
+
+        let trunc_pcap = build_sample_pcap_le()
+        trunc_pcap.push_u32_le(1_700_000_010)
+        let tl = trunc_pcap.len().to_u32()
+        let tp1 = alloc(tl)
+        write_dissect_bytes(tp1, trunc_pcap.view_of())
+        let st_t1 = dissect_capture(tp1, tl)
+        dealloc(tp1, tl)
+        let j_t1 = read_dissect_result_str(result_ptr(), result_len())
+
+        // Interleave binary parse_capture and invalid dissect_capture between JSON runs.
+        let clean_pcap = build_sample_pcap_le()
+        let cl = clean_pcap.len().to_u32()
+        let cp = alloc(cl)
+        write_dissect_bytes(cp, clean_pcap.view_of())
+        let st_bin = parse_capture(cp, cl)
+        dealloc(cp, cl)
+        let bin_buf = qa_copy_result(result_ptr(), result_len())
+        assert st_bin == STATUS_OK && bin_buf.len().to_u32() == HEADER_LEN + (2 * RECORD_LEN)
+        assert dissect_capture(0, 8) == STATUS_NULL_OR_EMPTY
+
+        let tp2 = alloc(tl)
+        write_dissect_bytes(tp2, trunc_pcap.view_of())
+        let st_t2 = dissect_capture(tp2, tl)
+        dealloc(tp2, tl)
+        let j_t2 = read_dissect_result_str(result_ptr(), result_len())
+
+        assert st_t1 == STATUS_OK && st_t2 == STATUS_OK && j_t1 == j_t2
+        let dt = qa_decode_result(j_t1)?
+        assert dt.truncated && dt.packet_count == 2
+        assert qa_find_legacy_name(j_t1).is_none()
+    }
+}
