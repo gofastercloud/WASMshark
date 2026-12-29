@@ -422,7 +422,8 @@ priv fn render_packet_row<Msg>(
         v.text_box("proto", row.proto_label(), .Fixed(60.0), .Hug, proto_st)
         v.text_box("len", "${row.length_bytes}", .Fixed(52.0), .Hug, muted_st)
         v.row("posture-box", ui.Box { w: .Fixed(82.0), align: .Center }) { mut v =>
-            ui.kit.badge(mut v, "badge", row.posture_label(), row.posture_tone(), t.token_theme())
+            let role: BdsColorRole = match row.posture { .PqcProtected => .Success, .ClassicalOffered => .Warning, .WeakOrAnomaly => .Danger }
+            cockpit_badge(mut v, "badge", row.posture_label(), role, t)
         }
         v.text("info", row.info, txt_st)
     }

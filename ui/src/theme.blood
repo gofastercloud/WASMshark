@@ -252,10 +252,6 @@ priv fn role_color(role: BdsColorRole, t: BdsTheme) -> color.Rgba {
     match role { .Default => t.muted, .Accent => t.accent, .Success => t.success, .Warning => t.warning, .Danger => t.danger }
 }
 
-priv fn role_badge_tone(role: BdsColorRole) -> ui.kit.BadgeTone {
-    match role { .Default => .Neutral, .Accent => .Accent, .Success => .Ok, .Warning => .Warn, .Danger => .Danger }
-}
-
 priv fn role_feedback_tone(role: BdsColorRole) -> ui.kit.FeedbackTone {
     match role { .Default => .Info, .Accent => .Info, .Success => .Ok, .Warning => .Warn, .Danger => .Danger }
 }
@@ -404,6 +400,39 @@ pub fn cockpit_shell<Msg>(mut v: ui.View<Msg>, slot: str, target: BdsTarget, pre
     v.describe(ui.READ_ONLY, target.display_name())
 }
 
+/// High-contrast opaque BDS status pill meeting WCAG AA (>= 4.5:1) across surfaces and selected rows.
+pub fn cockpit_badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, role: BdsColorRole, t: BdsTheme) {
+    let fg = match role {
+        .Default => t.muted
+        .Accent => if t.high_contrast { hc_crimson_text() } else { crimson_text() }
+        .Success => t.success
+        .Warning => t.warning
+        .Danger => if t.high_contrast { hc_crimson_text() } else { crimson_text() }
+    }
+    let bg = if t.high_contrast {
+        hc_surface()
+    } else if role == .Default {
+        obsidian_elevated()
+    } else {
+        bds_mix_oklab(obsidian_void(), fg, 0.14)
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bds_ink(bg)),
+        border: .Some(bds_ink(bds_with_alpha(fg, 0.42))),
+        border_w: 1.0,
+        radius: 4.0,
+        corners: .Rounded,
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        let text_st = v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+            color: .Some(bds_ink(fg)),
+        })
+        v.text("label", label, text_st)
+    }
+}
+
 pub fn cockpit_header<Msg>(mut v: ui.View<Msg>, slot: str, target: BdsTarget, title: str, subtitle: str, status_label: str, status_role: BdsColorRole, t: BdsTheme) {
     v.row(slot, ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
         v.row("brand", ui.Box { gap: 10.0, align: .Center }) { mut v =>
@@ -414,7 +443,7 @@ pub fn cockpit_header<Msg>(mut v: ui.View<Msg>, slot: str, target: BdsTarget, ti
                 if !subtitle.is_empty() { v.text("subtitle", subtitle, v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_REGULAR) })) }
             }
         }
-        ui.kit.badge(mut v, "status", status_label, role_badge_tone(status_role), t.token_theme())
+        cockpit_badge(mut v, "status", status_label, status_role, t)
     }
 }
 
@@ -431,7 +460,7 @@ pub fn cockpit_metric_card<Msg>(mut v: ui.View<Msg>, slot: str, spec: MetricSpec
     v.col(slot, ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.all(14.0), style: v.style(style) }) { mut v =>
         v.row("kicker-row", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.text("kicker", spec.kicker, v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_MEDIUM) }))
-            if !spec.note.is_empty() { ui.kit.badge(mut v, "note", spec.note, role_badge_tone(spec.role), t.token_theme()) }
+            if !spec.note.is_empty() { cockpit_badge(mut v, "note", spec.note, spec.role, t) }
         }
         v.text("value", spec.value, v.style(ui.Style { color: .Some(bds_ink(t.foreground)), font: ui.Font.sized(t.font_xl, ui.FACE_SEMIBOLD) }))
     }
@@ -487,9 +516,8 @@ pub fn cockpit_action_bar<Msg>(mut v: ui.View<Msg>, slot: str, primary_label: st
 
 pub fn cockpit_target_chips<Msg>(mut v: ui.View<Msg>, slot: str, active: BdsTarget, t: BdsTheme) {
     let targets: [BdsTarget; 4] = [.Playground, .JugularWebUi, .Wireglass, .Pacemaker]
-    let tt = t.token_theme()
     v.row(slot, ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        for target in targets { ui.kit.badge(mut v, target.id(), target.label(), if target == active { .Accent } else { .Neutral }, tt) }
+        for target in targets { cockpit_badge(mut v, target.id(), target.label(), if target == active { .Accent } else { .Default }, t) }
     }
 }
 

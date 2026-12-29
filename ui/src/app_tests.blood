@@ -4,7 +4,7 @@
 namespace wireglass.ui
 
 priv fn marker_root() -> ui.Id {
-    ui.key("shell").child("content").child("target-marker")
+    ui.key("root").child("shell").child("content").child("target-marker")
 }
 
 priv fn step_scene(mut scene: ui.Scene<WireglassMsg>, app: WireglassApp, mut shell: ui.FakeShell) {
@@ -220,12 +220,13 @@ test "cockpit renders all tabs and dispatches interactions in headless scene" {
     scene.input(mut app, .Activate { id: capsule_id })
     assert(app.ai_drawer.open)
     step_scene(mut scene, app, mut shell)
-    let opt_in_id = ui.key("ai-drawer").child("anchor").child("panel").child("body").child("opt-in").child("action")
-    let close_id = ui.key("ai-drawer").child("anchor").child("panel").child("body").child("actions").child("close")
+    let opt_in_id = ui.key("root").child("ai-drawer").child("anchor").child("panel").child("body").child("opt-in").child("action")
+    let close_id = ui.key("root").child("ai-drawer").child("anchor").child("panel").child("body").child("actions").child("close")
     scene.input(mut app, .Activate { id: opt_in_id })
     assert(app.ai_drawer.opted_in)
     scene.input(mut app, .Activate { id: close_id })
     assert(!app.ai_drawer.open)
+    step_scene(mut scene, app, mut shell)
 
     // Empty capture state renders cleanly.
     let unload_id = root.child("filter-bar").child("clear-capture")

@@ -350,32 +350,34 @@ impl ui.App<WireglassMsg> for WireglassApp {
         let stats = s.stats()
         let status_label = if s.packets.len() == 0 { "Idle" } else if stats.anomaly_count > 0 { "Alert" } else { "Live" }
         let status_role: BdsColorRole = if s.packets.len() == 0 { .Default } else if stats.anomaly_count > 0 { .Danger } else { .Success }
-        cockpit_shell(mut v, "shell", .Wireglass, s.prefs, t) { mut v =>
-            cockpit_header(mut v, "hdr", .Wireglass, WINDOW_TITLE, "Pure-Blood 0.0.26 Cockpit", status_label, status_role, t)
-            v.row("toolbar", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                cockpit_a11y_toggles(mut v, "a11y", s.prefs, t, .ToggleMotion, .ToggleContrast)
-                v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    let mode_lbl = if s.color_mode == .Posture { "Color: Posture" } else { "Color: Protocol" }
-                    ui.kit.button(mut v, "color-mode", mode_lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tt, .ToggleColorMode)
-                    ai_capsule_button(mut v, "ai-capsule", s.ai_drawer, t, .ToggleAiDrawer)
+        v.stack("root", ui.Box.fill()) { mut v =>
+            cockpit_shell(mut v, "shell", .Wireglass, s.prefs, t) { mut v =>
+                cockpit_header(mut v, "hdr", .Wireglass, WINDOW_TITLE, "Pure-Blood 0.0.26 Cockpit", status_label, status_role, t)
+                v.row("toolbar", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    cockpit_a11y_toggles(mut v, "a11y", s.prefs, t, .ToggleMotion, .ToggleContrast)
+                    v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        let mode_lbl = if s.color_mode == .Posture { "Color: Posture" } else { "Color: Protocol" }
+                        ui.kit.button(mut v, "color-mode", mode_lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tt, .ToggleColorMode)
+                        ai_capsule_button(mut v, "ai-capsule", s.ai_drawer, t, .ToggleAiDrawer)
+                    }
                 }
+                let tab_labels: [str; 6] = ["Overview", "Packets", "Constellation", "Waterfall", "Timeline", "Hex"]
+                ui.kit.tabs(mut v, "nav", tab_labels, s.active_tab.index(), .Underline, tt) { ix =>
+                    .SelectTab(CockpitTab.from_index(ix))
+                }
+                v.row("filter-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.field(mut v, "filter", "Filter", s.filter_field, tt) { move c => .FilterChanged(move c) }
+                    ui.kit.button(mut v, "clear-filter", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tt, .ClearFilter)
+                    ui.kit.button(mut v, "load-sample", "Sample", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tt, .LoadSampleCapture)
+                    ui.kit.button(mut v, "clear-capture", "Unload", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tt, .ClearCapture)
+                }
+                draw_active_tab(mut v, s, stats, t)
             }
-            let tab_labels: [str; 6] = ["Overview", "Packets", "Constellation", "Waterfall", "Timeline", "Hex"]
-            ui.kit.tabs(mut v, "nav", tab_labels, s.active_tab.index(), .Underline, tt) { ix =>
-                .SelectTab(CockpitTab.from_index(ix))
-            }
-            v.row("filter-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.field(mut v, "filter", "Filter", s.filter_field, tt) { move c => .FilterChanged(move c) }
-                ui.kit.button(mut v, "clear-filter", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tt, .ClearFilter)
-                ui.kit.button(mut v, "load-sample", "Sample", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tt, .LoadSampleCapture)
-                ui.kit.button(mut v, "clear-capture", "Unload", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tt, .ClearCapture)
-            }
-            draw_active_tab(mut v, s, stats, t)
-        }
-        let capsule = build_capsule_preview(s.selected_row(), stats)
-        ui.kit.drawer(mut v, "ai-drawer", s.ai_drawer.open, "Wireglass AI Capsule", tt, ai_drawer_spec(), .CloseAiDrawer) { mut v =>
-            ai_drawer_body(mut v, s.ai_drawer, capsule, t, .CloseAiDrawer, .ToggleAiOptIn, .SubmitAiQuery, .ClearAiInsights) { move c =>
-                .AiQueryChanged(move c)
+            let capsule = build_capsule_preview(s.selected_row(), stats)
+            ui.kit.drawer(mut v, "ai-drawer", s.ai_drawer.open, "Wireglass AI Capsule", tt, ai_drawer_spec(), .CloseAiDrawer) { mut v =>
+                ai_drawer_body(mut v, s.ai_drawer, capsule, t, .CloseAiDrawer, .ToggleAiOptIn, .SubmitAiQuery, .ClearAiInsights) { move c =>
+                    .AiQueryChanged(move c)
+                }
             }
         }
     }

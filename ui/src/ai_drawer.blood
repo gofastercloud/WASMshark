@@ -222,7 +222,8 @@ pub fn ai_capsule_button<Msg>(
     })
     v.row(slot, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 5.0), style: pill_st }) { mut v =>
         v.text("label", "AI Capsule", lbl_st)
-        ui.kit.badge(mut v, "status", st.status.label(), st.status.badge_tone(), t.token_theme())
+        let role: BdsColorRole = match st.status { .Idle => .Default, .Downloading => .Accent, .Ready => .Success, .Inferring => .Warning, .Blocked => .Danger }
+        cockpit_badge(mut v, "status", st.status.label(), role, t)
     }
     v.on_click(move on_toggle)
     v.describe(ui.READ_ONLY, "AI Capsule (${st.status.label()})")
@@ -235,7 +236,7 @@ priv fn render_capsule_card<Msg>(mut v: ui.View<Msg>, capsule: AiCapsuleSummary,
     ui.kit.card_toned(mut v, "capsule", .Elevated, tt) { mut v =>
         v.row("hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
             v.text("title", "Redacted Telemetry Capsule", val_st)
-            ui.kit.badge(mut v, "zero", if capsule.zero_payload { "Zero Payload" } else { "Check" }, .Ok, tt)
+            cockpit_badge(mut v, "zero", if capsule.zero_payload { "Zero Payload" } else { "Check" }, .Success, t)
         }
         v.text("frame", "Target: ${capsule.frame_label} · ${capsule.proto_label} · ${capsule.posture_label}", muted_st)
         v.text("meta", "Anomalies: ${capsule.anomaly_count} · Est. units: ${capsule.estimated_units}", muted_st)
@@ -259,7 +260,7 @@ priv fn render_insight_list<Msg>(mut v: ui.View<Msg>, insights: [AiInsight], t: 
                     v.row("top", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
                         v.text("headline", item.headline, head_st)
                         if item.repetition_guarded {
-                            ui.kit.badge(mut v, "guarded", "Guarded", .Neutral, tt)
+                            cockpit_badge(mut v, "guarded", "Guarded", .Default, t)
                         }
                     }
                     v.text("body", item.body, body_st)
