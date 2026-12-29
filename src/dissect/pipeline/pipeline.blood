@@ -179,7 +179,8 @@ pub struct PacketSummary {
     pub diagnostics: Vec<DissectDiagnostic>,
 }
 
-priv fn push_diag(
+/// Appends a structured diagnostic entry to `diags`.
+pub fn push_diag(
     mut diags: Vec<DissectDiagnostic>,
     layer: DissectLayer,
     kind: DiagnosticKind,
@@ -188,190 +189,8 @@ priv fn push_diag(
     diags.push(DissectDiagnostic { layer, kind, message: message.clone() })
 }
 
-priv fn copy_slice_to_vec(bytes: [u8]) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(bytes.len())
-    for i in 0..bytes.len() {
-        out.push(bytes[i])
-    }
-    out
-}
-
-priv fn link_error_kind(err: wasmshark.dissect.l2l3.LinkError) -> DiagnosticKind {
-    match err {
-        .Truncated { needed: _, available: _ } => .Truncated,
-        .UnsupportedLinkType { link_type: _ } => .Unsupported,
-        .UnsupportedAddressFamily { family: _ } => .Unsupported,
-        .VlanDepthExceeded => .Malformed,
-        .MalformedHeader => .Malformed,
-    }
-}
-
-priv fn network_error_kind(err: wasmshark.dissect.l2l3.NetworkError) -> DiagnosticKind {
-    if err is .Truncated { needed: _, available: _ } { return .Truncated }
-    .Malformed
-}
-
-priv fn tcp_error_kind(err: wasmshark.dissect.l4.TcpError) -> DiagnosticKind {
-    if err is .Truncated { needed: _, available: _ } { return .Truncated }
-    .Malformed
-}
-
-priv fn udp_icmp_error_kind(err: wasmshark.dissect.l4.UdpIcmpError) -> DiagnosticKind {
-    if err is .Truncated { needed: _, available: _ } { return .Truncated }
-    .Malformed
-}
-
-priv fn dns_error_kind(err: wasmshark.dissect.dns.DnsError) -> DiagnosticKind {
-    if err is .Truncated { needed: _, available: _ } { return .Truncated }
-    .Malformed
-}
-
-priv fn http_error_kind(err: wasmshark.dissect.http.HttpError) -> DiagnosticKind {
-    if err is .Truncated { needed: _, available: _ } { return .Truncated }
-    .Malformed
-}
-
-priv fn quic_error_kind(err: wasmshark.dissect.quic.QuicError) -> DiagnosticKind {
-    match err {
-        .Truncated { needed: _, available: _ } => .Truncated,
-        .NotLongHeader => .Malformed,
-        .UnsupportedVersion { version: _ } => .Unsupported,
-        .UnsupportedPacketType { packet_type: _ } => .Unsupported,
-        .InvalidCidLength { len: _ } => .Malformed,
-        .UnsupportedFrameType { frame_type: _ } => .Unsupported,
-        .TooManyFrames { max: _ } => .Malformed,
-        .TooManyAckRanges { count: _ } => .Malformed,
-        .IntegerOverflow => .Malformed,
-        .MalformedHeader => .Malformed,
-        .MalformedFrame => .Malformed,
-    }
-}
-
-priv fn dissect_link(
-    data: [u8],
-    link_type: u32,
-) -> wasmshark.dissect.l2l3.LinkFrame fails { wasmshark.dissect.l2l3.LinkError } {
-    if link_type == wasmshark.dissect.l2l3.LINKTYPE_ETHERNET {
-        return wasmshark.dissect.l2l3.parse_ethernet(data)?
-    }
-    if link_type == wasmshark.dissect.l2l3.LINKTYPE_LINUX_SLL {
-        return wasmshark.dissect.l2l3.parse_linux_sll(data)?
-    }
-    if link_type == wasmshark.dissect.l2l3.LINKTYPE_NULL ||
-        link_type == wasmshark.dissect.l2l3.LINKTYPE_LOOP {
-        return wasmshark.dissect.l2l3.parse_loopback(data, false)?
-    }
-    fail .UnsupportedLinkType { link_type }
-}
-
-priv fn starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
-    if data.len() < prefix.len() {
-        return false
-    }
-    for i in 0..prefix.len() {
-        if data[i] != prefix[i] {
-            return false
-        }
-    }
-    true
-}
-
-priv fn looks_like_http1(payload: [u8]) -> bool {
-    starts_with_bytes(payload, b"HTTP/") ||
-        starts_with_bytes(payload, b"GET ") ||
-        starts_with_bytes(payload, b"POST ") ||
-        starts_with_bytes(payload, b"PUT ") ||
-        starts_with_bytes(payload, b"HEAD ") ||
-        starts_with_bytes(payload, b"DELETE ") ||
-        starts_with_bytes(payload, b"OPTIONS ") ||
-        starts_with_bytes(payload, b"PATCH ") ||
-        starts_with_bytes(payload, b"CONNECT ")
-}
-
-priv fn dissect_udp_app(
-    src_port: u16,
-    dst_port: u16,
-    payload: [u8],
-    mut diags: Vec<DissectDiagnostic>,
-) -> AppSummary {
-    if payload.is_empty() {
-        return .None
-    }
-    if src_port == 53 || dst_port == 53 || src_port == 5353 || dst_port == 5353 {
-        let res = try { wasmshark.dissect.dns.parse_dns(payload)? }
-        match res {
-            .Ok(msg) => return .Dns(msg),
-            .Err(err) => {
-                push_diag(mut diags, .Application, dns_error_kind(err), "dns dissection failed")
-                return .None
-            }
-        }
-    }
-    let is_quic_port = src_port == 443 || dst_port == 443
-    let has_long_hdr = (payload[0] & 0x80) != 0
-    if (is_quic_port && has_long_hdr) || wasmshark.dissect.quic.is_quic_long_header(payload) {
-        let res = try { wasmshark.dissect.quic.parse_quic_long_header(payload)? }
-        match res {
-            .Ok(hdr) => {
-                return .Quic(QuicSummary {
-                    fixed_bit: hdr.fixed_bit,
-                    packet_type: hdr.packet_type,
-                    version: hdr.version,
-                    dcid: copy_slice_to_vec(hdr.dcid),
-                    scid: copy_slice_to_vec(hdr.scid),
-                    token_len: hdr.token.len(),
-                    payload_len: hdr.payload_len,
-                    pn_offset: hdr.pn_offset,
-                    packet_len: hdr.packet_len,
-                })
-            }
-            .Err(err) => {
-                push_diag(mut diags, .Application, quic_error_kind(err), "quic dissection failed")
-                return .None
-            }
-        }
-    }
-    .None
-}
-
-priv fn dissect_tcp_app(
-    src_port: u16,
-    dst_port: u16,
-    payload: [u8],
-    mut diags: Vec<DissectDiagnostic>,
-) -> AppSummary {
-    if payload.is_empty() {
-        return .None
-    }
-    if wasmshark.dissect.http.is_http2_preface(payload) {
-        return .Http2Preface
-    }
-    let is_http_port = src_port == 80 || dst_port == 80 || src_port == 8080 || dst_port == 8080
-    if is_http_port || looks_like_http1(payload) {
-        let res = try { wasmshark.dissect.http.parse_http1(payload)? }
-        match res {
-            .Ok(msg) => {
-                return .Http1(Http1Summary {
-                    kind: msg.kind,
-                    method: msg.method,
-                    target: msg.target,
-                    version: msg.version,
-                    status_code: msg.status_code,
-                    reason: msg.reason,
-                    headers: msg.headers,
-                    body_len: msg.body.len(),
-                })
-            }
-            .Err(err) => {
-                push_diag(mut diags, .Application, http_error_kind(err), "http dissection failed")
-                return .None
-            }
-        }
-    }
-    .None
-}
-
-priv fn make_summary(
+/// Constructs a `PacketSummary` from decoded layer summaries and diagnostics.
+pub fn make_summary(
     link: Option<LinkSummary>,
     network: NetworkSummary,
     transport: TransportSummary,
@@ -382,7 +201,8 @@ priv fn make_summary(
     PacketSummary { link, network, transport, flow, app, diagnostics: diags }
 }
 
-priv fn empty_summary(move diags: Vec<DissectDiagnostic>) -> PacketSummary {
+/// Constructs an empty `PacketSummary` carrying only diagnostics.
+pub fn empty_summary(move diags: Vec<DissectDiagnostic>) -> PacketSummary {
     make_summary(.None, .None, .None, .None, .None, move diags)
 }
 
@@ -401,10 +221,9 @@ pub fn dissect_packet(
 
     let link_res = try { dissect_link(data, link_type)? }
     let .Ok(link_frame) = link_res else {
-        let .Err(err) = link_res else {
-            return empty_summary(move diags)
+        if link_res is .Err(err) {
+            push_diag(mut diags, .Link, link_error_kind(err), "link-layer dissection failed")
         }
-        push_diag(mut diags, .Link, link_error_kind(err), "link-layer dissection failed")
         return empty_summary(move diags)
     }
 
@@ -420,217 +239,27 @@ pub fn dissect_packet(
     }
 
     let l3_slice = link_frame.payload
-    let network: NetworkSummary = .None
-    let transport: TransportSummary = .None
-    let flow: Option<FlowInfo> = .None
-    let app: AppSummary = .None
-
-    // L3 Network layer dispatch
-    if link_summary.ethertype == wasmshark.dissect.l2l3.ETHERTYPE_ARP {
-        let arp_res = try { wasmshark.dissect.l2l3.parse_arp(l3_slice)? }
-        match arp_res {
-            .Ok(arp) => { network = .Arp(arp) }
-            .Err(err) => {
-                push_diag(mut diags, .Network, network_error_kind(err), "arp dissection failed")
-            }
-        }
-        return make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
+    let net_res = dissect_network(link_summary.ethertype, l3_slice, mut diags)
+    if net_res.stop {
+        return make_summary(.Some(link_summary), net_res.network, .None, .None, .None, move diags)
     }
 
-    let src_ip: wasmshark.dissect.session.IpAddr = .V4(wasmshark.dissect.l2l3.Ipv4Addr { b0: 0, b1: 0, b2: 0, b3: 0 })
-    let dst_ip: wasmshark.dissect.session.IpAddr = .V4(wasmshark.dissect.l2l3.Ipv4Addr { b0: 0, b1: 0, b2: 0, b3: 0 })
-    let proto: u8 = 0
-    let l4_slice: [u8] = b""
-
-    if link_summary.ethertype == wasmshark.dissect.l2l3.ETHERTYPE_IPV4 {
-        let v4_res = try { wasmshark.dissect.l2l3.parse_ipv4(l3_slice)? }
-        let .Ok(v4) = v4_res else {
-            let .Err(err) = v4_res else {
-                return make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
-            }
-            push_diag(mut diags, .Network, network_error_kind(err), "ipv4 dissection failed")
-            return make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
-        }
-        network = .Ipv4(Ipv4Summary {
-            header_len: v4.header_len,
-            dscp: v4.dscp,
-            ecn: v4.ecn,
-            total_len: v4.total_len,
-            identification: v4.identification,
-            dont_fragment: v4.dont_fragment,
-            more_fragments: v4.more_fragments,
-            fragment_offset: v4.fragment_offset,
-            ttl: v4.ttl,
-            protocol: v4.protocol,
-            src_ip: v4.src_ip,
-            dst_ip: v4.dst_ip,
-            truncated: v4.truncated,
-            payload_len: v4.payload.len(),
-        })
-        if v4.truncated {
-            push_diag(mut diags, .Network, .Truncated, "ipv4 payload truncated")
-        }
-        if v4.fragment_offset > 0 {
-            return make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
-        }
-        src_ip = .V4(v4.src_ip)
-        dst_ip = .V4(v4.dst_ip)
-        proto = v4.protocol
-        l4_slice = v4.payload
-    } else if link_summary.ethertype == wasmshark.dissect.l2l3.ETHERTYPE_IPV6 {
-        let v6_res = try { wasmshark.dissect.l2l3.parse_ipv6(l3_slice)? }
-        let .Ok(v6) = v6_res else {
-            let .Err(err) = v6_res else {
-                return make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
-            }
-            push_diag(mut diags, .Network, network_error_kind(err), "ipv6 dissection failed")
-            return make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
-        }
-        network = .Ipv6(Ipv6Summary {
-            traffic_class: v6.traffic_class,
-            flow_label: v6.flow_label,
-            payload_len: v6.payload_len,
-            hop_limit: v6.hop_limit,
-            src_ip: v6.src_ip,
-            dst_ip: v6.dst_ip,
-            ext_header_count: v6.ext_header_count,
-            upper_protocol: v6.upper_protocol,
-            truncated: v6.truncated,
-            l4_payload_len: v6.payload.len(),
-        })
-        if v6.truncated {
-            push_diag(mut diags, .Network, .Truncated, "ipv6 payload truncated")
-        }
-        src_ip = .V6(v6.src_ip)
-        dst_ip = .V6(v6.dst_ip)
-        proto = v6.upper_protocol
-        l4_slice = v6.payload
-    } else {
-        push_diag(mut diags, .Network, .Unsupported, "unsupported ethertype")
-        return make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
-    }
-
-    // L4 Transport layer + Session tracking + L7 Application layer dispatch
-    if proto == wasmshark.dissect.l2l3.IP_PROTO_TCP {
-        let tcp_res = try { wasmshark.dissect.l4.parse_tcp(l4_slice)? }
-        let .Ok(tcp) = tcp_res else {
-            let .Err(err) = tcp_res else {
-                return make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
-            }
-            push_diag(mut diags, .Transport, tcp_error_kind(err), "tcp dissection failed")
-            return make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
-        }
-        transport = .Tcp(TcpSummary {
-            src_port: tcp.src_port,
-            dst_port: tcp.dst_port,
-            seq: tcp.seq,
-            ack: tcp.ack,
-            data_offset: tcp.data_offset,
-            header_len: tcp.header_len,
-            flags: tcp.flags,
-            window: tcp.window,
-            options: tcp.options,
-            payload_len: tcp.payload.len(),
-        })
-        let obs = wasmshark.dissect.session.PacketObservation {
-            src_ip,
-            dst_ip,
-            proto,
-            src_port: tcp.src_port,
-            dst_port: tcp.dst_port,
-            byte_len: data.len(),
-            timestamp_ns,
-            tcp: .Some(wasmshark.dissect.session.TcpObservation {
-                seq: tcp.seq,
-                ack: tcp.ack,
-                payload_len: tcp.payload.len().to_u32(),
-                flags: tcp.flags,
-            }),
-        }
-        let obs_flow = tracker.observe_flow(obs)
-        flow = .Some(FlowInfo {
-            key: obs_flow.key,
-            direction: obs_flow.direction,
-            tcp_retransmission: obs_flow.tcp_retransmission,
-        })
-        app = dissect_tcp_app(tcp.src_port, tcp.dst_port, tcp.payload, mut diags)
-    } else if proto == wasmshark.dissect.l2l3.IP_PROTO_UDP {
-        let udp_res = try { wasmshark.dissect.l4.parse_udp(l4_slice)? }
-        let .Ok(udp) = udp_res else {
-            let .Err(err) = udp_res else {
-                return make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
-            }
-            push_diag(mut diags, .Transport, udp_icmp_error_kind(err), "udp dissection failed")
-            return make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
-        }
-        transport = .Udp(UdpSummary {
-            src_port: udp.src_port,
-            dst_port: udp.dst_port,
-            length: udp.length,
-            checksum: udp.checksum,
-            payload_len: udp.payload.len(),
-        })
-        let obs = wasmshark.dissect.session.PacketObservation {
-            src_ip,
-            dst_ip,
-            proto,
-            src_port: udp.src_port,
-            dst_port: udp.dst_port,
-            byte_len: data.len(),
-            timestamp_ns,
-            tcp: .None,
-        }
-        let obs_flow = tracker.observe_flow(obs)
-        flow = .Some(FlowInfo {
-            key: obs_flow.key,
-            direction: obs_flow.direction,
-            tcp_retransmission: obs_flow.tcp_retransmission,
-        })
-        app = dissect_udp_app(udp.src_port, udp.dst_port, udp.payload, mut diags)
-    } else if proto == wasmshark.dissect.l2l3.IP_PROTO_ICMP {
-        let icmp_res = try { wasmshark.dissect.l4.parse_icmp(l4_slice)? }
-        match icmp_res {
-            .Ok(icmp) => {
-                transport = .Icmp(IcmpSummary {
-                    version: icmp.version,
-                    icmp_type: icmp.icmp_type,
-                    code: icmp.code,
-                    checksum: icmp.checksum,
-                    echo: icmp.echo,
-                    dest_unreach: icmp.dest_unreach,
-                    payload_len: icmp.payload.len(),
-                })
-            }
-            .Err(err) => {
-                push_diag(mut diags, .Transport, udp_icmp_error_kind(err), "icmp dissection failed")
-            }
-        }
-    } else if proto == wasmshark.dissect.l2l3.IP_PROTO_ICMPV6 {
-        let icmp6_res = try { wasmshark.dissect.l4.parse_icmpv6(l4_slice)? }
-        match icmp6_res {
-            .Ok(icmp6) => {
-                transport = .Icmp(IcmpSummary {
-                    version: icmp6.version,
-                    icmp_type: icmp6.icmp_type,
-                    code: icmp6.code,
-                    checksum: icmp6.checksum,
-                    echo: icmp6.echo,
-                    dest_unreach: icmp6.dest_unreach,
-                    payload_len: icmp6.payload.len(),
-                })
-            }
-            .Err(err) => {
-                push_diag(mut diags, .Transport, udp_icmp_error_kind(err), "icmpv6 dissection failed")
-            }
-        }
-    } else {
-        push_diag(mut diags, .Transport, .Unsupported, "unsupported ip protocol")
-    }
-
-    make_summary(.Some(link_summary), network, transport, flow, move app, move diags)
+    let l4_slice = l3_slice[net_res.l4_start..net_res.l4_end]
+    let tr_res = dissect_transport(
+        net_res.proto,
+        net_res.src_ip,
+        net_res.dst_ip,
+        l4_slice,
+        data.len(),
+        timestamp_ns,
+        mut tracker,
+        mut diags,
+    )
+    make_summary(.Some(link_summary), net_res.network, tr_res.transport, tr_res.flow, move tr_res.app, move diags)
 }
 
-/// Dissects a packet indexed by `meta` from `capture_data` with strict bounds checks.
+/// Dissects a packet indexed by `meta` from `capture_data` with strict bounds checks
+/// and saturating nanosecond timestamp conversion.
 pub fn dissect_packet_meta(
     meta: wasmshark.types.PacketMeta,
     capture_data: [u8],
@@ -644,6 +273,5 @@ pub fn dissect_packet_meta(
         return empty_summary(move diags)
     }
     let slice = capture_data[start..(start + len)]
-    let ts_ns = (meta.ts_sec * 1_000_000_000) + meta.ts_nsec.to_u64()
-    dissect_packet(slice, meta.link_type, ts_ns, mut tracker)
+    dissect_packet(slice, meta.link_type, meta.timestamp_ns(), mut tracker)
 }

@@ -220,7 +220,7 @@ pub struct Session {
 
 /// Returns the elapsed session duration in nanoseconds.
 pub fn Session.duration_ns(s: Session) -> u64 {
-    s.end_ts_ns - s.start_ts_ns
+    std.u64.saturating_sub(s.end_ts_ns, s.start_ts_ns)
 }
 
 /// Wrapping 32-bit sequence comparison: `true` if `a` precedes `b` in modular space.
@@ -306,26 +306,41 @@ priv fn apply_tcp_observation(mut session: Session, dir: FlowDirection, obs: Tcp
     is_retransmission
 }
 
+/// Maximum number of distinct 5-tuple flows retained to bound memory under flow-flood DoS.
+pub const MAX_FLOWS: u64 = 128_000
+
 /// HashDoS-safe 5-tuple session tracker backed by `std.SecureMap`.
 pub struct SessionTracker {
     priv sessions: std.SecureMap<FlowKey, Session>,
+    priv max_flows: u64,
+    priv dropped_flows: u64,
 }
 
 /// Creates a new `SessionTracker` with an OS-randomized SipHash key.
 pub fn SessionTracker.new() -> SessionTracker needs { std.sys.Random } fails { std.sys.IoError } {
     let sessions = std.SecureMap.new<FlowKey, Session>()?
-    SessionTracker { sessions }
+    SessionTracker { sessions, max_flows: MAX_FLOWS, dropped_flows: 0 }
 }
 
 /// Creates a new `SessionTracker` with an explicit `SipKey` (for deterministic tests or `wasm32`).
 pub fn SessionTracker.with_key(key: std.crypto.SipKey) -> SessionTracker {
+    SessionTracker.with_limit(key, MAX_FLOWS)
+}
+
+/// Creates a new `SessionTracker` with an explicit `SipKey` and maximum tracked flow limit.
+pub fn SessionTracker.with_limit(key: std.crypto.SipKey, max_flows: u64) -> SessionTracker {
     let sessions = std.SecureMap.with_key<FlowKey, Session>(key)
-    SessionTracker { sessions }
+    SessionTracker { sessions, max_flows, dropped_flows: 0 }
 }
 
 /// Returns the number of tracked sessions.
 pub fn SessionTracker.len(t: SessionTracker) -> u64 {
     t.sessions.len()
+}
+
+/// Returns the number of new-flow packets dropped because `max_flows` was reached.
+pub fn SessionTracker.dropped_flows(t: SessionTracker) -> u64 {
+    t.dropped_flows
 }
 
 /// Looks up a cloned `Session` by canonical `FlowKey`.
@@ -357,6 +372,14 @@ pub fn SessionTracker.observe_flow(
 ) -> FlowObservation {
     let key = canonical_flow_key(pkt.src_ip, pkt.dst_ip, pkt.proto, pkt.src_port, pkt.dst_port)
     let .Some(session) = t.sessions.get_cloned(key) else {
+        if t.sessions.len() >= t.max_flows {
+            t.dropped_flows += 1
+            return FlowObservation {
+                key,
+                direction: .InitiatorToResponder,
+                tcp_retransmission: false,
+            }
+        }
         let session = Session {
             key,
             initiator_ip: pkt.src_ip,

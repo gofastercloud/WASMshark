@@ -13,21 +13,8 @@ priv struct FlowTlsState {
     pub now_unix_seconds: i64,
 }
 
-priv fn hex_nibble(n: u8) -> u8 {
-    if n < 10 { 48 + n } else { 87 + n }
-}
-
-priv fn push_hex_byte(mut b: std.bytes.Bytes, v: u8) {
-    b.push_byte(hex_nibble((v >> 4) & 0x0f))
-    b.push_byte(hex_nibble(v & 0x0f))
-}
-
 priv fn format_hex(bytes: [u8]) -> str {
-    let b = std.bytes.Bytes.with_capacity(bytes.len() * 2)
-    for byte in bytes {
-        push_hex_byte(mut b, byte)
-    }
-    b.to_str() catch { std.Malformed => "" }
+    std.enc.hex_str(bytes)
 }
 
 priv fn format_mac(m: wasmshark.dissect.l2l3.MacAddr) -> str {
@@ -35,18 +22,13 @@ priv fn format_mac(m: wasmshark.dissect.l2l3.MacAddr) -> str {
     let octets: [u8; 6] = [m.b0, m.b1, m.b2, m.b3, m.b4, m.b5]
     for i in 0..6 {
         if i > 0 { b.push_byte(58) }
-        push_hex_byte(mut b, octets[i])
+        b.push_hex(octets[i].to_u64(), 2, .Lower)
     }
     b.to_str() catch { std.Malformed => "" }
 }
 
 priv fn format_ipv4(ip: wasmshark.dissect.l2l3.Ipv4Addr) -> str {
     "${ip.b0}.${ip.b1}.${ip.b2}.${ip.b3}"
-}
-
-priv fn push_u16_hex(mut b: std.bytes.Bytes, v: u16) {
-    push_hex_byte(mut b, ((v >> 8) & 0xff).to_u8())
-    push_hex_byte(mut b, (v & 0xff).to_u8())
 }
 
 priv fn format_ipv6(ip: wasmshark.dissect.l2l3.Ipv6Addr) -> str {
@@ -63,7 +45,7 @@ priv fn format_ipv6(ip: wasmshark.dissect.l2l3.Ipv6Addr) -> str {
     ]
     for i in 0..8 {
         if i > 0 { b.push_byte(58) }
-        push_u16_hex(mut b, groups[i])
+        b.push_hex(groups[i].to_u64(), 4, .Lower)
     }
     b.to_str() catch { std.Malformed => "" }
 }

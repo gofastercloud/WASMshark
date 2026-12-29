@@ -295,3 +295,61 @@ test "pipeline zero-panic on empty and out-of-bounds PacketMeta" {
     assert oob_summary.diagnostics.len() == 1
     assert oob_summary.diagnostics[0].kind == .Truncated
 }
+
+test "pipeline LINKTYPE_LOOP enforces network byte order while LINKTYPE_NULL accepts LE" {
+    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+
+    // LINKTYPE_LOOP (108) with BE AF_INET (2) succeeds.
+    let loop_be = std.bytes.Bytes.new()
+    loop_be.push_u32_be(2)
+    push_ipv4_header(mut loop_be, 20, wasmshark.dissect.l2l3.IP_PROTO_ICMP)
+    let ok_be = dissect_packet(loop_be.view_of(), wasmshark.dissect.l2l3.LINKTYPE_LOOP, 10, mut tracker)
+    assert ok_be.link.is_some()
+    assert ok_be.network is .Ipv4(_)
+
+    // LINKTYPE_LOOP (108) with LE AF_INET (0x02000000) is rejected.
+    let loop_le = std.bytes.Bytes.new()
+    loop_le.push_u32_le(2)
+    push_ipv4_header(mut loop_le, 20, wasmshark.dissect.l2l3.IP_PROTO_ICMP)
+    let bad_le = dissect_packet(loop_le.view_of(), wasmshark.dissect.l2l3.LINKTYPE_LOOP, 10, mut tracker)
+    assert bad_le.link.is_none()
+    assert bad_le.diagnostics.len() == 1
+    assert bad_le.diagnostics[0].layer == .Link
+    assert bad_le.diagnostics[0].kind == .Unsupported
+
+    // LINKTYPE_NULL (0) with LE AF_INET (2) succeeds.
+    let ok_null = dissect_packet(loop_le.view_of(), wasmshark.dissect.l2l3.LINKTYPE_NULL, 10, mut tracker)
+    assert ok_null.link.is_some()
+    assert ok_null.network is .Ipv4(_)
+}
+
+test "pipeline dissect_packet_meta saturates huge ts_sec without overflow trap" {
+    let frame = std.bytes.Bytes.new()
+    push_eth_header(mut frame, wasmshark.dissect.l2l3.ETHERTYPE_IPV4)
+    push_ipv4_header(mut frame, 20 + 8, wasmshark.dissect.l2l3.IP_PROTO_UDP)
+    push_udp_header(mut frame, 4000, 5000, 0)
+
+    let meta = wasmshark.types.PacketMeta {
+        index: 0,
+        ts_sec: std.u64.MAX,
+        ts_nsec: 999_999_999,
+        cap_len: frame.len().to_u32(),
+        orig_len: frame.len().to_u32(),
+        data_offset: 0,
+        link_type: wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        interface_id: 0,
+    }
+    let tracker = wasmshark.dissect.session.SessionTracker.with_key(test_sip_key())
+    let summary = dissect_packet_meta(meta, frame.view_of(), mut tracker)
+    assert summary.diagnostics.is_empty()
+    let .Some(flow) = summary.flow else {
+        assert false
+        return
+    }
+    let .Some(sess) = tracker.get(flow.key) else {
+        assert false
+        return
+    }
+    assert sess.start_ts_ns == std.u64.MAX
+    assert sess.end_ts_ns == std.u64.MAX
+}

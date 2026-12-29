@@ -209,10 +209,7 @@ priv fn decode_loopback_family(raw_be: u32, allow_le: bool) -> u32 fails { LinkE
         return raw_be
     }
     if allow_le {
-        let raw_le = ((raw_be & 0x000000FF) << 24) |
-            ((raw_be & 0x0000FF00) << 8) |
-            ((raw_be & 0x00FF0000) >> 8) |
-            ((raw_be & 0xFF000000) >> 24)
+        let raw_le = std.u32.swap_bytes(raw_be)
         if raw_le == 2 || raw_le == 24 || raw_le == 28 || raw_le == 30 {
             return raw_le
         }
