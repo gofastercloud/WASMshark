@@ -1,0 +1,324 @@
+namespace wasmshark.stream
+
+/// Detected L7 application protocol for a reassembled TCP stream.
+@derive(Copy, Eq, Show)
+pub enum L7Protocol {
+    Unknown
+    Http1
+    Http2
+    Tls
+    Dns
+}
+
+/// Ordered transcript chunk emitted by `follow_stream`.
+pub struct StreamChunk {
+    pub dir: Direction,
+    pub label: str,
+    pub text: str,
+    pub byte_len: u64,
+}
+
+/// Reassembled HTTP/1.x messages or HTTP/2 frame metadata extracted from a TCP stream.
+pub struct HttpStreamSummary {
+    pub requests: Vec<wasmshark.dissect.http.Http1Message>,
+    pub responses: Vec<wasmshark.dissect.http.Http1Message>,
+    pub is_http2: bool,
+    pub http2_frame_count: u64,
+}
+
+/// Reassembled TLS record and handshake metadata extracted from a TCP stream.
+pub struct TlsStreamSummary {
+    pub record_count: u64,
+    pub client_sni: Option<str>,
+    pub alpn: Option<str>,
+    pub version: Option<wasmshark.tls.TlsVersion>,
+    pub has_handshake: bool,
+    pub has_alert: bool,
+}
+
+/// Reassembled RFC 1035 Section 4.2.2 DNS-over-TCP messages.
+pub struct DnsStreamSummary {
+    pub messages: Vec<wasmshark.dissect.dns.DnsMessage>,
+}
+
+/// Unified Follow Stream result combining L4 diagnostics and L7 reassembly.
+pub struct FollowStreamResult {
+    pub protocol: L7Protocol,
+    pub c2s_len: u64,
+    pub s2c_len: u64,
+    pub diagnostics: StreamDiagnostics,
+    pub chunks: Vec<StreamChunk>,
+    pub http: Option<HttpStreamSummary>,
+    pub tls: Option<TlsStreamSummary>,
+    pub dns: Option<DnsStreamSummary>,
+}
+
+priv fn starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn looks_like_tls_record(data: [u8]) -> bool {
+    if data.len() < 5 { return false }
+    let ct = data[0]
+    let valid_ct = ct >= 0x14 && ct <= 0x18
+    valid_ct && data[1] == 0x03 && data[2] <= 0x04
+}
+
+priv fn looks_like_http1(data: [u8]) -> bool {
+    if starts_with_bytes(data, std.bytes.of_str("GET ").view_of()) { return true }
+    if starts_with_bytes(data, std.bytes.of_str("POST ").view_of()) { return true }
+    if starts_with_bytes(data, std.bytes.of_str("PUT ").view_of()) { return true }
+    if starts_with_bytes(data, std.bytes.of_str("HEAD ").view_of()) { return true }
+    if starts_with_bytes(data, std.bytes.of_str("DELETE ").view_of()) { return true }
+    if starts_with_bytes(data, std.bytes.of_str("OPTIONS ").view_of()) { return true }
+    if starts_with_bytes(data, std.bytes.of_str("PATCH ").view_of()) { return true }
+    starts_with_bytes(data, std.bytes.of_str("HTTP/1.").view_of())
+}
+
+/// Detects the likely L7 protocol carried by a reassembled TCP stream.
+pub fn detect_stream_protocol(c2s: [u8], s2c: [u8], server_port: u16) -> L7Protocol {
+    if wasmshark.dissect.http.is_http2_preface(c2s) { return .Http2 }
+    if looks_like_tls_record(c2s) || looks_like_tls_record(s2c) { return .Tls }
+    if looks_like_http1(c2s) || looks_like_http1(s2c) { return .Http1 }
+    if server_port == 53 { return .Dns }
+    if server_port == 443 { return .Tls }
+    if server_port == 80 || server_port == 8080 { return .Http1 }
+    .Unknown
+}
+
+priv fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4 { return .None }
+    for i in 0..(data.len() - 3) {
+        if data[i] == 0x0D && data[i + 1] == 0x0A && data[i + 2] == 0x0D && data[i + 3] == 0x0A {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn content_length_of(msg: wasmshark.dissect.http.Http1Message) -> u64 {
+    for h in msg.headers {
+        let lower = wasmshark.filter.to_lower_ascii(h.name)
+        if lower == "content-length" {
+            let trimmed = h.value.trim()
+            return std.num.parse_u64(trimmed) catch { std.Malformed | std.Overflow => 0 }
+        }
+    }
+    0
+}
+
+priv fn parse_http1_sequence(data: [u8], limit: u64) -> Vec<wasmshark.dissect.http.Http1Message> {
+    let out: Vec<wasmshark.dissect.http.Http1Message> = []
+    let pos: u64 = 0
+    while pos < data.len() && out.len() < limit {
+        let rem = data[pos..data.len()]
+        let parsed = try { wasmshark.dissect.http.parse_http1(rem)? }
+        let .Ok(msg) = parsed else { break }
+        let hdr_len = match find_header_end(rem) {
+            .Some(n) => n,
+            .None => rem.len(),
+        }
+        let body_len = content_length_of(msg)
+        let msg_total = if hdr_len <= rem.len() && body_len <= rem.len() - hdr_len {
+            hdr_len + body_len
+        } else {
+            rem.len()
+        }
+        out.push(move msg)
+        if msg_total == 0 { break }
+        pos += msg_total
+    }
+    out
+}
+
+priv fn count_http2_frames(data: [u8], start_offset: u64) -> u64 {
+    let count: u64 = 0
+    let pos = start_offset
+    while pos + wasmshark.dissect.http.HTTP2_FRAME_HEADER_LEN <= data.len() && count < 1024 {
+        let rem = data[pos..data.len()]
+        let hdr_res = try { wasmshark.dissect.http.parse_http2_frame_header(rem)? }
+        let .Ok(hdr) = hdr_res else { break }
+        let frame_total = wasmshark.dissect.http.HTTP2_FRAME_HEADER_LEN + hdr.length.to_u64()
+        count += 1
+        if frame_total > rem.len() { break }
+        pos += frame_total
+    }
+    count
+}
+
+/// Reassembles sequential HTTP/1.x messages or counts HTTP/2 frames across both directions.
+pub fn reassemble_http_stream(c2s: [u8], s2c: [u8]) -> HttpStreamSummary {
+    if wasmshark.dissect.http.is_http2_preface(c2s) {
+        let c2s_frames = count_http2_frames(c2s, wasmshark.dissect.http.HTTP2_PREFACE_LEN)
+        let s2c_frames = count_http2_frames(s2c, 0)
+        return HttpStreamSummary {
+            requests: [],
+            responses: [],
+            is_http2: true,
+            http2_frame_count: c2s_frames + s2c_frames,
+        }
+    }
+    HttpStreamSummary {
+        requests: parse_http1_sequence(c2s, 64),
+        responses: parse_http1_sequence(s2c, 64),
+        is_http2: false,
+        http2_frame_count: 0,
+    }
+}
+
+priv fn inspect_tls_records(data: [u8], mut summary: TlsStreamSummary) {
+    let pos: u64 = 0
+    while pos + 5 <= data.len() && summary.record_count < wasmshark.tls.MAX_TLS_RECORDS {
+        let rem = data[pos..data.len()]
+        let rec_res = try { wasmshark.tls.parse_record(rem)? }
+        let .Ok(rec) = rec_res else { break }
+        let total = 5 + rec.length.to_u64()
+        summary.record_count += 1
+        if rec.content_type == wasmshark.tls.CONTENT_TYPE_ALERT {
+            summary.has_alert = true
+        }
+        if rec.content_type == wasmshark.tls.CONTENT_TYPE_HANDSHAKE {
+            summary.has_handshake = true
+            let hs_res = try { wasmshark.tls.parse_handshake(rec.payload.view_of())? }
+            if hs_res is .Ok(hs) {
+                match hs {
+                    .ClientHello(ch) => {
+                        if summary.client_sni.is_none() && !ch.extensions.sni.is_empty() {
+                            summary.client_sni = .Some(ch.extensions.sni[0].clone())
+                        }
+                        if summary.alpn.is_none() && !ch.extensions.alpn.is_empty() {
+                            summary.alpn = .Some(ch.extensions.alpn[0].clone())
+                        }
+                        if summary.version.is_none() {
+                            summary.version = .Some(ch.legacy_version)
+                        }
+                    }
+                    .ServerHello(sh) => {
+                        if summary.alpn.is_none() && !sh.extensions.alpn.is_empty() {
+                            summary.alpn = .Some(sh.extensions.alpn[0].clone())
+                        }
+                        summary.version = .Some(sh.legacy_version)
+                    }
+                    .EncryptedExtensions(ee) => {
+                        if summary.alpn.is_none() && !ee.extensions.alpn.is_empty() {
+                            summary.alpn = .Some(ee.extensions.alpn[0].clone())
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if total > rem.len() { break }
+        pos += total
+    }
+}
+
+/// Reassembles TLS record headers and extracts handshake SNI, ALPN, version, and alert flags.
+pub fn reassemble_tls_stream(c2s: [u8], s2c: [u8]) -> TlsStreamSummary {
+    let summary = TlsStreamSummary {
+        record_count: 0,
+        client_sni: .None,
+        alpn: .None,
+        version: .None,
+        has_handshake: false,
+        has_alert: false,
+    }
+    inspect_tls_records(c2s, mut summary)
+    inspect_tls_records(s2c, mut summary)
+    summary
+}
+
+priv fn parse_dns_tcp_dir(data: [u8], mut out: Vec<wasmshark.dissect.dns.DnsMessage>) {
+    let pos: u64 = 0
+    while pos + 2 <= data.len() && out.len() < 128 {
+        let msg_len = (data[pos].to_u64() << 8) | data[pos + 1].to_u64()
+        let start = pos + 2
+        if msg_len == 0 || start > data.len() || msg_len > data.len() - start {
+            break
+        }
+        let msg_res = try { wasmshark.dissect.dns.parse_dns(data[start..(start + msg_len)])? }
+        if msg_res is .Ok(msg) {
+            out.push(move msg)
+        } else {
+            break
+        }
+        pos = start + msg_len
+    }
+}
+
+/// Reassembles RFC 1035 Section 4.2.2 length-prefixed DNS-over-TCP messages.
+pub fn reassemble_dns_stream(c2s: [u8], s2c: [u8]) -> DnsStreamSummary {
+    let messages: Vec<wasmshark.dissect.dns.DnsMessage> = []
+    parse_dns_tcp_dir(c2s, mut messages)
+    parse_dns_tcp_dir(s2c, mut messages)
+    DnsStreamSummary { messages }
+}
+
+priv fn safe_preview(bytes: [u8]) -> str {
+    let limit = if bytes.len() > 4096 { 4096 } else { bytes.len() }
+    std.text.from_utf8_lossy(bytes[0..limit])
+}
+
+/// Builds a Follow Stream result with L4 diagnostics and protocol-aware L7 decoding.
+pub fn follow_stream(r: TcpStreamReassembler, server_port: u16) -> FollowStreamResult {
+    let c2s = r.c2s_bytes()
+    let s2c = r.s2c_bytes()
+    let protocol = detect_stream_protocol(c2s, s2c, server_port)
+    let chunks: Vec<StreamChunk> = []
+    if !c2s.is_empty() {
+        chunks.push(StreamChunk {
+            dir: .ClientToServer,
+            label: "C->S",
+            text: safe_preview(c2s),
+            byte_len: c2s.len(),
+        })
+    }
+    if !s2c.is_empty() {
+        chunks.push(StreamChunk {
+            dir: .ServerToClient,
+            label: "S->C",
+            text: safe_preview(s2c),
+            byte_len: s2c.len(),
+        })
+    }
+    let http: Option<HttpStreamSummary> = if protocol == .Http1 || protocol == .Http2 {
+        .Some(reassemble_http_stream(c2s, s2c))
+    } else {
+        .None
+    }
+    let tls: Option<TlsStreamSummary> = if protocol == .Tls {
+        .Some(reassemble_tls_stream(c2s, s2c))
+    } else {
+        .None
+    }
+    let dns: Option<DnsStreamSummary> = if protocol == .Dns {
+        .Some(reassemble_dns_stream(c2s, s2c))
+    } else {
+        .None
+    }
+    FollowStreamResult {
+        protocol,
+        c2s_len: c2s.len(),
+        s2c_len: s2c.len(),
+        diagnostics: r.diagnostics(),
+        chunks,
+        http,
+        tls,
+        dns,
+    }
+}
+
+/// Formats a `FollowStreamResult` into a deterministic human-readable transcript.
+pub fn format_follow_stream(res: FollowStreamResult) -> str {
+    let out = "=== Follow Stream (${res.c2s_len} C->S / ${res.s2c_len} S->C) ===\n"
+    for c in res.chunks {
+        out.push("[${c.label} ${c.byte_len}B]\n")
+        out.push(c.text)
+        out.push("\n")
+    }
+    out
+}

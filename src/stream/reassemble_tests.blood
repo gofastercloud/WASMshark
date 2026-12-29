@@ -1,0 +1,289 @@
+namespace wasmshark.stream
+
+priv fn seg(
+    dir: Direction,
+    seq: u32,
+    ack: u32,
+    flags_raw: u8,
+    window: u16,
+    ts_ns: u64,
+    text: str,
+) -> TcpSegmentInput {
+    TcpSegmentInput {
+        dir,
+        seq,
+        ack,
+        flags: wasmshark.dissect.l4.TcpFlags.from_byte(flags_raw),
+        window,
+        ts_ns,
+        payload: std.bytes.of_str(text),
+    }
+}
+
+priv fn seg_bytes(
+    dir: Direction,
+    seq: u32,
+    ack: u32,
+    flags_raw: u8,
+    window: u16,
+    ts_ns: u64,
+    move payload: Vec<u8>,
+) -> TcpSegmentInput {
+    TcpSegmentInput {
+        dir,
+        seq,
+        ack,
+        flags: wasmshark.dissect.l4.TcpFlags.from_byte(flags_raw),
+        window,
+        ts_ns,
+        payload,
+    }
+}
+
+priv fn bytes_str(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+test "in-order handshake, payload, and FIN completion" {
+    let r = TcpStreamReassembler.new()
+    // SYN (0x02), SYN+ACK (0x12), ACK (0x10), PSH+ACK (0x18), FIN+ACK (0x11)
+    r.push_segment(seg(.ClientToServer, 100, 0, 0x02, 65535, 1_000_000, ""))
+    r.push_segment(seg(.ServerToClient, 500, 101, 0x12, 65535, 3_000_000, ""))
+    r.push_segment(seg(.ClientToServer, 101, 501, 0x10, 65535, 4_000_000, ""))
+    r.push_segment(seg(.ClientToServer, 101, 501, 0x18, 65535, 5_000_000, "hello "))
+    r.push_segment(seg(.ClientToServer, 107, 501, 0x18, 65535, 6_000_000, "world"))
+    r.push_segment(seg(.ServerToClient, 501, 112, 0x18, 65535, 8_000_000, "ok"))
+    assert !r.is_complete()
+    r.push_segment(seg(.ClientToServer, 112, 503, 0x11, 65535, 9_000_000, ""))
+    r.push_segment(seg(.ServerToClient, 503, 113, 0x11, 65535, 10_000_000, ""))
+
+    assert r.is_complete()
+    assert bytes_str(r.c2s_bytes()) == "hello world"
+    assert bytes_str(r.s2c_bytes()) == "ok"
+    let d = r.diagnostics()
+    assert d.syn_seen
+    assert d.fin_c2s
+    assert d.fin_s2c
+    assert d.retransmit_count == 0
+    assert d.out_of_order_count == 0
+    assert d.rtt_sample_count >= 2
+    assert d.min_rtt_us == 1000
+    assert d.max_rtt_us == 3000
+}
+
+test "out-of-order segments flush contiguously in sequence order" {
+    let r = TcpStreamReassembler.new()
+    r.push_segment(seg(.ClientToServer, 1000, 0, 0x02, 65535, 0, ""))
+    r.push_segment(seg(.ClientToServer, 1007, 0, 0x18, 65535, 100, "C"))
+    r.push_segment(seg(.ClientToServer, 1004, 0, 0x18, 65535, 200, "BBB"))
+    assert r.c2s_bytes().len() == 0
+    r.push_segment(seg(.ClientToServer, 1001, 0, 0x18, 65535, 300, "AAA"))
+
+    assert bytes_str(r.c2s_bytes()) == "AAABBBC"
+    let d = r.diagnostics()
+    assert d.out_of_order_count == 2
+    assert d.retransmit_count == 0
+}
+
+test "overlapping retransmission is trimmed and counted" {
+    let r = TcpStreamReassembler.new()
+    r.push_segment(seg(.ClientToServer, 10, 0, 0x18, 65535, 0, "abcd"))
+    r.push_segment(seg(.ClientToServer, 10, 0, 0x18, 65535, 10, "abcd"))
+    r.push_segment(seg(.ClientToServer, 12, 0, 0x18, 65535, 20, "cdef"))
+
+    assert bytes_str(r.c2s_bytes()) == "abcdef"
+    assert r.diagnostics().retransmit_count == 2
+}
+
+test "32-bit sequence number wraparound reassembles cleanly" {
+    let r = TcpStreamReassembler.new()
+    r.push_segment(seg(.ClientToServer, 0xFFFF_FFFC, 0, 0x18, 65535, 0, "123456"))
+    r.push_segment(seg(.ClientToServer, 0x0000_0002, 0, 0x18, 65535, 10, "789"))
+
+    assert bytes_str(r.c2s_bytes()) == "123456789"
+    assert r.diagnostics().retransmit_count == 0
+    assert r.diagnostics().out_of_order_count == 0
+}
+
+test "zero-window, duplicate ACK, and RST diagnostics" {
+    let r = TcpStreamReassembler.new()
+    r.push_segment(seg(.ServerToClient, 500, 10, 0x10, 0, 1000, ""))
+    r.push_segment(seg(.ServerToClient, 500, 10, 0x10, 1024, 2000, ""))
+    r.push_segment(seg(.ServerToClient, 500, 10, 0x10, 1024, 3000, ""))
+    r.push_segment(seg(.ServerToClient, 500, 10, 0x04, 0, 4000, ""))
+
+    assert r.is_complete()
+    let d = r.diagnostics()
+    assert d.zero_window_count == 1
+    assert d.duplicate_ack_count == 2
+    assert d.rst_seen
+}
+
+test "MAX_STREAM_BYTES caps out-of-order and aggregate buffered bytes" {
+    assert MAX_STREAM_BYTES == 16_777_216
+
+    let r = TcpStreamReassembler.with_max_bytes(16)
+    r.push_segment(seg(.ClientToServer, 100, 0, 0x02, 65535, 0, ""))
+    // Fill 8 bytes in-order c2s.
+    r.push_segment(seg(.ClientToServer, 101, 0, 0x18, 65535, 10, "12345678"))
+    // Buffer 6 bytes out-of-order (total 14 / 16).
+    r.push_segment(seg(.ClientToServer, 115, 0, 0x18, 65535, 20, "abcdef"))
+    assert !r.diagnostics().truncated
+    assert r.buffered_bytes() == 14
+
+    // Next OOO segment (4 bytes) exceeds aggregate 16-byte cap -> dropped, truncated = true.
+    r.push_segment(seg(.ClientToServer, 125, 0, 0x18, 65535, 30, "WXYZ"))
+    assert r.diagnostics().truncated
+    assert r.buffered_bytes() == 14
+
+    // Peer direction data exceeding remaining 2 bytes also truncates cleanly.
+    r.push_segment(seg(.ServerToClient, 200, 0, 0x18, 65535, 40, "9999"))
+    assert r.diagnostics().truncated
+    assert r.buffered_bytes() == 16
+}
+
+test "follow_stream reassembles split HTTP/1.1 request and response" {
+    let r = TcpStreamReassembler.new()
+    r.push_segment(seg(.ClientToServer, 1, 1, 0x18, 65535, 0, "GET /index.html HTTP/1.1\r\n"))
+    r.push_segment(seg(.ClientToServer, 27, 1, 0x18, 65535, 1000, "Host: example.com\r\n\r\n"))
+    r.push_segment(seg(.ServerToClient, 1, 48, 0x18, 65535, 2000, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"))
+
+    let res = follow_stream(r, 80)
+    assert res.protocol == .Http1
+    assert res.chunks.len() == 2
+    let .Some(http) = res.http else { assert false; return }
+    assert !http.is_http2
+    assert http.requests.len() == 1
+    assert http.responses.len() == 1
+    assert http.responses[0].status_code == .Some(200)
+    assert format_follow_stream(res).contains("GET /index.html")
+}
+
+test "follow_stream detects HTTP/2 preface and frames" {
+    let r = TcpStreamReassembler.new()
+    let c2s = std.bytes.Bytes.new()
+    c2s.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    // Empty SETTINGS frame: len=0, type=4, flags=0, stream=0
+    c2s.push_bytes([0, 0, 0, 4, 0, 0, 0, 0, 0])
+    r.push_segment(seg_bytes(.ClientToServer, 1, 1, 0x18, 65535, 0, std.bytes.Bytes.into_vec(move c2s)))
+
+    let res = follow_stream(r, 80)
+    assert res.protocol == .Http2
+    let .Some(http) = res.http else { assert false; return }
+    assert http.is_http2
+    assert http.http2_frame_count == 1
+}
+
+test "follow_stream reassembles DNS-over-TCP length-prefixed query" {
+    let q = std.bytes.Bytes.new()
+    // RFC 1035 query for "a.com" (A record)
+    let dns_msg: [u8; 23] = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x01, 0x61, 0x03, 0x63, 0x6F, 0x6D, 0x00,
+        0x00, 0x01, 0x00, 0x01,
+    ]
+    q.push_u16_be(23)
+    q.push_bytes(dns_msg)
+    let raw = std.bytes.Bytes.into_vec(move q)
+    let part1 = raw.slice(0, 1)
+    let part2 = raw.slice(1, raw.len())
+
+    let r = TcpStreamReassembler.new()
+    r.push_segment(seg_bytes(.ClientToServer, 1, 1, 0x18, 65535, 0, move part1))
+    r.push_segment(seg_bytes(.ClientToServer, 2, 1, 0x18, 65535, 100, move part2))
+
+    let res = follow_stream(r, 53)
+    assert res.protocol == .Dns
+    let .Some(dns) = res.dns else { assert false; return }
+    assert dns.messages.len() == 1
+    assert dns.messages[0].header.id == 0x1234
+    assert dns.messages[0].questions[0].qname == "a.com"
+}
+
+test "follow_stream reassembles TLS ClientHello record with SNI" {
+    // Minimal TLS 1.3 ClientHello with SNI "ex.io"
+    let sni_host = std.bytes.of_str("ex.io")
+    let sni_ext = std.bytes.Bytes.new()
+    sni_ext.push_u16_be(0x0000) // server_name
+    sni_ext.push_u16_be((sni_host.len() + 5).to_u16())
+    sni_ext.push_u16_be((sni_host.len() + 3).to_u16())
+    sni_ext.push_byte(0x00) // host_name
+    sni_ext.push_u16_be(sni_host.len().to_u16())
+    sni_ext.push_bytes(sni_host.view_of())
+
+    let ch = std.bytes.Bytes.new()
+    ch.push_u16_be(0x0303) // legacy_version TLS 1.2
+    for i in 0..32 { ch.push_byte(i.to_u8()) } // random
+    ch.push_byte(0x00) // session_id_len
+    ch.push_u16_be(2) // cipher_suites_len
+    ch.push_u16_be(0x1301) // TLS_AES_128_GCM_SHA256
+    ch.push_byte(1) // compression_methods_len
+    ch.push_byte(0) // null
+    ch.push_u16_be(sni_ext.len().to_u16())
+    ch.push_bytes(sni_ext.view_of())
+
+    let hs = std.bytes.Bytes.new()
+    hs.push_byte(0x01) // ClientHello
+    hs.push_u24_be(ch.len().to_u32())
+    hs.push_bytes(ch.view_of())
+
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(0x16) // Handshake
+    rec.push_u16_be(0x0301) // TLS 1.0 record version
+    rec.push_u16_be(hs.len().to_u16())
+    rec.push_bytes(hs.view_of())
+
+    let full = std.bytes.Bytes.into_vec(move rec)
+    let split = 9
+    let p1 = full.slice(0, split)
+    let p2 = full.slice(split, full.len())
+
+    let r = TcpStreamReassembler.new()
+    r.push_segment(seg_bytes(.ClientToServer, 1, 1, 0x18, 65535, 0, move p1))
+    r.push_segment(seg_bytes(.ClientToServer, 1 + split.to_u32(), 1, 0x18, 65535, 100, move p2))
+
+    let res = follow_stream(r, 443)
+    assert res.protocol == .Tls
+    let .Some(tls) = res.tls else { assert false; return }
+    assert tls.record_count == 1
+    assert tls.has_handshake
+    assert !tls.has_alert
+    assert tls.client_sni == .Some("ex.io")
+}
+
+test "in-order stream behind an OOO gap flushes only when gap closes" {
+    let r = TcpStreamReassembler.new()
+    r.push_segment(seg(.ClientToServer, 100, 0, 0x02, 65535, 0, ""))
+    // Hold a 4096-byte OOO segment behind a 32-byte gap, plus a chained tail segment.
+    let fill: u8 = 'Z'
+    let big = Vec.filled(4096, fill)
+    r.push_segment(seg_bytes(.ClientToServer, 133, 0, 0x18, 65535, 10, move big))
+    r.push_segment(seg(.ClientToServer, 133 + 4096, 0, 0x18, 65535, 20, "END"))
+    assert r.c2s_bytes().len() == 0
+    assert r.buffered_bytes() == 4099
+
+    // Stream 31 single-byte in-order segments that leave the gap open.
+    let base: u8 = 'a'
+    for i in 0..31 {
+        let one: Vec<u8> = [(base + (i % 26).to_u8())]
+        r.push_segment(seg_bytes(.ClientToServer, 101 + i.to_u32(), 0, 0x18, 65535, 30 + i, move one))
+        assert r.c2s_bytes().len() == i + 1
+    }
+    assert r.buffered_bytes() == 31 + 4099
+
+    // Close the gap with the 32nd byte; both buffered OOO segments drain in order.
+    r.push_segment(seg(.ClientToServer, 132, 0, 0x18, 65535, 100, "!"))
+    let out = r.c2s_bytes()
+    let bang: u8 = '!'
+    let ch_e: u8 = 'E'
+    let ch_d: u8 = 'D'
+    assert out.len() == 32 + 4096 + 3
+    assert out[31] == bang
+    assert out[32] == fill
+    assert out[32 + 4095] == fill
+    assert out[32 + 4096] == ch_e
+    assert out[32 + 4098] == ch_d
+    assert r.buffered_bytes() == 32 + 4096 + 3
+    assert r.diagnostics().out_of_order_count == 2
+}

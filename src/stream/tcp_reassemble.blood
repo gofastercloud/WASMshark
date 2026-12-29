@@ -1,0 +1,391 @@
+namespace wasmshark.stream
+
+/// Aggregate memory cap across both reassembled directions and OOO queues (16 MiB).
+pub const MAX_STREAM_BYTES: u64 = 16_777_216
+
+/// Maximum number of buffered out-of-order segments per direction.
+pub const MAX_OOO_SEGMENTS: u64 = 256
+
+/// Maximum number of pending RTT ACK timestamps tracked per direction.
+pub const MAX_PENDING_ACKS: u64 = 128
+
+/// Traffic direction relative to the stream initiator.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    ClientToServer
+    ServerToClient
+}
+
+/// TCP segment input fed into `TcpStreamReassembler.push_segment`.
+pub struct TcpSegmentInput {
+    pub dir: Direction,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: wasmshark.dissect.l4.TcpFlags,
+    pub window: u16,
+    pub ts_ns: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Cumulative TCP stream quality and anomaly diagnostics.
+@derive(Eq, Show)
+pub struct StreamDiagnostics {
+    pub retransmit_count: u32,
+    pub out_of_order_count: u32,
+    pub duplicate_ack_count: u32,
+    pub zero_window_count: u32,
+    pub syn_seen: bool,
+    pub fin_c2s: bool,
+    pub fin_s2c: bool,
+    pub rst_seen: bool,
+    pub truncated: bool,
+    pub rtt_sample_count: u32,
+    pub min_rtt_us: u64,
+    pub max_rtt_us: u64,
+    pub last_rtt_us: u64,
+    pub avg_rtt_us: u64,
+    pub rtt_sum_us: u64,
+}
+
+/// Returns a zero-initialized `StreamDiagnostics`.
+pub fn StreamDiagnostics.empty() -> StreamDiagnostics {
+    StreamDiagnostics {
+        retransmit_count: 0,
+        out_of_order_count: 0,
+        duplicate_ack_count: 0,
+        zero_window_count: 0,
+        syn_seen: false,
+        fin_c2s: false,
+        fin_s2c: false,
+        rst_seen: false,
+        truncated: false,
+        rtt_sample_count: 0,
+        min_rtt_us: 0,
+        max_rtt_us: 0,
+        last_rtt_us: 0,
+        avg_rtt_us: 0,
+        rtt_sum_us: 0,
+    }
+}
+
+priv struct OooSegment {
+    pub seq: u32,
+    pub data: Vec<u8>,
+}
+
+priv struct PendingAck {
+    pub expected_ack: u32,
+    pub ts_ns: u64,
+}
+
+priv struct DirReassembler {
+    pub initialized: bool,
+    pub next_seq: u32,
+    pub data: Vec<u8>,
+    pub ooo: Vec<OooSegment>,
+    pub ooo_bytes: u64,
+    pub pending_acks: Vec<PendingAck>,
+    pub has_last_ack: bool,
+    pub last_ack: u32,
+}
+
+priv fn new_dir() -> DirReassembler {
+    DirReassembler {
+        initialized: false,
+        next_seq: 0,
+        data: [],
+        ooo: [],
+        ooo_bytes: 0,
+        pending_acks: [],
+        has_last_ack: false,
+        last_ack: 0,
+    }
+}
+
+/// Stateful bidirectional TCP stream reassembler with RTT and anomaly diagnostics.
+pub struct TcpStreamReassembler {
+    priv c2s: DirReassembler,
+    priv s2c: DirReassembler,
+    priv diag: StreamDiagnostics,
+    priv max_bytes: u64,
+}
+
+/// Creates a new `TcpStreamReassembler` capped at `MAX_STREAM_BYTES` (16 MiB).
+pub fn TcpStreamReassembler.new() -> TcpStreamReassembler {
+    TcpStreamReassembler.with_max_bytes(MAX_STREAM_BYTES)
+}
+
+/// Creates a new `TcpStreamReassembler` with an explicit aggregate byte cap.
+pub fn TcpStreamReassembler.with_max_bytes(max_bytes: u64) -> TcpStreamReassembler {
+    TcpStreamReassembler {
+        c2s: new_dir(),
+        s2c: new_dir(),
+        diag: StreamDiagnostics.empty(),
+        max_bytes,
+    }
+}
+
+/// Returns a read-only slice of reassembled client-to-server payload bytes.
+/// Note: `r` is a bare-parameter read-only borrow in Blood 0.0.25 (not a value move).
+pub fn TcpStreamReassembler.c2s_bytes(r: TcpStreamReassembler) -> [u8] {
+    r.c2s.data.view_of()
+}
+
+/// Returns a read-only slice of reassembled server-to-client payload bytes.
+/// Note: `r` is a bare-parameter read-only borrow in Blood 0.0.25 (not a value move).
+pub fn TcpStreamReassembler.s2c_bytes(r: TcpStreamReassembler) -> [u8] {
+    r.s2c.data.view_of()
+}
+
+/// Returns a copy of the cumulative stream diagnostics.
+/// Note: `r` is a bare-parameter read-only borrow in Blood 0.0.25 (not a value move).
+pub fn TcpStreamReassembler.diagnostics(r: TcpStreamReassembler) -> StreamDiagnostics {
+    r.diag.clone()
+}
+
+/// Returns `true` when both FINs were observed or a RST terminated the stream.
+/// Note: `r` is a bare-parameter read-only borrow in Blood 0.0.25 (not a value move).
+pub fn TcpStreamReassembler.is_complete(r: TcpStreamReassembler) -> bool {
+    r.diag.rst_seen || (r.diag.fin_c2s && r.diag.fin_s2c)
+}
+
+/// Returns total bytes held across both reassembled buffers and OOO queues.
+pub fn TcpStreamReassembler.buffered_bytes(r: TcpStreamReassembler) -> u64 {
+    r.c2s.data.len() + r.c2s.ooo_bytes + r.s2c.data.len() + r.s2c.ooo_bytes
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+priv fn seq_lt(a: u32, b: u32) -> bool {
+    wasmshark.dissect.session.seq_lt(a, b)
+}
+
+priv fn seq_gt(a: u32, b: u32) -> bool {
+    wasmshark.dissect.session.seq_gt(a, b)
+}
+
+priv fn seq_ge(a: u32, b: u32) -> bool {
+    a == b || seq_gt(a, b)
+}
+
+priv fn record_rtt_sample(mut diag: StreamDiagnostics, sample_us: u64) {
+    diag.last_rtt_us = sample_us
+    diag.rtt_sum_us = std.u64.saturating_add(diag.rtt_sum_us, sample_us)
+    diag.rtt_sample_count += 1
+    if diag.rtt_sample_count == 1 || sample_us < diag.min_rtt_us {
+        diag.min_rtt_us = sample_us
+    }
+    if sample_us > diag.max_rtt_us {
+        diag.max_rtt_us = sample_us
+    }
+    diag.avg_rtt_us = diag.rtt_sum_us / diag.rtt_sample_count.to_u64()
+}
+
+priv fn record_pending_ack(mut dir: DirReassembler, expected_ack: u32, ts_ns: u64) {
+    if dir.pending_acks.len() >= MAX_PENDING_ACKS {
+        let trimmed: Vec<PendingAck> = []
+        for i in 1..dir.pending_acks.len() {
+            // Explicit .clone() on PendingAck Vec index read for ownership clarity.
+            trimmed.push(dir.pending_acks[i].clone())
+        }
+        dir.pending_acks = trimmed
+    }
+    dir.pending_acks.push(PendingAck { expected_ack, ts_ns })
+}
+
+priv fn resolve_acks(mut peer: DirReassembler, ack_num: u32, ack_ts_ns: u64, mut diag: StreamDiagnostics) {
+    let remaining: Vec<PendingAck> = []
+    for i in 0..peer.pending_acks.len() {
+        // Explicit .clone() on PendingAck Vec index read for ownership clarity.
+        let pending = peer.pending_acks[i].clone()
+        if seq_ge(ack_num, pending.expected_ack) {
+            let delta_ns = std.u64.saturating_sub(ack_ts_ns, pending.ts_ns)
+            record_rtt_sample(mut diag, delta_ns / 1000)
+        } else {
+            remaining.push(pending)
+        }
+    }
+    peer.pending_acks = remaining
+}
+
+priv fn append_capped(
+    mut dir: DirReassembler,
+    bytes: [u8],
+    other_total: u64,
+    max_bytes: u64,
+    mut diag: StreamDiagnostics,
+) {
+    let used = dir.data.len() + dir.ooo_bytes + other_total
+    if used >= max_bytes {
+        if !bytes.is_empty() { diag.truncated = true }
+        return
+    }
+    let avail = max_bytes - used
+    let take = if bytes.len() > avail {
+        diag.truncated = true
+        avail
+    } else {
+        bytes.len()
+    }
+    for i in 0..take {
+        dir.data.push(bytes[i])
+    }
+}
+
+priv fn insert_ooo(
+    mut dir: DirReassembler,
+    seq: u32,
+    payload: [u8],
+    other_total: u64,
+    max_bytes: u64,
+    mut diag: StreamDiagnostics,
+) {
+    if payload.is_empty() { return }
+    if dir.ooo.len() >= MAX_OOO_SEGMENTS {
+        diag.truncated = true
+        return
+    }
+    // Charge out-of-order buffered segment bytes against the aggregate MAX_STREAM_BYTES cap.
+    let used = dir.data.len() + dir.ooo_bytes + other_total
+    if used >= max_bytes || payload.len() > max_bytes - used {
+        diag.truncated = true
+        return
+    }
+    let owned: Vec<u8> = []
+    for i in 0..payload.len() {
+        owned.push(payload[i])
+    }
+    dir.ooo_bytes += owned.len()
+    dir.ooo.push(OooSegment { seq, data: owned })
+}
+
+priv fn has_ready_ooo(ooo: Vec<OooSegment>, next_seq: u32) -> bool {
+    for i in 0..ooo.len() {
+        let .Some(seg) = ooo.get_view(i) else { return false }
+        if !seq_gt(seg.seq, next_seq) { return true }
+    }
+    false
+}
+
+priv fn drain_ooo(
+    mut dir: DirReassembler,
+    other_total: u64,
+    max_bytes: u64,
+    mut diag: StreamDiagnostics,
+) {
+    while has_ready_ooo(dir.ooo, dir.next_seq) {
+        // Move segments out without cloning payloads to avoid quadratic copies on the hot path.
+        let pending = std.mem.replace(mut dir.ooo, [])
+        pending.reverse()
+        let keep: Vec<OooSegment> = []
+        while !pending.is_empty() {
+            let .Some(seg) = pending.try_pop() else { break }
+            let seg_end = wrap_add_u32(seg.seq, seg.data.len().to_u32())
+            if !seq_gt(seg.seq, dir.next_seq) {
+                dir.ooo_bytes -= seg.data.len()
+                if seq_gt(seg_end, dir.next_seq) {
+                    let skip = wrap_sub_u32(dir.next_seq, seg.seq).to_u64()
+                    let tail = seg.data[skip..seg.data.len()]
+                    append_capped(mut dir, tail, other_total, max_bytes, mut diag)
+                    dir.next_seq = seg_end
+                }
+            } else {
+                keep.push(move seg)
+            }
+        }
+        dir.ooo = move keep
+    }
+}
+
+priv fn process_payload(
+    mut dir: DirReassembler,
+    seg: TcpSegmentInput,
+    other_total: u64,
+    max_bytes: u64,
+    mut diag: StreamDiagnostics,
+) {
+    let payload = seg.payload.view_of()
+    let syn_len: u32 = if seg.flags.syn { 1 } else { 0 }
+    let fin_len: u32 = if seg.flags.fin { 1 } else { 0 }
+
+    if !dir.initialized {
+        dir.initialized = true
+        dir.next_seq = wrap_add_u32(seg.seq, syn_len)
+    }
+
+    let data_seq = wrap_add_u32(seg.seq, syn_len)
+    let data_len = payload.len().to_u32()
+    let data_end = wrap_add_u32(data_seq, data_len)
+
+    if data_len > 0 {
+        if seq_gt(data_seq, dir.next_seq) {
+            diag.out_of_order_count += 1
+            insert_ooo(mut dir, data_seq, payload, other_total, max_bytes, mut diag)
+        } else if seq_lt(data_seq, dir.next_seq) {
+            diag.retransmit_count += 1
+            if seq_gt(data_end, dir.next_seq) {
+                let skip = wrap_sub_u32(dir.next_seq, data_seq).to_u64()
+                append_capped(mut dir, payload[skip..payload.len()], other_total, max_bytes, mut diag)
+                dir.next_seq = data_end
+                drain_ooo(mut dir, other_total, max_bytes, mut diag)
+            }
+        } else {
+            append_capped(mut dir, payload, other_total, max_bytes, mut diag)
+            dir.next_seq = data_end
+            drain_ooo(mut dir, other_total, max_bytes, mut diag)
+        }
+    }
+
+    if fin_len > 0 && !seq_gt(data_seq, dir.next_seq) && seq_ge(data_end, dir.next_seq) {
+        dir.next_seq = wrap_add_u32(data_end, fin_len)
+    }
+    if syn_len > 0 || data_len > 0 || fin_len > 0 {
+        record_pending_ack(mut dir, dir.next_seq, seg.ts_ns)
+    }
+}
+
+priv fn update_control_and_ack(
+    mut dir: DirReassembler,
+    mut peer: DirReassembler,
+    seg: TcpSegmentInput,
+    mut diag: StreamDiagnostics,
+) {
+    if seg.flags.syn { diag.syn_seen = true }
+    if seg.flags.rst { diag.rst_seen = true }
+    if seg.flags.fin {
+        if seg.dir == .ClientToServer { diag.fin_c2s = true } else { diag.fin_s2c = true }
+    }
+    if seg.window == 0 && !seg.flags.rst {
+        diag.zero_window_count += 1
+    }
+    if seg.flags.ack {
+        let pure_ack = seg.payload.is_empty() && !seg.flags.syn && !seg.flags.fin && !seg.flags.rst
+        if pure_ack && dir.has_last_ack && seg.ack == dir.last_ack {
+            diag.duplicate_ack_count += 1
+        }
+        dir.has_last_ack = true
+        dir.last_ack = seg.ack
+        resolve_acks(mut peer, seg.ack, seg.ts_ns, mut diag)
+    }
+}
+
+/// Processes one TCP segment, updating reassembled byte streams, RTT, and diagnostics.
+pub fn TcpStreamReassembler.push_segment(mut r: TcpStreamReassembler, seg: TcpSegmentInput) {
+    if seg.dir == .ClientToServer {
+        let other_total = r.s2c.data.len() + r.s2c.ooo_bytes
+        update_control_and_ack(mut r.c2s, mut r.s2c, seg, mut r.diag)
+        process_payload(mut r.c2s, seg, other_total, r.max_bytes, mut r.diag)
+    } else {
+        let other_total = r.c2s.data.len() + r.c2s.ooo_bytes
+        update_control_and_ack(mut r.s2c, mut r.c2s, seg, mut r.diag)
+        process_payload(mut r.s2c, seg, other_total, r.max_bytes, mut r.diag)
+    }
+}

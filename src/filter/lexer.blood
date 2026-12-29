@@ -1,0 +1,324 @@
+namespace wasmshark.filter
+
+/// Maximum input byte length accepted by the display-filter lexer.
+pub const MAX_FILTER_LENGTH: u64 = 8192
+
+/// Maximum token count emitted by the display-filter lexer.
+pub const MAX_FILTER_TOKENS: u64 = 1024
+
+/// Maximum nesting depth permitted by the display-filter parser.
+pub const MAX_PARSER_DEPTH: u64 = 64
+
+/// Token classification for Wireshark-style display-filter expressions.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Word
+    Str
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    And
+    Or
+    Not
+    Contains
+    LParen
+    RParen
+}
+
+/// A single lexical token with its byte span inside the original filter input.
+@derive(Eq, Show)
+pub struct FilterToken {
+    pub kind: TokenKind,
+    pub text: str,
+    pub value: str,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Structured diagnostic produced by the display-filter lexer or parser.
+@derive(Eq, Show)
+pub struct FilterDiagnostic {
+    pub message: str,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Output of `tokenize_filter`.
+pub struct TokenizeResult {
+    pub tokens: Vec<FilterToken>,
+    pub diagnostics: Vec<FilterDiagnostic>,
+}
+
+/// Converts ASCII uppercase bytes in `s` to lowercase.
+pub fn to_lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 0x41 && c <= 0x5A {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { std.Malformed => s.clone() }
+}
+
+priv fn push_diag(mut diags: Vec<FilterDiagnostic>, message: str, start: u64, end: u64) {
+    diags.push(FilterDiagnostic { message: message.clone(), start, end })
+}
+
+priv fn push_tok(
+    mut tokens: Vec<FilterToken>,
+    kind: TokenKind,
+    text: str,
+    value: str,
+    start: u64,
+    end: u64,
+) {
+    tokens.push(FilterToken { kind, text: text.clone(), value: value.clone(), start, end })
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    if c >= 0x61 && c <= 0x7A { return true }
+    if c >= 0x41 && c <= 0x5A { return true }
+    if c >= 0x30 && c <= 0x39 { return true }
+    c == 0x5F || c == 0x2E || c == 0x3A || c == 0x2F || c == 0x2D
+}
+
+priv fn word_token_kind(lower: str) -> TokenKind {
+    if lower == "and" { return .And }
+    if lower == "or" { return .Or }
+    if lower == "not" { return .Not }
+    if lower == "contains" { return .Contains }
+    .Word
+}
+
+priv fn slice_owned(input: str, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        b.push_byte(input.byte(i))
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn scan_quoted_string(
+    input: str,
+    start: u64,
+    limit: u64,
+    mut tokens: Vec<FilterToken>,
+    mut diags: Vec<FilterDiagnostic>,
+) -> u64 {
+    let quote = input.byte(start)
+    let val = std.bytes.Bytes.with_capacity(16)
+    let i = start + 1
+    let closed = false
+    while i < limit {
+        let cur = input.byte(i)
+        if cur == 0x5C && i + 1 < limit {
+            val.push_byte(input.byte(i + 1))
+            i += 2
+            continue
+        }
+        if cur == quote {
+            closed = true
+            i += 1
+            break
+        }
+        val.push_byte(cur)
+        i += 1
+    }
+    if !closed {
+        push_diag(mut diags, "Unterminated string literal", start, i)
+    }
+    let decoded = std.text.from_utf8_lossy(val.view_of())
+    let text = slice_owned(input, start, i)
+    push_tok(mut tokens, .Str, text, decoded, start, i)
+    i
+}
+
+priv fn scan_double_op(
+    input: str,
+    i: u64,
+    limit: u64,
+    ch: u8,
+    kind: TokenKind,
+    sym: str,
+    mut tokens: Vec<FilterToken>,
+    mut diags: Vec<FilterDiagnostic>,
+) -> u64 {
+    if i + 1 < limit && input.byte(i + 1) == ch {
+        push_tok(mut tokens, kind, sym, sym, i, i + 2)
+        return i + 2
+    }
+    push_diag(mut diags, "Unexpected single operator; expected '${sym}'", i, i + 1)
+    i + 1
+}
+
+priv fn scan_rel_op(
+    input: str,
+    i: u64,
+    limit: u64,
+    ch: u8,
+    mut tokens: Vec<FilterToken>,
+) -> u64 {
+    let has_eq = i + 1 < limit && input.byte(i + 1) == 0x3D
+    if ch == 0x3C {
+        if has_eq {
+            push_tok(mut tokens, .Lte, "<=", "<=", i, i + 2)
+            return i + 2
+        }
+        push_tok(mut tokens, .Lt, "<", "<", i, i + 1)
+        return i + 1
+    }
+    if has_eq {
+        push_tok(mut tokens, .Gte, ">=", ">=", i, i + 2)
+        return i + 2
+    }
+    push_tok(mut tokens, .Gt, ">", ">", i, i + 1)
+    i + 1
+}
+
+priv fn scan_word(
+    input: str,
+    start: u64,
+    limit: u64,
+    mut tokens: Vec<FilterToken>,
+) -> u64 {
+    let i = start
+    while i < limit && is_word_byte(input.byte(i)) {
+        i += 1
+    }
+    let text = slice_owned(input, start, i)
+    let lower = to_lower_ascii(text)
+    let kind = word_token_kind(lower)
+    push_tok(mut tokens, kind, text, text, start, i)
+    i
+}
+
+priv fn scan_bang(
+    input: str,
+    i: u64,
+    limit: u64,
+    mut tokens: Vec<FilterToken>,
+) -> u64 {
+    if i + 1 < limit && input.byte(i + 1) == 0x3D {
+        push_tok(mut tokens, .Neq, "!=", "!=", i, i + 2)
+        return i + 2
+    }
+    push_tok(mut tokens, .Not, "!", "!", i, i + 1)
+    i + 1
+}
+
+priv fn scan_step(
+    input: str,
+    i: u64,
+    limit: u64,
+    mut tokens: Vec<FilterToken>,
+    mut diags: Vec<FilterDiagnostic>,
+) -> u64 {
+    let ch = input.byte(i)
+    if is_space(ch) { return i + 1 }
+    if ch == 0x28 {
+        push_tok(mut tokens, .LParen, "(", "(", i, i + 1)
+        return i + 1
+    }
+    if ch == 0x29 {
+        push_tok(mut tokens, .RParen, ")", ")", i, i + 1)
+        return i + 1
+    }
+    if ch == 0x21 { return scan_bang(input, i, limit, mut tokens) }
+    if ch == 0x3D { return scan_double_op(input, i, limit, 0x3D, .Eq, "==", mut tokens, mut diags) }
+    if ch == 0x26 { return scan_double_op(input, i, limit, 0x26, .And, "&&", mut tokens, mut diags) }
+    if ch == 0x7C { return scan_double_op(input, i, limit, 0x7C, .Or, "||", mut tokens, mut diags) }
+    if ch == 0x3C || ch == 0x3E { return scan_rel_op(input, i, limit, ch, mut tokens) }
+    if ch == 0x22 || ch == 0x27 { return scan_quoted_string(input, i, limit, mut tokens, mut diags) }
+    if is_word_byte(ch) { return scan_word(input, i, limit, mut tokens) }
+    push_diag(mut diags, "Unexpected character in filter expression", i, i + 1)
+    i + 1
+}
+
+/// Tokenizes a Wireshark-style display-filter string while collecting lexical diagnostics.
+pub fn tokenize_filter(input: str) -> TokenizeResult {
+    let tokens: Vec<FilterToken> = []
+    let diagnostics: Vec<FilterDiagnostic> = []
+    let limit = if input.len() > MAX_FILTER_LENGTH {
+        push_diag(
+            mut diagnostics,
+            "Filter expression exceeds maximum length",
+            MAX_FILTER_LENGTH,
+            input.len(),
+        )
+        MAX_FILTER_LENGTH
+    } else {
+        input.len()
+    }
+
+    let i: u64 = 0
+    while i < limit {
+        if tokens.len() >= MAX_FILTER_TOKENS {
+            push_diag(mut diagnostics, "Filter expression exceeds maximum token count", i, limit)
+            break
+        }
+        i = scan_step(input, i, limit, mut tokens, mut diagnostics)
+    }
+
+    TokenizeResult { tokens, diagnostics }
+}
+
+/// Packs an IPv4 address into a big-endian 32-bit integer for CIDR matching.
+pub fn pack_ipv4(ip: wasmshark.dissect.l2l3.Ipv4Addr) -> u32 {
+    (ip.b0.to_u32() << 24) | (ip.b1.to_u32() << 16) | (ip.b2.to_u32() << 8) | ip.b3.to_u32()
+}
+
+/// Formats an IPv4 address in dotted-quad notation.
+pub fn fmt_ipv4(ip: wasmshark.dissect.l2l3.Ipv4Addr) -> str {
+    "${ip.b0}.${ip.b1}.${ip.b2}.${ip.b3}"
+}
+
+/// Formats an IPv6 address in canonical full hexadecimal group notation.
+pub fn fmt_ipv6(ip: wasmshark.dissect.l2l3.Ipv6Addr) -> str {
+    let b = std.bytes.Bytes.with_capacity(39)
+    let gs: [u16; 8] = [
+        ((ip.hi >> 48) & 0xFFFF).to_u16(),
+        ((ip.hi >> 32) & 0xFFFF).to_u16(),
+        ((ip.hi >> 16) & 0xFFFF).to_u16(),
+        (ip.hi & 0xFFFF).to_u16(),
+        ((ip.lo >> 48) & 0xFFFF).to_u16(),
+        ((ip.lo >> 32) & 0xFFFF).to_u16(),
+        ((ip.lo >> 16) & 0xFFFF).to_u16(),
+        (ip.lo & 0xFFFF).to_u16(),
+    ]
+    for i in 0..8 {
+        if i > 0 { b.push_byte(0x3A) }
+        b.push_hex(gs[i].to_u64(), 4, .Lower)
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Formats a session `IpAddr` (IPv4 or IPv6) as text.
+pub fn fmt_ip_addr(ip: wasmshark.dissect.session.IpAddr) -> str {
+    match ip {
+        .V4(v4) => fmt_ipv4(v4),
+        .V6(v6) => fmt_ipv6(v6),
+    }
+}
+
+/// Parses a dotted-quad IPv4 string into a big-endian 32-bit integer.
+pub fn parse_ipv4_str(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let acc: u32 = 0
+    for i in 0..4 {
+        let oct = std.num.parse_u64(parts[i]) catch { std.Malformed | std.Overflow => return .None }
+        if oct > 255 { return .None }
+        acc = (acc << 8) | oct.to_u32()
+    }
+    .Some(acc)
+}

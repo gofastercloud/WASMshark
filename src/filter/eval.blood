@@ -1,0 +1,394 @@
+namespace wasmshark.filter
+
+/// Optional flow/TLS/ASN enrichment merged into a `PacketRecord`.
+@derive(Eq, Show)
+pub struct PacketEnrichment {
+    pub session: str, pub asn: str, pub asn_org: str,
+    pub has_tcp_rtt: bool, pub tcp_rtt_us: u64,
+    pub has_tls: bool, pub tls_sni: str, pub tls_ja4: str, pub tls_ja4s: str,
+    pub tls_version: str, pub tls_alpn: str, pub tls_pqc: bool, pub tls_posture: str,
+}
+
+/// Returns an empty `PacketEnrichment`.
+pub fn PacketEnrichment.empty() -> PacketEnrichment {
+    PacketEnrichment {
+        session: "", asn: "", asn_org: "", has_tcp_rtt: false, tcp_rtt_us: 0,
+        has_tls: false, tls_sni: "", tls_ja4: "", tls_ja4s: "",
+        tls_version: "", tls_alpn: "", tls_pqc: false, tls_posture: "",
+    }
+}
+
+priv fn posture_label(p: wasmshark.tls.QuantumPosture) -> str {
+    match p {
+        .PQC_PROTECTED => "pqc",
+        .PQC_OFFERED_CLASSICAL_SELECTED => "offered",
+        .CLASSICAL_HNDL_EXPOSED => "classical",
+        .WEAK_OR_DEPRECATED => "weak",
+    }
+}
+
+priv fn tls_ver_label(v: Option<wasmshark.tls.TlsVersion>) -> str {
+    let .Some(ver) = v else { return "" }
+    match ver {
+        .Tls10 => "TLSv1.0", .Tls11 => "TLSv1.1", .Tls12 => "TLSv1.2",
+        .Tls13 => "TLSv1.3", .Unknown(_) => "unknown",
+    }
+}
+
+/// Builds a `PacketEnrichment` from a `TlsDissectionResult`.
+pub fn PacketEnrichment.from_tls(t: wasmshark.tls.TlsDissectionResult) -> PacketEnrichment {
+    let e = PacketEnrichment.empty()
+    e.has_tls = true
+    if t.ja4 is .Some(j) { e.tls_ja4 = j.fingerprint.clone() }
+    if t.ja4s is .Some(js) { e.tls_ja4s = js.fingerprint.clone() }
+    if t.client_hello is .Some(ch) {
+        if !ch.extensions.sni.is_empty() { e.tls_sni = ch.extensions.sni[0].clone() }
+        if !ch.extensions.alpn.is_empty() { e.tls_alpn = ch.extensions.alpn[0].clone() }
+    }
+    if e.tls_alpn.is_empty() && t.server_hello is .Some(sh) {
+        if !sh.extensions.alpn.is_empty() { e.tls_alpn = sh.extensions.alpn[0].clone() }
+    }
+    if e.tls_alpn.is_empty() && t.encrypted_extensions is .Some(ee) {
+        if !ee.extensions.alpn.is_empty() { e.tls_alpn = ee.extensions.alpn[0].clone() }
+    }
+    e.tls_pqc = t.posture.has_pqc_kem_negotiated || t.posture.has_pqc_signature
+    e.tls_posture = posture_label(t.posture.posture)
+    e.tls_version = tls_ver_label(t.posture.negotiated_version)
+    e
+}
+
+/// Flat packet record evaluated by compiled display-filter predicates.
+pub struct PacketRecord {
+    pub session: str, pub proto: str, pub frame_len: u64,
+    pub has_ip: bool, pub ip_src: str, pub ip_dst: str, pub ip_ttl: u8,
+    pub has_ipv4: bool, pub src_ipv4: u32, pub dst_ipv4: u32,
+    pub asn: str, pub asn_org: str,
+    pub has_tcp: bool, pub tcp_srcport: u16, pub tcp_dstport: u16,
+    pub tcp_len: u64, pub tcp_window: u16,
+    pub tcp_syn: bool, pub tcp_ack: bool, pub tcp_fin: bool, pub tcp_rst: bool,
+    pub tcp_psh: bool, pub tcp_retransmit: bool,
+    pub has_tcp_rtt: bool, pub tcp_rtt_us: u64,
+    pub has_udp: bool, pub udp_srcport: u16, pub udp_dstport: u16, pub udp_len: u64,
+    pub has_icmp: bool, pub icmp_type: u8, pub icmp_code: u8, pub has_arp: bool,
+    pub has_tls: bool, pub tls_sni: str, pub tls_ja4: str, pub tls_ja4s: str,
+    pub tls_version: str, pub tls_alpn: str, pub tls_pqc: bool, pub tls_posture: str,
+    pub has_dns: bool, pub dns_qname: str, pub dns_rcode: u8,
+    pub dns_entropy: f64, pub dns_tunnelling: bool,
+    pub has_http: bool, pub http_method: str, pub http_host: str,
+    pub http_uri: str, pub http_status: u16, pub has_quic: bool,
+}
+
+/// Returns a zero-initialized `PacketRecord`.
+pub fn PacketRecord.empty() -> PacketRecord {
+    PacketRecord {
+        session: "", proto: "", frame_len: 0,
+        has_ip: false, ip_src: "", ip_dst: "", ip_ttl: 0,
+        has_ipv4: false, src_ipv4: 0, dst_ipv4: 0, asn: "", asn_org: "",
+        has_tcp: false, tcp_srcport: 0, tcp_dstport: 0, tcp_len: 0, tcp_window: 0,
+        tcp_syn: false, tcp_ack: false, tcp_fin: false, tcp_rst: false, tcp_psh: false,
+        tcp_retransmit: false, has_tcp_rtt: false, tcp_rtt_us: 0,
+        has_udp: false, udp_srcport: 0, udp_dstport: 0, udp_len: 0,
+        has_icmp: false, icmp_type: 0, icmp_code: 0, has_arp: false,
+        has_tls: false, tls_sni: "", tls_ja4: "", tls_ja4s: "", tls_version: "",
+        tls_alpn: "", tls_pqc: false, tls_posture: "",
+        has_dns: false, dns_qname: "", dns_rcode: 0, dns_entropy: 0.0, dns_tunnelling: false,
+        has_http: false, http_method: "", http_host: "", http_uri: "", http_status: 0,
+        has_quic: false,
+    }
+}
+
+priv fn apply_enrichment(mut rec: PacketRecord, e: PacketEnrichment) {
+    if !e.session.is_empty() { rec.session = e.session.clone() }
+    rec.asn = e.asn.clone(); rec.asn_org = e.asn_org.clone()
+    rec.has_tcp_rtt = e.has_tcp_rtt; rec.tcp_rtt_us = e.tcp_rtt_us
+    if !e.has_tls { return }
+    rec.has_tls = true; rec.proto = "tls"
+    rec.tls_sni = e.tls_sni.clone(); rec.tls_ja4 = e.tls_ja4.clone()
+    rec.tls_ja4s = e.tls_ja4s.clone(); rec.tls_version = e.tls_version.clone()
+    rec.tls_alpn = e.tls_alpn.clone(); rec.tls_pqc = e.tls_pqc
+    rec.tls_posture = e.tls_posture.clone()
+}
+
+priv fn apply_network(mut rec: PacketRecord, net: wasmshark.dissect.pipeline.NetworkSummary) {
+    match net {
+        .None => {}
+        .Arp(_) => { rec.has_arp = true; rec.proto = "arp" }
+        .Ipv4(v4) => {
+            rec.has_ip = true; rec.has_ipv4 = true
+            rec.ip_src = fmt_ipv4(v4.src_ip); rec.ip_dst = fmt_ipv4(v4.dst_ip)
+            rec.src_ipv4 = pack_ipv4(v4.src_ip); rec.dst_ipv4 = pack_ipv4(v4.dst_ip)
+            rec.ip_ttl = v4.ttl
+        }
+        .Ipv6(v6) => {
+            rec.has_ip = true
+            rec.ip_src = fmt_ipv6(v6.src_ip); rec.ip_dst = fmt_ipv6(v6.dst_ip)
+            rec.ip_ttl = v6.hop_limit
+        }
+    }
+}
+
+priv fn apply_transport(mut rec: PacketRecord, tr: wasmshark.dissect.pipeline.TransportSummary) {
+    match tr {
+        .None => {}
+        .Tcp(t) => {
+            rec.has_tcp = true; rec.proto = "tcp"
+            rec.tcp_srcport = t.src_port; rec.tcp_dstport = t.dst_port
+            rec.tcp_len = t.payload_len; rec.tcp_window = t.window
+            rec.tcp_syn = t.flags.syn; rec.tcp_ack = t.flags.ack
+            rec.tcp_fin = t.flags.fin; rec.tcp_rst = t.flags.rst; rec.tcp_psh = t.flags.psh
+        }
+        .Udp(u) => {
+            rec.has_udp = true; rec.proto = "udp"
+            rec.udp_srcport = u.src_port; rec.udp_dstport = u.dst_port; rec.udp_len = u.payload_len
+        }
+        .Icmp(i) => { rec.has_icmp = true; rec.proto = "icmp"; rec.icmp_type = i.icmp_type; rec.icmp_code = i.code }
+    }
+}
+
+priv fn apply_app(mut rec: PacketRecord, app: wasmshark.dissect.pipeline.AppSummary) {
+    match app {
+        .None => {}
+        .Http2Preface => { rec.has_http = true; rec.proto = "http" }
+        .Quic(_) => { rec.has_quic = true; rec.proto = "quic" }
+        .Dns(d) => {
+            rec.has_dns = true; rec.proto = "dns"
+            if !d.questions.is_empty() { rec.dns_qname = d.questions[0].qname.clone() }
+            rec.dns_rcode = d.header.flags.rcode
+            rec.dns_entropy = d.anomalies.max_label_entropy_x100.to_f64() / 100.0
+            rec.dns_tunnelling = d.anomalies.tunnelling_suspected
+        }
+        .Http1(h) => {
+            rec.has_http = true; rec.proto = "http"
+            if h.method is .Some(m) { rec.http_method = m.clone() }
+            if h.target is .Some(t) { rec.http_uri = t.clone() }
+            if h.status_code is .Some(code) { rec.http_status = code }
+            for hdr in h.headers {
+                if to_lower_ascii(hdr.name) == "host" { rec.http_host = hdr.value.clone(); break }
+            }
+        }
+    }
+}
+
+/// Converts a `PacketSummary` plus optional `PacketEnrichment` into a `PacketRecord`.
+pub fn PacketRecord.from_summary_enriched(
+    s: wasmshark.dissect.pipeline.PacketSummary,
+    frame_len: u64,
+    enrich: PacketEnrichment,
+) -> PacketRecord {
+    let rec = PacketRecord.empty()
+    rec.frame_len = frame_len
+    apply_network(mut rec, s.network)
+    apply_transport(mut rec, s.transport)
+    if s.flow is .Some(f) {
+        rec.tcp_retransmit = f.tcp_retransmission
+        rec.session = "${fmt_ip_addr(f.key.ip_a)}:${f.key.port_a}-${fmt_ip_addr(f.key.ip_b)}:${f.key.port_b}/${f.key.proto}"
+    }
+    apply_app(mut rec, s.app)
+    apply_enrichment(mut rec, enrich)
+    rec
+}
+
+/// Converts a `PacketSummary` into a `PacketRecord` with session and flow fields populated.
+pub fn PacketRecord.from_summary(s: wasmshark.dissect.pipeline.PacketSummary, frame_len: u64) -> PacketRecord {
+    PacketRecord.from_summary_enriched(s, frame_len, PacketEnrichment.empty())
+}
+
+/// Converts a `PipelineTlsSummary` into a `PacketRecord` with all TLS enrichment populated.
+pub fn PacketRecord.from_pipeline_tls(ps: wasmshark.tls.PipelineTlsSummary, frame_len: u64) -> PacketRecord {
+    let enrich = if ps.tls is .Some(t) { PacketEnrichment.from_tls(t) } else { PacketEnrichment.empty() }
+    PacketRecord.from_summary_enriched(ps.packet, frame_len, enrich)
+}
+
+priv fn match_cidr_v4(rec: PacketRecord, cidr: str) -> bool {
+    if !rec.has_ipv4 { return false }
+    let parts = cidr.split("/")
+    if parts.len() != 2 { return false }
+    let .Some(net) = parse_ipv4_str(parts[0].clone()) else { return false }
+    let prefix = std.num.parse_u64(parts[1]) catch { std.Malformed | std.Overflow => return false }
+    if prefix > 32 { return false }
+    let mask: u32 = if prefix == 0 { 0 } else { 0xFFFF_FFFF << (32 - prefix.to_u32()) }
+    ((rec.src_ipv4 & mask) == (net & mask)) || ((rec.dst_ipv4 & mask) == (net & mask))
+}
+
+priv fn read_str_field(rec: PacketRecord, field: str) -> Option<str> {
+    match field {
+        "session" => .Some(rec.session.clone()), "proto" => .Some(rec.proto.clone()),
+        "asn" => .Some(rec.asn.clone()), "asn.org" => .Some(rec.asn_org.clone()),
+        "tls.sni" => if rec.has_tls { .Some(rec.tls_sni.clone()) } else { .None },
+        "tls.ja4" => if rec.has_tls { .Some(rec.tls_ja4.clone()) } else { .None },
+        "tls.ja4s" => if rec.has_tls { .Some(rec.tls_ja4s.clone()) } else { .None },
+        "tls.version" => if rec.has_tls { .Some(rec.tls_version.clone()) } else { .None },
+        "tls.alpn" => if rec.has_tls { .Some(rec.tls_alpn.clone()) } else { .None },
+        "tls.posture" => if rec.has_tls { .Some(rec.tls_posture.clone()) } else { .None },
+        "dns.qname" => if rec.has_dns { .Some(rec.dns_qname.clone()) } else { .None },
+        "http.method" => if rec.has_http { .Some(rec.http_method.clone()) } else { .None },
+        "http.host" => if rec.has_http { .Some(rec.http_host.clone()) } else { .None },
+        "http.uri" => if rec.has_http { .Some(rec.http_uri.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn read_int_field(rec: PacketRecord, field: str) -> Option<i64> {
+    // Gate TCP/UDP fields strictly on has_tcp/has_udp so UDP/443 never matches tcp.dstport==443.
+    match field {
+        "frame.len" => .Some(rec.frame_len.to_i64()),
+        "ip.ttl" => if rec.has_ip { .Some(rec.ip_ttl.to_i64()) } else { .None },
+        "tcp.srcport" => if rec.has_tcp { .Some(rec.tcp_srcport.to_i64()) } else { .None },
+        "tcp.dstport" => if rec.has_tcp { .Some(rec.tcp_dstport.to_i64()) } else { .None },
+        "tcp.len" => if rec.has_tcp { .Some(rec.tcp_len.to_i64()) } else { .None },
+        "tcp.window" => if rec.has_tcp { .Some(rec.tcp_window.to_i64()) } else { .None },
+        "tcp.rtt_us" => if rec.has_tcp_rtt { .Some(rec.tcp_rtt_us.to_i64()) } else { .None },
+        "udp.srcport" => if rec.has_udp { .Some(rec.udp_srcport.to_i64()) } else { .None },
+        "udp.dstport" => if rec.has_udp { .Some(rec.udp_dstport.to_i64()) } else { .None },
+        "udp.len" => if rec.has_udp { .Some(rec.udp_len.to_i64()) } else { .None },
+        "icmp.type" => if rec.has_icmp { .Some(rec.icmp_type.to_i64()) } else { .None },
+        "icmp.code" => if rec.has_icmp { .Some(rec.icmp_code.to_i64()) } else { .None },
+        "dns.rcode" => if rec.has_dns { .Some(rec.dns_rcode.to_i64()) } else { .None },
+        "http.status" => if rec.has_http { .Some(rec.http_status.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn read_bool_field(rec: PacketRecord, field: str) -> Option<bool> {
+    match field {
+        "tcp" => .Some(rec.has_tcp), "udp" => .Some(rec.has_udp),
+        "icmp" => .Some(rec.has_icmp), "arp" => .Some(rec.has_arp),
+        "tls" => .Some(rec.has_tls), "dns" => .Some(rec.has_dns),
+        "http" => .Some(rec.has_http), "quic" => .Some(rec.has_quic),
+        "tcp.flags.syn" => .Some(rec.has_tcp && rec.tcp_syn),
+        "tcp.flags.ack" => .Some(rec.has_tcp && rec.tcp_ack),
+        "tcp.flags.fin" => .Some(rec.has_tcp && rec.tcp_fin),
+        "tcp.flags.rst" => .Some(rec.has_tcp && rec.tcp_rst),
+        "tcp.flags.psh" => .Some(rec.has_tcp && rec.tcp_psh),
+        "tcp.retransmit" => .Some(rec.has_tcp && rec.tcp_retransmit),
+        "tls.pqc" => .Some(rec.has_tls && rec.tls_pqc),
+        "dns.tunnelling" => .Some(rec.has_dns && rec.dns_tunnelling),
+        _ => .None,
+    }
+}
+
+priv fn cmp_i64(a: i64, b: i64, op: CmpOp) -> bool {
+    match op { .Eq => a == b, .Neq => a != b, .Lt => a < b, .Lte => a <= b, .Gt => a > b, .Gte => a >= b, .Contains => false }
+}
+
+priv fn cmp_f64(a: f64, b: f64, op: CmpOp) -> bool {
+    match op { .Eq => a == b, .Neq => a != b, .Lt => a < b, .Lte => a <= b, .Gt => a > b, .Gte => a >= b, .Contains => false }
+}
+
+priv fn cmp_str(actual: str, target: str, op: CmpOp) -> bool {
+    match op {
+        .Eq => actual == target, .Neq => actual != target,
+        .Contains => to_lower_ascii(actual).contains(to_lower_ascii(target)), _ => false,
+    }
+}
+
+@derive(Copy)
+priv enum EvalOutcome { Matched(bool), InvalidField }
+
+priv fn eval_port_field(rec: PacketRecord, field: str, op: CmpOp, target: i64) -> Option<bool> {
+    if field == "port" {
+        if !rec.has_tcp && !rec.has_udp { return .Some(false) }
+        let m = (rec.has_tcp && (rec.tcp_srcport.to_i64() == target || rec.tcp_dstport.to_i64() == target))
+            || (rec.has_udp && (rec.udp_srcport.to_i64() == target || rec.udp_dstport.to_i64() == target))
+        return .Some(if op == .Neq { !m } else if op == .Eq { m } else { false })
+    }
+    if field == "tcp.port" {
+        if !rec.has_tcp { return .Some(false) }
+        let m = rec.tcp_srcport.to_i64() == target || rec.tcp_dstport.to_i64() == target
+        return .Some(if op == .Neq { !m } else if op == .Eq { m } else { false })
+    }
+    if field == "udp.port" {
+        if !rec.has_udp { return .Some(false) }
+        let m = rec.udp_srcport.to_i64() == target || rec.udp_dstport.to_i64() == target
+        return .Some(if op == .Neq { !m } else if op == .Eq { m } else { false })
+    }
+    .None
+}
+
+priv fn eval_cmp_bool_field(rec: PacketRecord, field: str, op: CmpOp, val: FilterValue) -> EvalOutcome {
+    // Fail closed on unrecognised field names so `not unknown == true` never flips to true.
+    let .Some(actual) = read_bool_field(rec, field) else { return .InvalidField }
+    let .Bool(expected) = val else { return .Matched(false) }
+    match op { .Eq => .Matched(actual == expected), .Neq => .Matched(actual != expected), _ => .Matched(false) }
+}
+
+priv fn eval_comparison(rec: PacketRecord, field: str, op: CmpOp, val: FilterValue) -> EvalOutcome {
+    let kind = field_kind(field)
+    if kind == .Unknown { return .InvalidField }
+    if kind == .Bool { return eval_cmp_bool_field(rec, field, op, val) }
+    if kind == .Ip || kind == .Cidr {
+        let .Str(t) = val else { return .Matched(false) }
+        let m = match field {
+            "ip" => rec.has_ip && (rec.ip_src == t || rec.ip_dst == t),
+            "ip.src" => rec.has_ip && rec.ip_src == t,
+            "ip.dst" => rec.has_ip && rec.ip_dst == t,
+            "net" => match_cidr_v4(rec, t),
+            _ => return .InvalidField,
+        }
+        return .Matched(if op == .Neq { !m } else { m })
+    }
+    if kind == .Str {
+        let .Str(t) = val else { return .Matched(false) }
+        let .Some(a) = read_str_field(rec, field) else { return .Matched(false) }
+        return .Matched(cmp_str(a, t, op))
+    }
+    if kind == .Float {
+        if !rec.has_dns { return .Matched(false) }
+        let t = match val { .Float(f) => f, .Int(i) => i.to_f64(), _ => return .Matched(false) }
+        return .Matched(cmp_f64(rec.dns_entropy, t, op))
+    }
+    let .Int(t) = val else { return .Matched(false) }
+    if eval_port_field(rec, field, op, t) is .Some(m) { return .Matched(m) }
+    let .Some(a) = read_int_field(rec, field) else { return .Matched(false) }
+    .Matched(cmp_i64(a, t, op))
+}
+
+priv fn eval_node(expr: FilterExpr, idx: u64, rec: PacketRecord) -> EvalOutcome {
+    if idx >= expr.nodes.len() { return .InvalidField }
+    match expr.nodes[idx].clone() {
+        .Flag { field } => {
+            let .Some(b) = read_bool_field(rec, field) else { return .InvalidField }
+            .Matched(b)
+        }
+        .Comparison { field, op, value } => eval_comparison(rec, field, op, value),
+        .Not { operand } => match eval_node(expr, operand, rec) {
+            .Matched(b) => .Matched(!b), .InvalidField => .InvalidField,
+        },
+        .Logical { op, left, right } => {
+            let .Matched(lb) = eval_node(expr, left, rec) else { return .InvalidField }
+            if op == .And && !lb { return .Matched(false) }
+            if op == .Or && lb { return .Matched(true) }
+            eval_node(expr, right, rec)
+        }
+    }
+}
+
+/// Evaluates a parsed `FilterExpr` against `rec`, failing closed (`false`) on unknown fields.
+pub fn eval_expr(expr: FilterExpr, rec: PacketRecord) -> bool {
+    match eval_node(expr, expr.root, rec) { .Matched(b) => b, .InvalidField => false }
+}
+
+/// Compiled display filter ready for fast repeated evaluation.
+pub struct CompiledFilter { pub ok: bool, pub expr: Option<FilterExpr>, pub diagnostics: Vec<FilterDiagnostic> }
+
+/// Parses and compiles a display-filter string; empty filters match all packets.
+pub fn compile_filter(input: str) -> CompiledFilter {
+    if input.trim().is_empty() { return CompiledFilter { ok: true, expr: .None, diagnostics: [] } }
+    let parsed = parse_filter(input)
+    CompiledFilter { ok: parsed.diagnostics.is_empty() && parsed.expr.is_some(), expr: parsed.expr, diagnostics: parsed.diagnostics }
+}
+
+/// Evaluates `cf` against `rec`; invalid filters always fail closed (`false`).
+pub fn CompiledFilter.matches(cf: CompiledFilter, rec: PacketRecord) -> bool {
+    if !cf.ok { return false }
+    let .Some(expr) = cf.expr else { return true }
+    eval_expr(expr, rec)
+}
+
+/// Returns the indices of all records in `records` matching `cf`.
+pub fn filter_packets(cf: CompiledFilter, records: [PacketRecord]) -> Vec<u64> {
+    let matched: Vec<u64> = []
+    if !cf.ok { return matched }
+    for i in 0..records.len() { if cf.matches(records[i]) { matched.push(i) } }
+    matched
+}
