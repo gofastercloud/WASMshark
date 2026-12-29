@@ -5,11 +5,11 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repo_root}"
 
 BLOOD_DB="${BLOOD_DB:-${PWD}/.blood-db}"
-mkdir -p web/public/wasm
+mkdir -p dist
 
-# Blood v0.0.23 rejects the BLOOD_DB env var when it points inside the checkout,
+# Blood rejects the BLOOD_DB env var when it points inside the checkout,
 # whereas `--db` supports an in-repo hermetic store (`.blood-db/`, gitignored).
-env -u BLOOD_DB blood --db "${BLOOD_DB}" build wasmshark \
+env -u BLOOD_DB blood --db "${BLOOD_DB}" build bordersquirrel_wireglass \
   --target wasm32 \
   --emit cdylib \
-  -o web/public/wasm/wasmshark.wasm
+  -o dist/wireglass.wasm
