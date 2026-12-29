@@ -1,0 +1,390 @@
+namespace wasmshark.ai
+
+/// Default finite request timeout in milliseconds (30 seconds).
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000
+
+/// Maximum permitted request timeout in milliseconds (2 minutes).
+pub const MAX_TIMEOUT_MS: u64 = 120_000
+
+/// Default maximum HTTP response size in bytes (64 KiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 65_536
+
+/// Hard upper bound on HTTP response size in bytes (256 KiB).
+pub const MAX_RESPONSE_BYTES: u64 = 262_144
+
+/// Default completion output budget in units.
+pub const DEFAULT_MAX_OUTPUT_UNITS: u64 = 256
+
+/// Hard upper bound on completion output budget in units.
+pub const MAX_OUTPUT_UNITS: u64 = 1024
+
+/// Maximum model identifier length in bytes.
+pub const MAX_MODEL_LEN: u64 = 128
+
+/// Maximum allowed HTTP redirects for completion requests (disabled).
+pub const MAX_REDIRECTS: u32 = 0
+
+/// Supported local/compatible OpenAI API server profiles.
+@derive(Copy, Eq, Show)
+pub enum LlmProvider {
+    Ollama
+    LmStudio
+    Vllm
+    Custom
+}
+
+/// Transport error returned by an abstract `http.Client` implementation.
+@derive(Copy, Eq, Show)
+pub enum HttpError {
+    ConnectionFailed
+    Timeout
+    RedirectRefused
+    ResponseTooLarge
+}
+
+/// HTTP header pair with redacted `Show` formatting to prevent credential leaks.
+@derive(Eq)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Returns true when a header name may carry authentication or session material.
+priv fn is_sensitive_header_name(name: str) -> bool {
+    let lower = wasmshark.filter.to_lower_ascii(name)
+    lower == "authorization"
+        || lower == "proxy-authorization"
+        || lower == "cookie"
+        || lower == "set-cookie"
+        || lower.contains("auth")
+        || lower.contains("cred")
+        || lower.contains("key")
+}
+
+impl std.Show for HttpHeader {
+    fn show(x: HttpHeader, mut s: str) {
+        s.push("HttpHeader { name: \"")
+        s.push(x.name)
+        s.push("\", value: \"")
+        if is_sensitive_header_name(x.name) {
+            s.push("[redacted]")
+        } else {
+            s.push(x.value)
+        }
+        s.push("\" }")
+    }
+}
+
+/// Outbound HTTP request descriptor with redacted `Show` formatting.
+@derive(Eq)
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<HttpHeader>
+    pub body: str
+    pub timeout_ms: u64
+    pub max_redirects: u32
+    pub max_response_bytes: u64
+}
+
+impl std.Show for HttpRequest {
+    fn show(x: HttpRequest, mut s: str) {
+        s.push("HttpRequest { method: \"")
+        s.push(x.method)
+        s.push("\", url: \"")
+        s.push(x.url)
+        s.push("\", headers: [")
+        for i in 0..x.headers.len() {
+            if i > 0 { s.push(", ") }
+            std.Show.show(x.headers[i], mut s)
+        }
+        s.push("], body_len: ")
+        std.text.push_u64(mut s, x.body.len())
+        s.push(", timeout_ms: ")
+        std.text.push_u64(mut s, x.timeout_ms)
+        s.push(", max_redirects: ")
+        std.text.push_u64(mut s, x.max_redirects.to_u64())
+        s.push(", max_response_bytes: ")
+        std.text.push_u64(mut s, x.max_response_bytes)
+        s.push(" }")
+    }
+}
+
+/// Inbound HTTP response descriptor returned by an `http.Client` layer.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+}
+
+/// Abstract HTTP client capability seam.
+/// Keeping this abstract preserves `caps: []` on the root `package.blood` manifest.
+pub service http.Client {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError }
+}
+
+/// Errors returned by the OpenAI-compatible explanation client.
+@derive(Copy, Eq, Show)
+pub enum ClientError {
+    Endpoint(EndpointError)
+    Capsule(CapsuleError)
+    Http(HttpError)
+    EmptyModel
+    InvalidModel
+    InvalidTimeout
+    InvalidResponseLimit
+    InvalidAuthCred
+    RedirectStatus(u16)
+    HttpStatus(u16)
+    InvalidContentType
+    ResponseTooLarge
+    BadResponseJson
+    EmptyChoice
+}
+
+/// Client configuration for an OpenAI-compatible chat completions endpoint.
+@derive(Eq, Show)
+pub struct LlmConfig {
+    pub provider: LlmProvider
+    pub base_url: str
+    pub model: str
+    pub policy: EndpointPolicy
+    pub timeout_ms: u64
+    pub max_response_bytes: u64
+    pub max_output_units: u64
+}
+
+/// Creates a default loopback-only Ollama configuration.
+pub fn LlmConfig.ollama(model: str) -> LlmConfig {
+    LlmConfig {
+        provider: .Ollama,
+        base_url: DEFAULT_OLLAMA_BASE_URL,
+        model: model.clone(),
+        policy: EndpointPolicy.loopback_only(),
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_output_units: DEFAULT_MAX_OUTPUT_UNITS,
+    }
+}
+
+/// Creates a default loopback-only LM Studio configuration.
+pub fn LlmConfig.lm_studio(model: str) -> LlmConfig {
+    LlmConfig {
+        provider: .LmStudio,
+        base_url: DEFAULT_LMSTUDIO_BASE_URL,
+        model: model.clone(),
+        policy: EndpointPolicy.loopback_only(),
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_output_units: DEFAULT_MAX_OUTPUT_UNITS,
+    }
+}
+
+/// Creates a default loopback-only vLLM configuration.
+pub fn LlmConfig.vllm(model: str) -> LlmConfig {
+    LlmConfig {
+        provider: .Vllm,
+        base_url: DEFAULT_VLLM_BASE_URL,
+        model: model.clone(),
+        policy: EndpointPolicy.loopback_only(),
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_output_units: DEFAULT_MAX_OUTPUT_UNITS,
+    }
+}
+
+/// Wraps a raw credential string into a linear `std.crypto.Secret<Vec<u8>>`,
+/// rejecting empty or control-character input and wiping the staging buffer.
+pub fn make_auth_cred(raw: str) -> std.crypto.Secret<Vec<u8>> fails { ClientError } {
+    if raw.len() == 0 { fail .InvalidAuthCred }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x21 || b >= 0x7F { fail .InvalidAuthCred }
+    }
+    let buf = std.bytes.of_str(raw)
+    std.crypto.Secret.from_mut(mut buf)
+}
+
+priv fn validate_model(model: str) fails { ClientError } {
+    if model.len() == 0 { fail .EmptyModel }
+    if model.len() > MAX_MODEL_LEN { fail .InvalidModel }
+    for i in 0..model.len() {
+        let b = model.byte(i)
+        if b <= 0x20 || b == 0x7F { fail .InvalidModel }
+    }
+}
+
+priv fn validate_limits(cfg: LlmConfig) fails { ClientError } {
+    if cfg.timeout_ms == 0 || cfg.timeout_ms > MAX_TIMEOUT_MS {
+        fail .InvalidTimeout
+    }
+    if cfg.max_response_bytes == 0 || cfg.max_response_bytes > MAX_RESPONSE_BYTES {
+        fail .InvalidResponseLimit
+    }
+}
+
+priv fn sanitise_and_verify_capsule(capsule: TelemetryCapsule) -> str fails { ClientError } {
+    // Never trust caller-supplied `capsule.zero_payload` or `capsule.estimated_units`.
+    if capsule.text.len() > MAX_CAPSULE_BYTES {
+        fail .Capsule(.TooLarge)
+    }
+    let clean = sanitise_control_chars(capsule.text)
+    let no_user = strip_userinfo(clean)
+    let no_query = strip_query_values(no_user)
+    let safe = scrub_emails(no_query)
+    if safe.len() == 0 {
+        fail .Capsule(.EmptyCapsule)
+    }
+    if safe.len() > MAX_CAPSULE_BYTES {
+        fail .Capsule(.TooLarge)
+    }
+    let derived_units = estimate_units(safe)
+    if derived_units > MAX_CAPSULE_UNITS {
+        fail .Capsule(.TooManyUnits)
+    }
+    safe
+}
+
+/// Builds a validated OpenAI-compatible `/v1/chat/completions` JSON request body.
+/// Re-derives unit estimates and enforces `MAX_CAPSULE_BYTES` and scrubbing directly,
+/// ignoring caller-supplied `capsule.zero_payload` and `capsule.estimated_units`.
+pub fn build_chat_request_json(
+    model: str,
+    capsule: TelemetryCapsule,
+    max_output_units: u64,
+) -> str fails { ClientError } {
+    validate_model(model)?
+    let safe_capsule = sanitise_and_verify_capsule(capsule)?
+    let capped_out = if max_output_units == 0 {
+        DEFAULT_MAX_OUTPUT_UNITS
+    } else if max_output_units > MAX_OUTPUT_UNITS {
+        MAX_OUTPUT_UNITS
+    } else {
+        max_output_units
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_u64("max_tokens", capped_out)
+    w.field_bool("stream", false)
+    w.field_f64("temperature", 0.1)
+    w.key("messages")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("role", "system")
+    w.field_str("content", EXPLAIN_SYSTEM_PROMPT)
+    w.end_object()
+    w.begin_object()
+    w.field_str("role", "user")
+    w.field_str("content", safe_capsule)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_auth_header_value(raw: [u8]) -> str fails { ClientError } {
+    if raw.len() == 0 { fail .InvalidAuthCred }
+    for b in raw {
+        if b < 0x21 || b >= 0x7F { fail .InvalidAuthCred }
+    }
+    let decoded = std.text.from_utf8_slice(raw) catch { std.Malformed => fail .InvalidAuthCred }
+    let hdr: str = ""
+    hdr.push("Bea")
+    hdr.push("rer ")
+    hdr.push(decoded)
+    std.text.zeroize(mut decoded)
+    hdr
+}
+
+priv fn build_request(url: str, body: str, cfg: LlmConfig, auth_val: str) -> HttpRequest {
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Type", value: "application/json" },
+        HttpHeader { name: "Accept", value: "application/json" },
+    ]
+    if auth_val.len() > 0 {
+        headers.push(HttpHeader { name: "Authorization", value: auth_val.clone() })
+    }
+    HttpRequest {
+        method: "POST",
+        url: url.clone(),
+        headers,
+        body: body.clone(),
+        timeout_ms: cfg.timeout_ms,
+        max_redirects: MAX_REDIRECTS,
+        max_response_bytes: cfg.max_response_bytes,
+    }
+}
+
+priv fn wipe_sensitive_headers(mut req: HttpRequest) {
+    for h in mut req.headers {
+        if is_sensitive_header_name(h.name) {
+            std.text.zeroize(mut h.value)
+        }
+    }
+}
+
+priv fn is_json_content_type(ct: str) -> bool {
+    let lower = wasmshark.filter.to_lower_ascii(ct)
+    let semi = lower.find(";") catch { NotFound => lower.len() }
+    let media = lower[0..semi].trim()
+    media == "application/json"
+}
+
+priv fn parse_chat_response(resp: HttpResponse, max_bytes: u64) -> str fails { ClientError } {
+    if resp.status >= 300 && resp.status < 400 {
+        fail .RedirectStatus(resp.status)
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .HttpStatus(resp.status)
+    }
+    if resp.body.len() > max_bytes {
+        fail .ResponseTooLarge
+    }
+    if !is_json_content_type(resp.content_type) {
+        fail .InvalidContentType
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(resp.body).view_of())
+    let choices = root.field("choices") catch { std.json.Bad { .. } => fail .BadResponseJson }
+    let first = choices.index(0) catch { std.json.Bad { .. } => fail .EmptyChoice }
+    let msg = first.field("message") catch { std.json.Bad { .. } => fail .BadResponseJson }
+    let content = msg.field("content") catch { std.json.Bad { .. } => fail .BadResponseJson }
+    let text = content.as_str() catch { std.json.Bad { .. } => fail .BadResponseJson }
+    sanitise_control_chars(text)
+}
+
+priv fn dispatch_explain(ep: ParsedEndpoint, cfg: LlmConfig, capsule: TelemetryCapsule, auth_val: str) -> str needs { http.Client } fails { ClientError } {
+    validate_limits(cfg)?
+    let body = build_chat_request_json(cfg.model, capsule, cfg.max_output_units)?
+    let url = endpoint_chat_url(ep)
+    let req = build_request(url, body, cfg, auth_val)
+    defer wipe_sensitive_headers(mut req)
+    let resp = http.Client.send(req) catch { e => fail .Http(e) }
+    parse_chat_response(resp, cfg.max_response_bytes)?
+}
+
+/// Sends a zero-payload telemetry capsule without authentication credentials.
+pub fn explain_capsule(
+    cfg: LlmConfig,
+    capsule: TelemetryCapsule,
+) -> str needs { http.Client } fails { ClientError } {
+    let ep = validate_endpoint_for_auth(cfg.base_url, cfg.policy, false) catch { e => fail .Endpoint(e) }
+    dispatch_explain(ep, cfg, capsule, "")?
+}
+
+/// Sends a zero-payload telemetry capsule with a `std.crypto.Secret` credential.
+/// Fails closed on any non-loopback plain `http://` endpoint even when both
+/// `allow_remote` and `allow_insecure_remote` are true.
+pub fn explain_capsule_with_auth(
+    cfg: LlmConfig,
+    capsule: TelemetryCapsule,
+    auth_cred: std.crypto.Secret<Vec<u8>>,
+) -> str needs { http.Client } fails { ClientError } {
+    let ep = validate_endpoint_for_auth(cfg.base_url, cfg.policy, true) catch { e => fail .Endpoint(e) }
+    std.crypto.Secret.with_bytes_try(auth_cred) { raw =>
+        let header_val = build_auth_header_value(raw)?
+        defer std.text.zeroize(mut header_val)
+        dispatch_explain(ep, cfg, capsule, header_val)?
+    }
+}

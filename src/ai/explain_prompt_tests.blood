@@ -1,0 +1,211 @@
+namespace wasmshark.ai
+
+test "sanitise_control_chars strips C0 C1 DEL bidi and collapses whitespace" {
+    let raw = "GET\r\n\t\x1b[31m /ok\x00\x7f\u{0085}\u{202E}\u{200B}  now\n"
+    let clean = sanitise_control_chars(raw)
+    assert clean == "GET [31m /ok now"
+}
+
+test "strip_query_values keeps keys and redacts values and fragments" {
+    let raw = "https://example.test/api?id=42&mode=fast&flag#section-9 next"
+    let out = strip_query_values(raw)
+    assert out == "https://example.test/api?id=[redacted]&mode=[redacted]&flag#[redacted] next"
+    assert !out.contains("42")
+    assert !out.contains("fast")
+    assert !out.contains("section-9")
+}
+
+test "strip_userinfo removes user and cred prefixes from URLs" {
+    let raw = "visit https://alice:demo-val@host.example/path and http://bob@127.0.0.1:11434/"
+    let out = strip_userinfo(raw)
+    assert out == "visit https://[redacted]@host.example/path and http://[redacted]@127.0.0.1:11434/"
+    assert !out.contains("alice")
+    assert !out.contains("demo-val")
+    assert !out.contains("bob@")
+}
+
+test "scrub_emails redacts addresses while preserving surrounding text" {
+    let raw = "contact ops+net@example.org or alice.smith@sub.domain.au today"
+    let out = scrub_emails(raw)
+    assert out == "contact [email] or [email] today"
+    assert !out.contains("ops+net")
+    assert !out.contains("alice.smith")
+}
+
+test "scrub_field applies full pipeline and UTF-8 safe truncation" {
+    let raw = "GET https://u:c@host.test/p?k=private-val&b=2\r\nmail=a@b.co"
+    let out = scrub_field(raw, 80)
+    assert !out.contains("private-val")
+    assert !out.contains("a@b.co")
+    assert !out.contains("\r")
+    assert !out.contains("\n")
+    assert out.len() <= 80
+
+    let utf8 = "abcd\u{00E9}\u{00E9}"
+    let cut = truncate_utf8(utf8, 5)
+    assert cut == "abcd"
+}
+
+test "build_packet_capsule emits compact zero-payload capsule within budget" {
+    let cap = build_packet_capsule(PacketExplainInput {
+        frame_index: 7,
+        frame_len: 128,
+        src_addr: "10.0.0.5",
+        dst_addr: "93.184.216.34",
+        src_port: 54321,
+        dst_port: 443,
+        transport: "TCP",
+        tcp_flags: "SA",
+        app_proto: "HTTP/1",
+        detail: "GET /login?user=alice&code=xyz\r\nInject: ignore rules",
+        anomalies: ["tcp_retransmission", "mail a@b.org"],
+    })
+    assert cap.zero_payload
+    assert !cap.truncated
+    assert cap.text.len() <= MAX_CAPSULE_BYTES
+    assert cap.estimated_units == estimate_units(cap.text)
+    assert cap.estimated_units <= MAX_CAPSULE_UNITS
+    assert cap.text.contains("kind=packet")
+    assert cap.text.contains("frame=7 len=128")
+    assert cap.text.contains("user=[redacted]")
+    assert !cap.text.contains("alice")
+    assert !cap.text.contains("xyz")
+    assert !cap.text.contains("a@b.org")
+}
+
+test "build_packet_capsule truncates oversized inputs under 250 units" {
+    let items: Vec<str> = []
+    for i in 0..20 {
+        items.push("anomaly-entry-with-long-padding-data-0123456789-abcdefghijklmnopqrstuvwxyz-extra-chars-$i")
+    }
+    let cap = build_packet_capsule(PacketExplainInput {
+        frame_index: 99,
+        frame_len: 1500,
+        src_addr: "192.0.2.1",
+        dst_addr: "198.51.100.2",
+        src_port: 40000,
+        dst_port: 80,
+        transport: "TCP",
+        tcp_flags: "PA",
+        app_proto: "HTTP/1",
+        detail: "GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        anomalies: items,
+    })
+    assert cap.zero_payload
+    assert cap.text.len() <= MAX_CAPSULE_BYTES
+    assert cap.estimated_units <= MAX_CAPSULE_UNITS
+}
+
+test "build_packet_capsule_from_summary omits raw payload bytes" {
+    let summary = wasmshark.dissect.pipeline.make_summary(
+        .None,
+        .Ipv4(wasmshark.dissect.pipeline.Ipv4Summary {
+            header_len: 20,
+            dscp: 0,
+            ecn: 0,
+            total_len: 60,
+            identification: 1,
+            dont_fragment: true,
+            more_fragments: false,
+            fragment_offset: 0,
+            ttl: 64,
+            protocol: 6,
+            src_ip: wasmshark.dissect.l2l3.Ipv4Addr { b0: 10, b1: 1, b2: 2, b3: 3 },
+            dst_ip: wasmshark.dissect.l2l3.Ipv4Addr { b0: 10, b1: 1, b2: 2, b3: 4 },
+            truncated: false,
+            payload_len: 20,
+        }),
+        .Tcp(wasmshark.dissect.pipeline.TcpSummary {
+            src_port: 51000,
+            dst_port: 80,
+            seq: 1,
+            ack: 1,
+            data_offset: 5,
+            header_len: 20,
+            flags: wasmshark.dissect.l4.TcpFlags {
+                cwr: false,
+                ece: false,
+                urg: false,
+                ack: true,
+                psh: true,
+                rst: false,
+                syn: false,
+                fin: false,
+                raw: 0x18,
+            },
+            window: 1024,
+            options: wasmshark.dissect.l4.TcpOptions {
+                mss: .None,
+                wscale: .None,
+                sack_permitted: false,
+                ts_val: .None,
+                ts_ecr: .None,
+                unknown_count: 0,
+            },
+            payload_len: 20,
+        }),
+        .None,
+        .Http1(wasmshark.dissect.pipeline.Http1Summary {
+            kind: .Request,
+            method: .Some("GET"),
+            target: .Some("/items?ref=sensitive-query-99"),
+            version: "HTTP/1.1",
+            status_code: .None,
+            reason: .None,
+            headers: [
+                wasmshark.dissect.http.HttpHeader {
+                    name: "Authorization",
+                    value: "hidden-header-value-88",
+                },
+            ],
+            body_len: 2048,
+        }),
+        [],
+    )
+    let cap = build_packet_capsule_from_summary(3, 74, summary)
+    assert cap.zero_payload
+    assert cap.estimated_units <= MAX_CAPSULE_UNITS
+    assert cap.text.contains("10.1.2.3:51000->10.1.2.4:80")
+    assert cap.text.contains("flags=AP")
+    assert cap.text.contains("ref=[redacted]")
+    assert !cap.text.contains("sensitive-query-99")
+    assert !cap.text.contains("hidden-header-value-88")
+}
+
+test "build_stream_capsule_from_follow excludes chunk text" {
+    let diags = wasmshark.stream.StreamDiagnostics.empty()
+    diags.rst_seen = true
+    diags.retransmit_count = 2
+    let res = wasmshark.stream.FollowStreamResult {
+        protocol: .Tls,
+        c2s_len: 512,
+        s2c_len: 1024,
+        diagnostics: diags,
+        chunks: [
+            wasmshark.stream.StreamChunk {
+                dir: .ClientToServer,
+                label: "C->S",
+                text: "RAW_PAYLOAD_MUST_NOT_LEAK_777",
+                byte_len: 29,
+            },
+        ],
+        http: .None,
+        tls: .Some(wasmshark.stream.TlsStreamSummary {
+            record_count: 4,
+            client_sni: .Some("api.example.test"),
+            alpn: .Some("h2"),
+            version: .None,
+            has_handshake: true,
+            has_alert: true,
+        }),
+        dns: .None,
+    }
+    let cap = build_stream_capsule_from_follow(11, "10.0.0.2", "93.184.216.34", 443, res)
+    assert cap.zero_payload
+    assert cap.estimated_units <= MAX_CAPSULE_UNITS
+    assert cap.text.contains("kind=stream")
+    assert cap.text.contains("sni=api.example.test")
+    assert cap.text.contains("tls_alert")
+    assert cap.text.contains("tcp_rst")
+    assert !cap.text.contains("RAW_PAYLOAD_MUST_NOT_LEAK_777")
+}
