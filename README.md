@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/assets/wasmshark-logo.png" alt="Wireglass logo" width="160" height="160" /></p>
+<p align="center"><img src="docs/assets/wireglass-logo.png" alt="BorderSquirrel / Wireglass logo" width="160" height="160" /></p>
 
 # Wireglass
 
@@ -37,14 +37,13 @@ Wireglass replaces the legacy npm/Vite/TypeScript/Three.js/SmolLM2-135M web shel
 
 ## Screenshots
 
-### 3D ASN Constellation & Post-Quantum TLS Posture Audit
-![Wireglass 3D ASN Constellation and Post-Quantum TLS Posture Audit](docs/assets/screenshot-constellation.png)
+*Rendered directly from the pure-Blood `ui/` (`wasmshark.ui`) `ui.web.Surface` frame draw list using the built-in deterministic sample capture (`wireglass-sample-pqc.pcapng`) under the `bordersquirrel_design` (BDS) Ironbark & Obsidian theme.*
 
-### 3D Time-Strata Waterfall View
-![Wireglass 3D Time-Strata Waterfall View](docs/assets/screenshot-waterfall.png)
+### Pure-Blood BDS Cockpit Overview
+![Wireglass Pure-Blood BDS Cockpit Overview showing PQC metrics, timeline chart, packet table, and collapsed AI Capsule](docs/assets/wireglass-ui.png)
 
-### 4-Pane Deep Inspector, Synchronised Hex Dump & On-Device AI
-![Wireglass 4-Pane Deep Inspector, Synchronised Hex Dump and On-Device AI](docs/assets/screenshot-inspector-ai.png)
+### Pure-Blood BDS ASN Constellation View
+![Wireglass Pure-Blood BDS ASN Constellation View showing orbital rings, host nodes, and curved flow conduits coloured by posture](docs/assets/wireglass-constellation.png)
 
 ---
 
