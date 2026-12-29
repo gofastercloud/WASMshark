@@ -1,7 +1,7 @@
 // Note: Blood v0.0.25 requires declaring exported and C-linked FFI symbols in
 // `package.blood` (`blood guide ffi`) to compile `@export` WASM32 entry points.
 Package {
-    name: "wasmshark"
+    name: "bordersquirrel_wireglass"
     toolchain: "0.0.25"
     caps: []
     ffi: Ffi {
