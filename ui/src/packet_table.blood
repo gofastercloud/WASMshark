@@ -1,0 +1,466 @@
+/// Pure-Blood virtualised Wireglass packet table, sorting, filtering, selection,
+/// and posture telemetry styled with `bordersquirrel_design` (BDS) on 1P `pkg/ui`.
+namespace wasmshark.ui
+
+/// Maximum rows realised inside a single packet table paint pass.
+pub const PACKET_TABLE_MAX_VISIBLE: u64 = 40
+
+/// Nominal logical height of a single packet row.
+pub const PACKET_ROW_HEIGHT_PT: f32 = 28.0
+
+/// Sortable columns exposed in the Wireglass packet table header.
+@derive(Copy, Eq, Hash, Show)
+pub enum SortColumn {
+    Frame
+    Time
+    Src
+    Dst
+    Proto
+    Length
+    Posture
+}
+
+/// Sort ordering direction for packet table indices.
+@derive(Copy, Eq, Hash, Show)
+pub enum SortDirection {
+    Asc
+    Desc
+}
+
+/// Return the persisted wire identifier for a `SortColumn`.
+pub fn SortColumn.id(col: SortColumn) -> str {
+    match col {
+        .Frame => "frame"
+        .Time => "time"
+        .Src => "src"
+        .Dst => "dst"
+        .Proto => "proto"
+        .Length => "length"
+        .Posture => "posture"
+    }
+}
+
+/// Parse a persisted wire identifier back into a `SortColumn`.
+pub fn SortColumn.from_id(id: str) -> SortColumn {
+    match id {
+        "time" => .Time
+        "src" => .Src
+        "dst" => .Dst
+        "proto" => .Proto
+        "length" => .Length
+        "posture" => .Posture
+        _ => .Frame
+    }
+}
+
+/// Single dissected packet row projected into the Wireglass cockpit table.
+@derive(Eq, Show)
+pub struct PacketRow {
+    pub index: u64
+    pub frame_number: u64
+    pub timestamp_ms: u64
+    pub src_endpoint: str
+    pub dst_endpoint: str
+    pub proto: VizProto
+    pub posture: VizPosture
+    pub length_bytes: u64
+    pub info: str
+    pub asn_label: str = ""
+    pub has_anomaly: bool = false
+    pub is_handshake: bool = false
+    pub raw_bytes: Vec<u8> = []
+}
+
+/// Selection, sort, and virtualised viewport window state for the packet table.
+@derive(Copy, Eq, Show)
+pub struct PacketTableState {
+    pub selected_index: Option<u64> = .None
+    pub sort_column: SortColumn = .Frame
+    pub sort_dir: SortDirection = .Asc
+    pub scroll_first: u64 = 0
+    pub visible_rows: u64 = 16
+}
+
+/// Aggregate posture and byte counters derived over the active filtered rows.
+@derive(Copy, Eq, Show)
+pub struct PacketTableStats {
+    pub total: u64 = 0
+    pub pqc_count: u64 = 0
+    pub classical_count: u64 = 0
+    pub anomaly_count: u64 = 0
+    pub total_bytes: u64 = 0
+}
+
+/// Short protocol display label aligned with `VizProto`.
+pub fn PacketRow.proto_label(row: PacketRow) -> str {
+    match row.proto {
+        .Tcp => "TCP"
+        .Udp => "UDP"
+        .Quic => "QUIC"
+        .Dns => "DNS"
+        .Icmp => "ICMP"
+        .Arp => "ARP"
+        .Http => "HTTP"
+    }
+}
+
+/// Short cryptographic posture label aligned with `VizPosture`.
+pub fn PacketRow.posture_label(row: PacketRow) -> str {
+    match row.posture {
+        .PqcProtected => "PQC"
+        .ClassicalOffered => "Classical"
+        .WeakOrAnomaly => "Anomaly"
+    }
+}
+
+/// Semantic BDS badge tone for a packet's cryptographic posture.
+pub fn PacketRow.posture_tone(row: PacketRow) -> ui.kit.BadgeTone {
+    match row.posture {
+        .PqcProtected => .Ok
+        .ClassicalOffered => .Warn
+        .WeakOrAnomaly => .Danger
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        out.push(std.text.from_utf8_slice([lb]) catch { std.Malformed => "?" })
+    }
+    out
+}
+
+priv fn row_matches_token(row: PacketRow, tok: str) -> bool {
+    if tok.is_empty() { return true }
+    if tok == "anomaly" {
+        return row.has_anomaly || row.posture == .WeakOrAnomaly
+    }
+    if tok == "handshake" { return row.is_handshake }
+    if tok.starts_with("proto:") {
+        let want = tok[6..tok.len()]
+        return ascii_lower_str(row.proto_label()) == want
+    }
+    if tok.starts_with("posture:") {
+        let want = tok[8..tok.len()]
+        return ascii_lower_str(row.posture_label()) == want
+    }
+    if tok.starts_with("frame:") {
+        let want = tok[6..tok.len()]
+        return "${row.frame_number}" == want
+    }
+    let frame_txt = "${row.frame_number}"
+    frame_txt == tok
+        || ascii_lower_str(row.proto_label()).contains(tok)
+        || ascii_lower_str(row.posture_label()).contains(tok)
+        || ascii_lower_str(row.src_endpoint).contains(tok)
+        || ascii_lower_str(row.dst_endpoint).contains(tok)
+        || ascii_lower_str(row.info).contains(tok)
+        || ascii_lower_str(row.asn_label).contains(tok)
+}
+
+/// Evaluate whether `row` matches a whitespace-separated cockpit filter query.
+pub fn PacketRow.matches_filter(row: PacketRow, query: str) -> bool {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return true }
+    let lowered = ascii_lower_str(trimmed)
+    let tokens = lowered.split(" ")
+    for tok in tokens {
+        let t = tok.trim()
+        if !t.is_empty() && !row_matches_token(row, t) {
+            return false
+        }
+    }
+    true
+}
+
+/// Return packet slice indices matching `query`.
+pub fn filter_packet_indices(rows: [PacketRow], query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rows.len() {
+        if rows[i].matches_filter(query) {
+            out.push(i)
+        }
+    }
+    move out
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+priv fn posture_rank(p: VizPosture) -> u64 {
+    match p { .WeakOrAnomaly => 0, .ClassicalOffered => 1, .PqcProtected => 2 }
+}
+
+priv fn compare_rows(a: PacketRow, b: PacketRow, col: SortColumn) -> Ordering {
+    match col {
+        .Frame => cmp_u64(a.frame_number, b.frame_number)
+        .Time => cmp_u64(a.timestamp_ms, b.timestamp_ms)
+        .Src => cmp_str(a.src_endpoint, b.src_endpoint)
+        .Dst => cmp_str(a.dst_endpoint, b.dst_endpoint)
+        .Proto => cmp_str(a.proto_label(), b.proto_label())
+        .Length => cmp_u64(a.length_bytes, b.length_bytes)
+        .Posture => cmp_u64(posture_rank(a.posture), posture_rank(b.posture))
+    }
+}
+
+/// Sort filtered row indices in place deterministically by `col` and `dir`.
+pub fn sort_packet_indices(
+    rows: [PacketRow], mut indices: Vec<u64>, col: SortColumn, dir: SortDirection,
+) {
+    let n = indices.len()
+    for i in 1..n {
+        let pick = indices[i]
+        let j = i
+        while j > 0 {
+            let prev = indices[j - 1]
+            let raw = compare_rows(rows[prev], rows[pick], col)
+            let ord: Ordering = if dir == .Desc {
+                match raw { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+            } else {
+                raw
+            }
+            let tie = ord == .Equal && rows[prev].frame_number > rows[pick].frame_number
+            if ord == .Greater || tie {
+                indices[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        indices[j] = pick
+    }
+}
+
+/// Compute posture, anomaly, and byte totals across `indices`.
+pub fn compute_packet_stats(rows: [PacketRow], indices: [u64]) -> PacketTableStats {
+    let stats = PacketTableStats {}
+    for idx in indices {
+        if idx >= rows.len() { continue }
+        let row = rows[idx]
+        stats.total += 1
+        stats.total_bytes += row.length_bytes
+        match row.posture {
+            .PqcProtected => stats.pqc_count += 1
+            .ClassicalOffered => stats.classical_count += 1
+            .WeakOrAnomaly => stats.anomaly_count += 1
+        }
+        if row.has_anomaly && row.posture != .WeakOrAnomaly {
+            stats.anomaly_count += 1
+        }
+    }
+    stats
+}
+
+/// Toggle sort order when clicking an already active column, or switch ascending.
+pub fn PacketTableState.toggle_sort(mut st: PacketTableState, col: SortColumn) {
+    if st.sort_column == col {
+        st.sort_dir = if st.sort_dir == .Asc { .Desc } else { .Asc }
+    } else {
+        st.sort_column = col
+        st.sort_dir = .Asc
+    }
+    st.scroll_first = 0
+}
+
+/// Clamp `scroll_first` and `visible_rows` cleanly against `filtered_count`.
+pub fn PacketTableState.clamp_window(mut st: PacketTableState, filtered_count: u64) {
+    st.visible_rows = std.num.clamp(st.visible_rows, 1, PACKET_TABLE_MAX_VISIBLE)
+    if filtered_count == 0 {
+        st.scroll_first = 0
+        return
+    }
+    if st.scroll_first >= filtered_count {
+        st.scroll_first = filtered_count - 1
+    }
+}
+
+/// Return the bounded half-open row window `[first, end)` to realise.
+pub fn PacketTableState.visible_range(st: PacketTableState, filtered_count: u64) -> (u64, u64) {
+    if filtered_count == 0 { return (0, 0) }
+    let cap = std.num.clamp(st.visible_rows, 1, PACKET_TABLE_MAX_VISIBLE)
+    let first = std.num.min(st.scroll_first, filtered_count - 1)
+    let end = std.num.min(filtered_count, first + cap)
+    (first, end)
+}
+
+/// Select `filtered_pos` and keep the virtualised viewport scrolled to show it.
+pub fn PacketTableState.select_filtered_pos(
+    mut st: PacketTableState, packet_index: u64, filtered_pos: u64, filtered_count: u64,
+) {
+    st.selected_index = .Some(packet_index)
+    let cap = std.num.clamp(st.visible_rows, 1, PACKET_TABLE_MAX_VISIBLE)
+    if filtered_pos < st.scroll_first {
+        st.scroll_first = filtered_pos
+    } else if filtered_pos >= st.scroll_first + cap {
+        st.scroll_first = (filtered_pos + 1) - cap
+    }
+    st.clamp_window(filtered_count)
+}
+
+/// Move selection forward by one row inside `filtered_indices`.
+pub fn PacketTableState.select_next(mut st: PacketTableState, rows: [PacketRow], filtered_indices: [u64]) {
+    let n = filtered_indices.len()
+    if n == 0 { return }
+    let next_pos: u64 = 0
+    if st.selected_index is .Some(sel) {
+        for i in 0..n {
+            if rows[filtered_indices[i]].index == sel {
+                next_pos = if i + 1 < n { i + 1 } else { i }
+                break
+            }
+        }
+    }
+    let idx = filtered_indices[next_pos]
+    st.select_filtered_pos(rows[idx].index, next_pos, n)
+}
+
+/// Move selection backward by one row inside `filtered_indices`.
+pub fn PacketTableState.select_prev(mut st: PacketTableState, rows: [PacketRow], filtered_indices: [u64]) {
+    let n = filtered_indices.len()
+    if n == 0 { return }
+    let prev_pos: u64 = 0
+    if st.selected_index is .Some(sel) {
+        for i in 0..n {
+            if rows[filtered_indices[i]].index == sel {
+                prev_pos = if i > 0 { i - 1 } else { 0 }
+                break
+            }
+        }
+    }
+    let idx = filtered_indices[prev_pos]
+    st.select_filtered_pos(rows[idx].index, prev_pos, n)
+}
+
+/// Format elapsed capture milliseconds as tabular `S.mmm s`.
+pub fn format_timestamp_ms(ms: u64) -> str {
+    let secs = ms / 1000
+    let rem = ms % 1000
+    let pad = if rem < 10 { "00" } else if rem < 100 { "0" } else { "" }
+    "${secs}.${pad}${rem} s"
+}
+
+priv fn sort_marker(col: SortColumn, st: PacketTableState) -> str {
+    if st.sort_column != col { return "" }
+    if st.sort_dir == .Asc { " ^" } else { " v" }
+}
+
+priv fn header_cell<Msg>(
+    mut v: ui.View<Msg>, slot: str, label: str, col: SortColumn,
+    width: f32, st: PacketTableState, t: BdsTheme, move msg: Msg,
+) {
+    let active = st.sort_column == col
+    let ink = if active { t.focus } else { t.muted }
+    let style = v.style(ui.Style {
+        color: .Some(bds_ink(ink)),
+        font: ui.Font.sized(t.font_xs, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(4.0, 2.0),
+    })
+    v.button_box(slot, "${label}${sort_marker(col, st)}", .Fixed(width), .Fixed(24.0), style, move msg)
+}
+
+priv fn render_table_header<Msg>(
+    mut v: ui.View<Msg>, st: PacketTableState, t: BdsTheme, on_sort: |SortColumn| -> Msg,
+) {
+    let hdr_bg = if t.high_contrast { hc_surface() } else { obsidian_elevated() }
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(bds_ink(hdr_bg)),
+        border: .Some(bds_ink(t.separator)),
+        border_w: 1.0,
+    })
+    v.row("header", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: hdr_st }) { mut v =>
+        header_cell(mut v, "col-frame", "#", .Frame, 46.0, st, t, on_sort(.Frame))
+        header_cell(mut v, "col-time", "Time", .Time, 74.0, st, t, on_sort(.Time))
+        header_cell(mut v, "col-src", "Source", .Src, 130.0, st, t, on_sort(.Src))
+        header_cell(mut v, "col-dst", "Destination", .Dst, 130.0, st, t, on_sort(.Dst))
+        header_cell(mut v, "col-proto", "Proto", .Proto, 60.0, st, t, on_sort(.Proto))
+        header_cell(mut v, "col-len", "Len", .Length, 52.0, st, t, on_sort(.Length))
+        header_cell(mut v, "col-posture", "Posture", .Posture, 82.0, st, t, on_sort(.Posture))
+        v.text("col-info", "Info", v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_SEMIBOLD) }))
+    }
+}
+
+priv fn render_packet_row<Msg>(
+    mut v: ui.View<Msg>, slot_ix: u64, row: PacketRow, selected: bool,
+    t: BdsTheme, gp: GpuPalette, move on_pick: Msg,
+) {
+    let base_bg = if selected {
+        bds_mix_oklab(t.surface, gp.selection, 0.22)
+    } else if (slot_ix % 2) == 1 && !t.high_contrast {
+        obsidian_base()
+    } else {
+        t.background
+    }
+    let border_col = if selected { gp.selection } else if row.has_anomaly { gp.anomaly } else { t.separator }
+    let row_st = v.style(ui.Style {
+        bg: .Some(bds_ink(base_bg)),
+        border: .Some(bds_ink(border_col)),
+        border_w: if selected { 1.5 } else { 0.5 },
+    })
+    let proto_col = viz_proto_color(row.proto, gp)
+    let txt_st = v.style(ui.Style { color: .Some(bds_ink(t.foreground)), font: ui.Font.sized(t.font_xs, ui.FACE_REGULAR) })
+    let muted_st = v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_REGULAR) })
+    let proto_st = v.style(ui.Style { color: .Some(bds_ink(proto_col)), font: ui.Font.sized(t.font_xs, ui.FACE_SEMIBOLD) })
+    v.row_ix(slot_ix, ui.Box { w: .Fill, h: .Fixed(PACKET_ROW_HEIGHT_PT), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: row_st }) { mut v =>
+        v.text_box("frame", "${row.frame_number}", .Fixed(46.0), .Hug, txt_st)
+        v.text_box("time", format_timestamp_ms(row.timestamp_ms), .Fixed(74.0), .Hug, muted_st)
+        v.text_box("src", row.src_endpoint, .Fixed(130.0), .Hug, txt_st)
+        v.text_box("dst", row.dst_endpoint, .Fixed(130.0), .Hug, txt_st)
+        v.text_box("proto", row.proto_label(), .Fixed(60.0), .Hug, proto_st)
+        v.text_box("len", "${row.length_bytes}", .Fixed(52.0), .Hug, muted_st)
+        v.row("posture-box", ui.Box { w: .Fixed(82.0), align: .Center }) { mut v =>
+            ui.kit.badge(mut v, "badge", row.posture_label(), row.posture_tone(), t.token_theme())
+        }
+        v.text("info", row.info, txt_st)
+    }
+    v.on_click(move on_pick)
+    let flags = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+    v.describe(flags, "Frame ${row.frame_number} ${row.proto_label()} ${row.src_endpoint} to ${row.dst_endpoint}")
+}
+
+/// Render the bounded BDS-styled Wireglass packet table well.
+pub fn packet_table_view<Msg>(
+    mut v: ui.View<Msg>, slot: str, rows: [PacketRow], filtered_indices: [u64],
+    st: PacketTableState, t: BdsTheme, on_select: |u64| -> Msg, on_sort: |SortColumn| -> Msg,
+) {
+    let gp = gpu_palette(CockpitPrefs { high_contrast: t.high_contrast })
+    let well_st = v.style(ui.Style {
+        bg: .Some(bds_ink(if t.high_contrast { hc_void() } else { obsidian_void() })),
+        border: .Some(bds_ink(t.border)),
+        border_w: 1.0,
+        radius: t.radius,
+    })
+    let (first, end) = st.visible_range(filtered_indices.len())
+    v.col(slot, ui.Box { w: .Fill, gap: 0.0, style: well_st }) { mut v =>
+        render_table_header(mut v, st, t, on_sort)
+        if filtered_indices.len() == 0 {
+            v.col("empty", ui.Box { w: .Fill, pad: ui.Insets.all(20.0), align: .Center }) { mut v =>
+                ui.kit.empty_state(mut v, "state", "filter", "No matching frames", "Adjust or clear the Wireglass display filter.", "", t.token_theme(), .None)
+            }
+        } else {
+            for pos in first..end {
+                let row = rows[filtered_indices[pos]]
+                let is_sel = st.selected_index == .Some(row.index)
+                render_packet_row(mut v, pos, row, is_sel, t, gp, on_select(row.index))
+            }
+        }
+        let footer_st = v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_REGULAR) })
+        v.row("footer", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 6.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("range", "Showing ${first}..${end} of ${filtered_indices.len()} frames", footer_st)
+            v.text("sort", "Sort: ${st.sort_column.id()}", footer_st)
+        }
+    }
+}

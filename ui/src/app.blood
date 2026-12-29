@@ -1,0 +1,423 @@
+/// Pure-Blood Wireglass cockpit application built on 1P `pkg/color`, `pkg/ui`,
+/// and `pkg/ui.web` following the `bordersquirrel_design` (BDS) Ironbark & Obsidian
+/// theme contract.
+namespace wasmshark.ui
+
+/// Native window title for the Wireglass cockpit.
+pub const WINDOW_TITLE: str = "Wireglass"
+
+/// Prefix applied to every persisted local Wireglass cockpit state entry.
+pub const STATE_PREFIX: str = "wireglass_"
+
+/// Persisted local state identifiers using the `wireglass_*` prefix.
+pub const STATE_PREFS: str = "wireglass_prefs"
+pub const STATE_FILTER: str = "wireglass_filter"
+pub const STATE_TAB: str = "wireglass_active_tab"
+pub const STATE_SELECTED: str = "wireglass_selected_packet"
+pub const STATE_SORT: str = "wireglass_sort"
+pub const STATE_DRAWER: str = "wireglass_ai_drawer"
+pub const STATE_COLOR_MODE: str = "wireglass_color_mode"
+
+/// Build a prefixed local state name guaranteed to start with `wireglass_`.
+pub fn wireglass_state_name(suffix: str) -> str {
+    if suffix.starts_with(STATE_PREFIX) { return suffix.clone() }
+    "${STATE_PREFIX}${suffix}"
+}
+
+/// Top-level workspace navigation tabs inside the Wireglass cockpit.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CockpitTab {
+    Overview
+    Packets
+    Constellation
+    Waterfall
+    Timeline
+    Hex
+}
+
+/// Numeric index of a `CockpitTab` aligned with `ui.kit.tabs`.
+pub fn CockpitTab.index(tab: CockpitTab) -> u64 {
+    match tab { .Overview => 0, .Packets => 1, .Constellation => 2, .Waterfall => 3, .Timeline => 4, .Hex => 5 }
+}
+
+/// Convert a tab bar index back to a `CockpitTab`.
+pub fn CockpitTab.from_index(idx: u64) -> CockpitTab {
+    match idx { 1 => .Packets, 2 => .Constellation, 3 => .Waterfall, 4 => .Timeline, 5 => .Hex, _ => .Overview }
+}
+
+/// Serialisable cockpit preference and navigation snapshot.
+@derive(Eq, Hash, Show, std.Json)
+pub struct PersistedCockpitState {
+    pub window_title: str = WINDOW_TITLE
+    pub reduced_motion: bool = false
+    pub high_contrast: bool = false
+    pub active_tab: CockpitTab = .Overview
+    pub sort_column: str = "frame"
+    pub sort_desc: bool = false
+    pub color_by_protocol: bool = false
+    pub filter_query: str = ""
+    pub selected_packet: Option<u64> = .None
+    pub ai_opted_in: bool = false
+}
+
+/// Messages dispatched by the Wireglass cockpit UI.
+pub enum WireglassMsg {
+    SelectTab(CockpitTab)
+    SelectPacket(u64)
+    SortBy(SortColumn)
+    FilterChanged(ui.FieldChange)
+    ClearFilter
+    NextPacket
+    PrevPacket
+    ToggleMotion
+    ToggleContrast
+    ToggleColorMode
+    ToggleAiDrawer
+    CloseAiDrawer
+    ToggleAiOptIn
+    AiQueryChanged(ui.FieldChange)
+    SubmitAiQuery
+    ClearAiInsights
+    LoadSampleCapture
+    ClearCapture
+    DismissNotice
+}
+
+/// Pure-Blood Wireglass cockpit application state.
+pub struct WireglassApp {
+    pub window_title: str = WINDOW_TITLE
+    pub capture_name: str = ""
+    pub prefs: CockpitPrefs = CockpitPrefs {}
+    pub active_tab: CockpitTab = .Overview
+    pub color_mode: VizColorMode = .Posture
+    pub filter_field: ui.TextField = ui.TextField {}
+    pub packets: Vec<PacketRow> = []
+    pub filtered_indices: Vec<u64> = []
+    pub table_state: PacketTableState = PacketTableState {}
+    pub ai_drawer: AiDrawerState = AiDrawerState {}
+    pub constellation_rings: Vec<ConstellationRing> = []
+    pub constellation_nodes: Vec<ConstellationNode> = []
+    pub constellation_conduits: Vec<ConstellationConduit> = []
+    pub timeline_buckets: Vec<TimelineBucket> = []
+    pub notice: str = ""
+}
+
+/// Build an empty Wireglass cockpit awaiting a capture file or sample load.
+pub fn WireglassApp.new() -> WireglassApp {
+    WireglassApp {}
+}
+
+/// Build a Wireglass cockpit pre-loaded with a deterministic multi-protocol fixture.
+pub fn WireglassApp.with_sample_capture() -> WireglassApp {
+    let app = WireglassApp.new()
+    app.load_sample()
+    move app
+}
+
+/// Canonical `--bds-*` CSS custom property list exposed by the Wireglass cockpit.
+pub fn wireglass_css_var_names() -> Vec<str> {
+    let vars: Vec<str> = []
+    for sw in palette_swatches() { vars.push(sw.css_var.clone()) }
+    for entry in bds_viz_css_vars() {
+        if !vars.contains(entry.css_var) { vars.push(entry.css_var.clone()) }
+    }
+    move vars
+}
+
+/// Island mount descriptor targeting the Wireglass web surface.
+pub fn wireglass_island_spec() -> BdsIslandSpec {
+    BdsIslandSpec {
+        target: .WasmShark,
+        mount_id: "bds-wireglass-island",
+        width: 1280.0,
+        height: 800.0,
+        label: WINDOW_TITLE,
+    }
+}
+
+/// Open a 1P `ui.web.Surface` for mounting the Wireglass cockpit island.
+pub fn wireglass_open_web_surface(reduced_motion: bool) -> ui.web.Surface<WireglassMsg> {
+    bds_open_web_surface<WireglassMsg>(wireglass_island_spec(), reduced_motion)
+}
+
+priv fn sample_packet_rows() -> Vec<PacketRow> {
+    let pqc_bytes: Vec<u8> = [0x16, 0x03, 0x03, 0x00, 0x41, 0x01, 0x00, 0x3d, 0x03, 0x03, 0x4d, 0x4c, 0x4b, 0x45, 0x4d, 0x37]
+    let dns_bytes: Vec<u8> = [0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x61, 0x62, 0x63, 0x2e, 0x65, 0x78, 0x61, 0x6d]
+    let http_bytes: Vec<u8> = [0x47, 0x45, 0x54, 0x20, 0x2f, 0x68, 0x65, 0x61, 0x6c, 0x74, 0x68, 0x20, 0x48, 0x54, 0x54, 0x50]
+    let anom_bytes: Vec<u8> = [0x16, 0x03, 0x01, 0x00, 0x20, 0xff, 0xfe, 0x00, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x00, 0x01]
+    [
+        PacketRow { index: 0, frame_number: 1, timestamp_ms: 12, src_endpoint: "10.0.1.12:51420", dst_endpoint: "1.1.1.1:53", proto: .Dns, posture: .ClassicalOffered, length_bytes: 82, info: "Standard query A edge.wireglass.local", asn_label: "AS13335", raw_bytes: dns_bytes.clone() },
+        PacketRow { index: 1, frame_number: 2, timestamp_ms: 48, src_endpoint: "10.0.1.12:54310", dst_endpoint: "198.51.100.10:443", proto: .Quic, posture: .PqcProtected, length_bytes: 1252, info: "Initial X25519MLKEM768 ClientHello", asn_label: "AS64512", is_handshake: true, raw_bytes: pqc_bytes.clone() },
+        PacketRow { index: 2, frame_number: 3, timestamp_ms: 95, src_endpoint: "198.51.100.10:443", dst_endpoint: "10.0.1.12:54310", proto: .Quic, posture: .PqcProtected, length_bytes: 1380, info: "Handshake ServerHello ML-KEM-768", asn_label: "AS64512", is_handshake: true, raw_bytes: pqc_bytes.clone() },
+        PacketRow { index: 3, frame_number: 4, timestamp_ms: 164, src_endpoint: "10.0.1.12:49200", dst_endpoint: "203.0.113.44:443", proto: .Tcp, posture: .WeakOrAnomaly, length_bytes: 214, info: "TLS 1.1 legacy cipher offered (HNDL)", asn_label: "AS64513", has_anomaly: true, is_handshake: true, raw_bytes: anom_bytes.clone() },
+        PacketRow { index: 4, frame_number: 5, timestamp_ms: 210, src_endpoint: "10.0.1.12:50002", dst_endpoint: "203.0.113.88:80", proto: .Http, posture: .ClassicalOffered, length_bytes: 340, info: "GET /health HTTP/1.1", asn_label: "AS64514", raw_bytes: http_bytes },
+        PacketRow { index: 5, frame_number: 6, timestamp_ms: 305, src_endpoint: "10.0.1.12:53011", dst_endpoint: "198.51.100.25:53", proto: .Dns, posture: .WeakOrAnomaly, length_bytes: 298, info: "High-entropy label suspect tunnelling", asn_label: "AS64515", has_anomaly: true, raw_bytes: dns_bytes },
+        PacketRow { index: 6, frame_number: 7, timestamp_ms: 420, src_endpoint: "10.0.1.12:54310", dst_endpoint: "198.51.100.10:443", proto: .Tcp, posture: .PqcProtected, length_bytes: 940, info: "Application Data (TLS 1.3 PQC)", asn_label: "AS64512", raw_bytes: pqc_bytes },
+        PacketRow { index: 7, frame_number: 8, timestamp_ms: 512, src_endpoint: "10.0.1.1", dst_endpoint: "10.0.1.12", proto: .Arp, posture: .ClassicalOffered, length_bytes: 60, info: "Who has 10.0.1.12? Tell 10.0.1.1", raw_bytes: anom_bytes },
+    ]
+}
+
+/// Populate the cockpit with the built-in deterministic sample capture.
+pub fn WireglassApp.load_sample(mut app: WireglassApp) {
+    app.capture_name = "wireglass-sample-pqc.pcapng"
+    app.packets = sample_packet_rows()
+    app.constellation_rings = [
+        ConstellationRing { id: 1, center_x: -110.0, center_y: 0.0, radius: 52.0, posture: .PqcProtected },
+        ConstellationRing { id: 2, center_x: 110.0, center_y: 0.0, radius: 52.0, posture: .WeakOrAnomaly, has_anomaly: true },
+    ]
+    app.constellation_nodes = [
+        ConstellationNode { id: 1, ring_id: 1, angle_rad: 0.2, radius: 5.5, packet_count: 18, posture: .PqcProtected, proto: .Quic },
+        ConstellationNode { id: 2, ring_id: 1, angle_rad: 2.6, radius: 4.5, packet_count: 8, posture: .ClassicalOffered, proto: .Dns },
+        ConstellationNode { id: 3, ring_id: 2, angle_rad: 1.5, radius: 6.0, packet_count: 26, posture: .WeakOrAnomaly, proto: .Tcp, has_anomaly: true },
+    ]
+    app.constellation_conduits = [
+        ConstellationConduit { id: 10, src_idx: 0, dst_idx: 2, proto: .Quic, posture: .PqcProtected, packet_count: 12 },
+        ConstellationConduit { id: 11, src_idx: 1, dst_idx: 2, proto: .Dns, posture: .WeakOrAnomaly, packet_count: 6, has_anomaly: true },
+    ]
+    app.timeline_buckets = [
+        TimelineBucket { index: 0, total_packets: 12, pqc_packets: 6, anomaly_packets: 0, byte_count: 4200 },
+        TimelineBucket { index: 1, total_packets: 18, pqc_packets: 11, anomaly_packets: 1, byte_count: 7800 },
+        TimelineBucket { index: 2, total_packets: 10, pqc_packets: 4, anomaly_packets: 2, byte_count: 3900 },
+        TimelineBucket { index: 3, total_packets: 16, pqc_packets: 12, anomaly_packets: 0, byte_count: 8600 },
+    ]
+    app.table_state = PacketTableState { selected_index: .Some(0) }
+    app.filter_field.set("")
+    app.notice = "Loaded deterministic local sample capture."
+    app.refresh_filtered()
+}
+
+/// Clear all capture data and derived visualisations.
+pub fn WireglassApp.clear_capture(mut app: WireglassApp) {
+    app.capture_name = ""
+    app.packets.clear()
+    app.filtered_indices.clear()
+    app.constellation_rings.clear()
+    app.constellation_nodes.clear()
+    app.constellation_conduits.clear()
+    app.timeline_buckets.clear()
+    app.table_state = PacketTableState {}
+    app.notice = "Capture cleared."
+}
+
+/// Recompute filtered and sorted packet indices against the current filter field.
+pub fn WireglassApp.refresh_filtered(mut app: WireglassApp) {
+    let matched = filter_packet_indices(app.packets.view_of(), app.filter_field.value)
+    sort_packet_indices(app.packets.view_of(), mut matched, app.table_state.sort_column, app.table_state.sort_dir)
+    app.filtered_indices = matched
+    app.table_state.clamp_window(app.filtered_indices.len())
+}
+
+/// Look up the currently selected packet row, if any.
+pub fn WireglassApp.selected_row(app: WireglassApp) -> Option<PacketRow> {
+    let .Some(sel) = app.table_state.selected_index else { return .None }
+    for i in 0..app.packets.len() {
+        if app.packets[i].index == sel {
+            return .Some(app.packets[i].clone())
+        }
+    }
+    .None
+}
+
+/// Compute summary statistics across the active filtered packet set.
+pub fn WireglassApp.stats(app: WireglassApp) -> PacketTableStats {
+    compute_packet_stats(app.packets.view_of(), app.filtered_indices.view_of())
+}
+
+/// Project filtered packets into bounded waterfall scene points.
+pub fn WireglassApp.waterfall_points(app: WireglassApp) -> Vec<WaterfallPoint> {
+    let out: Vec<WaterfallPoint> = []
+    let n = std.num.min(app.filtered_indices.len(), WATERFALL_MAX_POINTS)
+    let denom = if n > 1 { (n - 1).to_f32() } else { 1.0 }
+    for i in 0..n {
+        let row = app.packets[app.filtered_indices[i]]
+        out.push(WaterfallPoint {
+            packet_index: row.index,
+            norm_time: i.to_f32() / denom,
+            lane: i % 4,
+            size_bytes: row.length_bytes,
+            posture: row.posture,
+            proto: row.proto,
+            is_burst: row.has_anomaly,
+            is_handshake: row.is_handshake,
+        })
+    }
+    move out
+}
+
+/// Export serialisable cockpit state under the `wireglass_*` persistence contract.
+/// AI opt-in is session-scoped and never persisted.
+pub fn WireglassApp.persisted_state(app: WireglassApp) -> PersistedCockpitState {
+    PersistedCockpitState {
+        window_title: WINDOW_TITLE,
+        reduced_motion: app.prefs.reduced_motion,
+        high_contrast: app.prefs.high_contrast,
+        active_tab: app.active_tab,
+        sort_column: app.table_state.sort_column.id(),
+        sort_desc: app.table_state.sort_dir == .Desc,
+        color_by_protocol: app.color_mode == .Protocol,
+        filter_query: app.filter_field.value.clone(),
+        selected_packet: app.table_state.selected_index,
+        ai_opted_in: false,
+    }
+}
+
+/// Encode `PersistedCockpitState` as JSON.
+pub fn WireglassApp.to_state_json(app: WireglassApp) -> str {
+    std.json.encode(app.persisted_state())
+}
+
+/// Restore cockpit preferences and navigation state from JSON.
+pub fn WireglassApp.apply_state_json(mut app: WireglassApp, json: str) fails { std.json.Bad } {
+    let st = std.json.decode<PersistedCockpitState>(json)?
+    app.window_title = WINDOW_TITLE
+    app.prefs = CockpitPrefs { reduced_motion: st.reduced_motion, high_contrast: st.high_contrast }
+    app.active_tab = st.active_tab
+    app.table_state.sort_column = SortColumn.from_id(st.sort_column)
+    app.table_state.sort_dir = if st.sort_desc { .Desc } else { .Asc }
+    app.color_mode = if st.color_by_protocol { .Protocol } else { .Posture }
+    app.filter_field.set(st.filter_query)
+    app.table_state.selected_index = st.selected_packet
+    // Never restore AI opt-in from persisted or imported state; fail closed
+    // and require explicit opt-in in the current session.
+    app.ai_drawer.opted_in = false
+    app.ai_drawer.status = .Idle
+    app.ai_drawer.download_progress = 0.0
+    app.refresh_filtered()
+}
+
+priv fn draw_overview_tab(mut v: ui.View<WireglassMsg>, s: WireglassApp, stats: PacketTableStats, t: BdsTheme) {
+    if s.packets.len() == 0 {
+        let empty = EmptyPanelSpec {
+            title: "No capture loaded",
+            description: "Load the deterministic local sample capture to inspect PQC posture and traffic visualisations.",
+            cta_label: "Load Sample",
+        }
+        cockpit_empty_panel(mut v, "empty", empty, t, .LoadSampleCapture)
+        return
+    }
+    let pqc_pct: f32 = if stats.total > 0 { stats.pqc_count.to_f32() / stats.total.to_f32() } else { 0.0 }
+    let pqc_int = (pqc_pct * 100.0).to_u64()
+    v.row("metrics", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+        cockpit_metric_card(mut v, "m-packets", MetricSpec { kicker: "FRAMES", value: "${stats.total}", note: s.capture_name.clone(), role: .Accent }, t)
+        cockpit_metric_card(mut v, "m-pqc", MetricSpec { kicker: "PQC SHARE", value: "${pqc_int}%", note: "${stats.pqc_count} PQC", role: .Success }, t)
+        cockpit_metric_card(mut v, "m-anom", MetricSpec { kicker: "ANOMALIES", value: "${stats.anomaly_count}", note: if stats.anomaly_count > 0 { "Review" } else { "Clean" }, role: if stats.anomaly_count > 0 { .Danger } else { .Success } }, t)
+        cockpit_progress_ring(mut v, "pqc-ring", "PQC", pqc_pct, .Success, t)
+    }
+    let banner_role: BdsColorRole = if stats.anomaly_count > 0 { .Warning } else { .Success }
+    let banner_title = if stats.anomaly_count > 0 { "Review flagged frames" } else { "Capture posture nominal" }
+    cockpit_status_banner(mut v, "status", banner_title, "${stats.total_bytes} bytes inspected locally with zero uploads.", banner_role, t)
+    let tl_spec = TimelineViewSpec { width: 880.0, height: 110.0, cursor_norm: 0.5, selected_bucket: .Some(1) }
+    timeline_view(mut v, "mini-timeline", s.timeline_buckets.view_of(), tl_spec, s.prefs)
+    packet_table_view(mut v, "mini-table", s.packets.view_of(), s.filtered_indices.view_of(), s.table_state, t, { idx => .SelectPacket(idx) }, { col => .SortBy(col) })
+}
+
+priv fn draw_active_tab(mut v: ui.View<WireglassMsg>, s: WireglassApp, stats: PacketTableStats, t: BdsTheme) {
+    match s.active_tab {
+        .Overview => draw_overview_tab(mut v, s, stats, t)
+        .Packets => {
+            packet_table_view(mut v, "packets", s.packets.view_of(), s.filtered_indices.view_of(), s.table_state, t, { idx => .SelectPacket(idx) }, { col => .SortBy(col) })
+            if s.selected_row() is .Some(sel) {
+                let info_st = v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_REGULAR) })
+                v.text("selected-detail", "Selected Frame ${sel.frame_number}: ${sel.proto_label()} ${sel.src_endpoint} -> ${sel.dst_endpoint} (${sel.info})", info_st)
+            }
+        }
+        .Constellation => {
+            let cam = constellation_camera_for(.Overview, 880.0, 320.0)
+            constellation_view(mut v, "constellation", s.constellation_rings.view_of(), s.constellation_nodes.view_of(), s.constellation_conduits.view_of(), cam, s.color_mode, s.prefs, s.table_state.selected_index)
+        }
+        .Waterfall => {
+            let pts = s.waterfall_points()
+            let wf_layout = WaterfallLayout { width: 880.0, height: 320.0, lanes: 4, max_bytes: 1500, selected_index: s.table_state.selected_index }
+            waterfall_view(mut v, "waterfall", pts.view_of(), wf_layout, s.color_mode, s.prefs)
+        }
+        .Timeline => {
+            let tl_spec = TimelineViewSpec { width: 880.0, height: 220.0, cursor_norm: 0.35, selected_bucket: .Some(1) }
+            timeline_view(mut v, "timeline", s.timeline_buckets.view_of(), tl_spec, s.prefs)
+        }
+        .Hex => {
+            let sel = s.selected_row()
+            let bytes = if sel is .Some(r) { r.raw_bytes } else { [] }
+            let hex_layout = HexGridLayout { width: 880.0, height: 240.0, selected: if bytes.len() >= 4 { .Some(HexSpan { start: 0, end: 4 }) } else { .None } }
+            hex_viz_view(mut v, "hex", bytes.view_of(), hex_layout, s.prefs)
+        }
+    }
+}
+
+impl ui.App<WireglassMsg> for WireglassApp {
+    fn draw(s: WireglassApp, mut v: ui.View<WireglassMsg>) {
+        let t = cockpit_theme(.WasmShark, s.prefs)
+        let tt = t.token_theme()
+        let stats = s.stats()
+        let status_label = if s.packets.len() == 0 { "Idle" } else if stats.anomaly_count > 0 { "Alert" } else { "Live" }
+        let status_role: BdsColorRole = if s.packets.len() == 0 { .Default } else if stats.anomaly_count > 0 { .Danger } else { .Success }
+        cockpit_shell(mut v, "shell", .WasmShark, s.prefs, t) { mut v =>
+            cockpit_header(mut v, "hdr", .WasmShark, WINDOW_TITLE, "Pure-Blood 0.0.25 Cockpit", status_label, status_role, t)
+            v.row("toolbar", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                cockpit_a11y_toggles(mut v, "a11y", s.prefs, t, .ToggleMotion, .ToggleContrast)
+                v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    let mode_lbl = if s.color_mode == .Posture { "Color: Posture" } else { "Color: Protocol" }
+                    ui.kit.button(mut v, "color-mode", mode_lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tt, .ToggleColorMode)
+                    ai_capsule_button(mut v, "ai-capsule", s.ai_drawer, t, .ToggleAiDrawer)
+                }
+            }
+            let tab_labels: [str; 6] = ["Overview", "Packets", "Constellation", "Waterfall", "Timeline", "Hex"]
+            ui.kit.tabs(mut v, "nav", tab_labels, s.active_tab.index(), .Underline, tt) { ix =>
+                .SelectTab(CockpitTab.from_index(ix))
+            }
+            v.row("filter-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.field(mut v, "filter", "Filter", s.filter_field, tt) { move c => .FilterChanged(move c) }
+                ui.kit.button(mut v, "clear-filter", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tt, .ClearFilter)
+                ui.kit.button(mut v, "load-sample", "Sample", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tt, .LoadSampleCapture)
+                ui.kit.button(mut v, "clear-capture", "Unload", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tt, .ClearCapture)
+            }
+            draw_active_tab(mut v, s, stats, t)
+        }
+        let capsule = build_capsule_preview(s.selected_row(), stats)
+        ui.kit.drawer(mut v, "ai-drawer", s.ai_drawer.open, "Wireglass AI Capsule", tt, ai_drawer_spec(), .CloseAiDrawer) { mut v =>
+            ai_drawer_body(mut v, s.ai_drawer, capsule, t, .CloseAiDrawer, .ToggleAiOptIn, .SubmitAiQuery, .ClearAiInsights) { move c =>
+                .AiQueryChanged(move c)
+            }
+        }
+    }
+
+    fn on(mut s: WireglassApp, msg: WireglassMsg, mut _cmds: ui.Cmds<WireglassMsg>) {
+        match msg {
+            .SelectTab(tab) => s.active_tab = tab
+            .SelectPacket(idx) => {
+                for pos in 0..s.filtered_indices.len() {
+                    if s.packets[s.filtered_indices[pos]].index == idx {
+                        s.table_state.select_filtered_pos(idx, pos, s.filtered_indices.len())
+                        return
+                    }
+                }
+                s.table_state.selected_index = .Some(idx)
+            }
+            .SortBy(col) => {
+                s.table_state.toggle_sort(col)
+                s.refresh_filtered()
+            }
+            .FilterChanged(change) => {
+                let _ = s.filter_field.apply_change(change)
+                s.refresh_filtered()
+            }
+            .ClearFilter => {
+                s.filter_field.set("")
+                s.refresh_filtered()
+            }
+            .NextPacket => s.table_state.select_next(s.packets.view_of(), s.filtered_indices.view_of())
+            .PrevPacket => s.table_state.select_prev(s.packets.view_of(), s.filtered_indices.view_of())
+            .ToggleMotion => s.prefs.reduced_motion = !s.prefs.reduced_motion
+            .ToggleContrast => s.prefs.high_contrast = !s.prefs.high_contrast
+            .ToggleColorMode => s.color_mode = if s.color_mode == .Posture { .Protocol } else { .Posture }
+            .ToggleAiDrawer => s.ai_drawer.toggle_open()
+            .CloseAiDrawer => s.ai_drawer.close()
+            .ToggleAiOptIn => s.ai_drawer.toggle_opt_in()
+            .AiQueryChanged(change) => { let _ = s.ai_drawer.query_field.apply_change(change) }
+            .SubmitAiQuery => { let _ = s.ai_drawer.submit_query(s.selected_row(), s.stats()) }
+            .ClearAiInsights => s.ai_drawer.clear_insights()
+            .LoadSampleCapture => s.load_sample()
+            .ClearCapture => s.clear_capture()
+            .DismissNotice => s.notice = ""
+        }
+    }
+}

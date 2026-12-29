@@ -1,0 +1,312 @@
+/// Pure-Blood compact AI capsule and expandable right-edge drawer for Wireglass.
+/// Enforces collapsed-by-default presentation, explicit opt-in, and zero-payload
+/// redacted telemetry capsules per ADR-002 and SDR-002.
+namespace wasmshark.ui
+
+/// Default logical width of the expandable Wireglass AI drawer.
+pub const AI_DRAWER_WIDTH_PT: f32 = 380.0
+
+/// Hard character ceiling for user questions inside the AI capsule input.
+pub const AI_MAX_QUERY_CHARS: u64 = 240
+
+/// Maximum grounded insights retained in drawer history.
+pub const AI_MAX_INSIGHTS: u64 = 12
+
+/// Provenance notice signalling on-device redacted telemetry execution.
+pub const AI_PROVENANCE_NOTE: str = "On-Device · Raw & Decrypted Payloads Excluded"
+
+/// Secondary privacy boundary note shown inside the capsule drawer.
+pub const AI_BOUNDARY_NOTE: str = "Metadata capsule only. Non-exportable decrypted TLS bytes are never sent."
+
+/// Runtime lifecycle state for the optional local AI analyst.
+@derive(Copy, Eq, Hash, Show)
+pub enum AiRuntimeStatus {
+    Idle
+    Downloading
+    Ready
+    Inferring
+    Blocked
+}
+
+/// Short status label displayed on the compact AI capsule pill and drawer badge.
+pub fn AiRuntimeStatus.label(st: AiRuntimeStatus) -> str {
+    match st {
+        .Idle => "Off"
+        .Downloading => "Loading"
+        .Ready => "Ready"
+        .Inferring => "Analysing"
+        .Blocked => "Blocked"
+    }
+}
+
+/// Semantic BDS badge tone corresponding to `AiRuntimeStatus`.
+pub fn AiRuntimeStatus.badge_tone(st: AiRuntimeStatus) -> ui.kit.BadgeTone {
+    match st {
+        .Idle => .Neutral
+        .Downloading => .Accent
+        .Ready => .Ok
+        .Inferring => .Warn
+        .Blocked => .Danger
+    }
+}
+
+/// Zero-payload redacted telemetry capsule summarised for the AI drawer.
+@derive(Eq, Show)
+pub struct AiCapsuleSummary {
+    pub frame_label: str
+    pub proto_label: str
+    pub posture_label: str
+    pub anomaly_count: u64
+    pub estimated_units: u64
+    pub zero_payload: bool = true
+}
+
+/// Grounded, repetition-guarded insight generated from metadata only.
+@derive(Eq, Show)
+pub struct AiInsight {
+    pub headline: str
+    pub body: str
+    pub grounded_frame: Option<u64> = .None
+    pub repetition_guarded: bool = true
+}
+
+/// State model for the collapsed-by-default compact AI capsule and drawer.
+pub struct AiDrawerState {
+    pub open: bool = false
+    pub opted_in: bool = false
+    pub status: AiRuntimeStatus = .Idle
+    pub download_progress: f32 = 0.0
+    pub query_field: ui.TextField = ui.TextField {}
+    pub insights: Vec<AiInsight> = []
+    pub last_error: str = ""
+}
+
+/// Construct a default collapsed, opted-out `AiDrawerState`.
+pub fn AiDrawerState.new() -> AiDrawerState {
+    AiDrawerState {}
+}
+
+/// Toggle drawer visibility without enabling network activity or inference.
+pub fn AiDrawerState.toggle_open(mut st: AiDrawerState) {
+    st.open = !st.open
+}
+
+/// Close the drawer while keeping user preferences intact.
+pub fn AiDrawerState.close(mut st: AiDrawerState) {
+    st.open = false
+}
+
+/// Toggle explicit local AI opt-in. Turning opt-in off clears progress and errors.
+pub fn AiDrawerState.toggle_opt_in(mut st: AiDrawerState) {
+    st.opted_in = !st.opted_in
+    st.last_error = ""
+    if st.opted_in {
+        st.status = .Ready
+    } else {
+        st.status = .Idle
+        st.download_progress = 0.0
+    }
+}
+
+/// Update model download progress, clamping to `0.0..=1.0`.
+pub fn AiDrawerState.set_download_progress(mut st: AiDrawerState, frac: f32) {
+    if !st.opted_in { return }
+    let clamped = std.f32.clamp(frac, 0.0, 1.0)
+    st.download_progress = clamped
+    st.status = if clamped >= 1.0 { .Ready } else { .Downloading }
+}
+
+/// Remove all cached insights and transient errors from the drawer.
+pub fn AiDrawerState.clear_insights(mut st: AiDrawerState) {
+    st.insights.clear()
+    st.last_error = ""
+}
+
+/// Build a redacted, zero-payload metadata capsule for the active selection.
+pub fn build_capsule_preview(row: Option<PacketRow>, stats: PacketTableStats) -> AiCapsuleSummary {
+    let (frame_label, proto_label, posture_label) = if row is .Some(r) {
+        ("Frame ${r.frame_number}", r.proto_label(), r.posture_label())
+    } else {
+        ("Session (${stats.total} frames)", "Mixed", if stats.anomaly_count > 0 { "Anomaly" } else { "Nominal" })
+    }
+    let approx_bytes = frame_label.len() + proto_label.len() + posture_label.len() + 36
+    let units = (approx_bytes + 3) / 4
+    AiCapsuleSummary {
+        frame_label,
+        proto_label,
+        posture_label,
+        anomaly_count: stats.anomaly_count,
+        estimated_units: units,
+        zero_payload: true,
+    }
+}
+
+/// Produce a deterministic on-device heuristic insight strictly from redacted metadata.
+pub fn synthesise_local_insight(question: str, row: Option<PacketRow>, stats: PacketTableStats) -> AiInsight {
+    let q = question.trim()
+    if row is .Some(r) {
+        let posture_note = match r.posture {
+            .PqcProtected => "Uses hybrid post-quantum protection; HNDL exposure is mitigated."
+            .ClassicalOffered => "Negotiated classical cryptography; review for PQC upgrade."
+            .WeakOrAnomaly => "Flagged as weak or anomalous; inspect handshake and timing."
+        }
+        let body = "Query \"${q}\" on ${r.proto_label()} (${r.src_endpoint} -> ${r.dst_endpoint}, ${r.length_bytes} B). ${posture_note}"
+        return AiInsight {
+            headline: "Frame ${r.frame_number} · ${r.posture_label()}",
+            body,
+            grounded_frame: .Some(r.frame_number),
+            repetition_guarded: true,
+        }
+    }
+    let body = "Query \"${q}\" across ${stats.total} frames (${stats.pqc_count} PQC, ${stats.classical_count} classical, ${stats.anomaly_count} anomaly)."
+    AiInsight {
+        headline: "Capture Posture Summary",
+        body,
+        grounded_frame: .None,
+        repetition_guarded: true,
+    }
+}
+
+/// Validate opt-in state and query bounds before appending a grounded local insight.
+pub fn AiDrawerState.submit_query(
+    mut st: AiDrawerState, row: Option<PacketRow>, stats: PacketTableStats,
+) -> bool {
+    if !st.opted_in {
+        st.status = .Blocked
+        st.last_error = "Enable on-device analysis before submitting a query."
+        return false
+    }
+    let trimmed = st.query_field.value.trim()
+    if trimmed.is_empty() {
+        st.last_error = "Enter a short question about the selected frame or session."
+        return false
+    }
+    if trimmed.len() > AI_MAX_QUERY_CHARS {
+        st.last_error = "Query exceeds ${AI_MAX_QUERY_CHARS} characters."
+        return false
+    }
+    st.status = .Inferring
+    st.last_error = ""
+    let insight = synthesise_local_insight(trimmed, row, stats)
+    if st.insights.len() >= AI_MAX_INSIGHTS {
+        let removed = st.insights.remove(0) catch {
+            NotFound => {
+                st.last_error = "Unable to rotate insight history."
+                st.status = .Blocked
+                return false
+            }
+        }
+        let _ = removed
+    }
+    st.insights.push(move insight)
+    st.query_field.set("")
+    st.status = .Ready
+    true
+}
+
+/// Compact single-control capsule button rendered inside the cockpit header.
+pub fn ai_capsule_button<Msg>(
+    mut v: ui.View<Msg>, slot: str, st: AiDrawerState, t: BdsTheme, move on_toggle: Msg,
+) {
+    let border_col = if st.open { t.focus } else { t.border }
+    let bg_col = if st.open { bds_mix_oklab(t.surface, t.focus, 0.16) } else { t.surface }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(bds_ink(bg_col)),
+        border: .Some(bds_ink(border_col)),
+        border_w: 1.0,
+        radius: 16.0,
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(bds_ink(t.foreground)),
+        font: ui.Font.sized(t.font_xs, ui.FACE_SEMIBOLD),
+    })
+    v.row(slot, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 5.0), style: pill_st }) { mut v =>
+        v.text("label", "AI Capsule", lbl_st)
+        ui.kit.badge(mut v, "status", st.status.label(), st.status.badge_tone(), t.token_theme())
+    }
+    v.on_click(move on_toggle)
+    v.describe(ui.READ_ONLY, "AI Capsule (${st.status.label()})")
+}
+
+priv fn render_capsule_card<Msg>(mut v: ui.View<Msg>, capsule: AiCapsuleSummary, t: BdsTheme) {
+    let tt = t.token_theme()
+    let muted_st = v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_REGULAR) })
+    let val_st = v.style(ui.Style { color: .Some(bds_ink(t.foreground)), font: ui.Font.sized(t.font_xs, ui.FACE_SEMIBOLD) })
+    ui.kit.card_toned(mut v, "capsule", .Elevated, tt) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("title", "Redacted Telemetry Capsule", val_st)
+            ui.kit.badge(mut v, "zero", if capsule.zero_payload { "Zero Payload" } else { "Check" }, .Ok, tt)
+        }
+        v.text("frame", "Target: ${capsule.frame_label} · ${capsule.proto_label} · ${capsule.posture_label}", muted_st)
+        v.text("meta", "Anomalies: ${capsule.anomaly_count} · Est. units: ${capsule.estimated_units}", muted_st)
+    }
+}
+
+priv fn render_insight_list<Msg>(mut v: ui.View<Msg>, insights: [AiInsight], t: BdsTheme) {
+    let tt = t.token_theme()
+    let body_st = v.style(ui.Style { color: .Some(bds_ink(t.foreground)), font: ui.Font.sized(t.font_xs, ui.FACE_REGULAR) })
+    let head_st = v.style(ui.Style { color: .Some(bds_ink(t.focus)), font: ui.Font.sized(t.font_xs, ui.FACE_SEMIBOLD) })
+    if insights.len() == 0 {
+        let hint_st = v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_REGULAR) })
+        v.text("empty-insights", "No insights yet. Opt in and ask about the active frame.", hint_st)
+        return
+    }
+    v.col("insights", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        for i in 0..insights.len() {
+            let item = insights[i]
+            v.col_ix(i, ui.Box { w: .Fill }) { mut v =>
+                ui.kit.card_toned(mut v, "card", .Default, tt) { mut v =>
+                    v.row("top", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.text("headline", item.headline, head_st)
+                        if item.repetition_guarded {
+                            ui.kit.badge(mut v, "guarded", "Guarded", .Neutral, tt)
+                        }
+                    }
+                    v.text("body", item.body, body_st)
+                }
+            }
+        }
+    }
+}
+
+/// Canonical right-edge `DrawerSpec` for the Wireglass compact AI capsule.
+pub fn ai_drawer_spec() -> ui.kit.DrawerSpec {
+    ui.kit.DrawerSpec {
+        edge: .Right,
+        size: AI_DRAWER_WIDTH_PT,
+        dismiss_on_scrim: true,
+        dismiss_on_escape: true,
+    }
+}
+
+/// Render the interior content of the Wireglass AI capsule drawer.
+pub fn ai_drawer_body<Msg: std.Clone>(
+    mut v: ui.View<Msg>, st: AiDrawerState, capsule: AiCapsuleSummary,
+    t: BdsTheme, move on_close: Msg, move on_toggle_opt_in: Msg,
+    move on_submit: Msg, move on_clear: Msg, on_query: |move ui.FieldChange| -> Msg,
+) {
+    let tt = t.token_theme()
+    let g = v.open_col("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(14.0) })
+    ui.kit.callout(mut v, "provenance", .Info, AI_PROVENANCE_NOTE, AI_BOUNDARY_NOTE, tt)
+    ui.kit.switch(mut v, "opt-in", "Enable on-device analysis", st.opted_in, move on_toggle_opt_in, tt)
+    if st.status == .Downloading {
+        let pg = v.open_col("progress-box", ui.Box { w: .Fill, gap: 4.0 })
+        let pct = (st.download_progress * 100.0).to_u64()
+        v.text("pct", "Model weights: ${pct}%", v.style(ui.Style { color: .Some(bds_ink(t.muted)), font: ui.Font.sized(t.font_xs, ui.FACE_MEDIUM) }))
+        ui.kit.progress_bar(mut v, "bar", st.download_progress, 320.0, tt)
+        v.end(move pg)
+    }
+    render_capsule_card(mut v, capsule, t)
+    ui.kit.field(mut v, "query", "Ask AI", st.query_field, tt, on_query)
+    let ag = v.open_row("actions", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween })
+    ui.kit.button(mut v, "ask", "Ask AI", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: !st.opted_in }, tt, move on_submit)
+    ui.kit.button(mut v, "clear", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, tt, move on_clear)
+    ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, tt, on_close)
+    v.end(move ag)
+    if !st.last_error.is_empty() {
+        ui.kit.callout(mut v, "error", .Danger, "Query blocked", st.last_error, tt)
+    }
+    ui.kit.divider_h(mut v, "rule", tt)
+    render_insight_list(mut v, st.insights.view_of(), t)
+    v.end(move g)
+}

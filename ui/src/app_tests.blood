@@ -1,0 +1,236 @@
+/// Deterministic unit and headless `ui.Scene` tests for the pure-Blood Wireglass
+/// cockpit, virtualised packet table, and compact AI capsule drawer.
+/// Zero wall-clock sleeps; zero `pub` items.
+namespace wasmshark.ui
+
+priv fn marker_root() -> ui.Id {
+    ui.key("shell").child("content").child("target-marker")
+}
+
+priv fn step_scene(mut scene: ui.Scene<WireglassMsg>, app: WireglassApp, mut shell: ui.FakeShell) {
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline(app, mut shell, text)
+}
+
+test "wireglass window title, state prefix, and bds vars uphold branding contract" {
+    assert(WINDOW_TITLE == "Wireglass")
+    assert(STATE_PREFIX == "wireglass_")
+    assert(STATE_PREFS.starts_with(STATE_PREFIX))
+    assert(STATE_FILTER.starts_with(STATE_PREFIX))
+    assert(STATE_TAB.starts_with(STATE_PREFIX))
+    assert(STATE_SELECTED.starts_with(STATE_PREFIX))
+    assert(STATE_SORT.starts_with(STATE_PREFIX))
+    assert(STATE_DRAWER.starts_with(STATE_PREFIX))
+    assert(STATE_COLOR_MODE.starts_with(STATE_PREFIX))
+    assert(wireglass_state_name("layout") == "wireglass_layout")
+    assert(wireglass_state_name("wireglass_layout") == "wireglass_layout")
+
+    let spec = wireglass_island_spec()
+    assert(spec.label == "Wireglass")
+    assert(spec.mount_id == "bds-wireglass-island")
+    assert(!spec.mount_id.contains("bsq"))
+
+    let vars = wireglass_css_var_names()
+    assert(vars.len() >= 21)
+    for name in vars {
+        assert(name.starts_with("--bds-"))
+        assert(!name.contains("bsq"))
+    }
+}
+
+test "sample capture loads packets, stats, visualisations, and persisted state round-trips" {
+    let app = WireglassApp.with_sample_capture()
+    assert(app.window_title == "Wireglass")
+    assert(app.packets.len() == 8)
+    assert(app.filtered_indices.len() == 8)
+
+    let stats = app.stats()
+    assert(stats.total == 8)
+    assert(stats.pqc_count == 3)
+    assert(stats.classical_count == 3)
+    assert(stats.anomaly_count == 2)
+    assert(stats.total_bytes > 0)
+    assert(app.waterfall_points().len() == 8)
+
+    app.prefs.reduced_motion = true
+    app.prefs.high_contrast = true
+    app.active_tab = .Waterfall
+    app.color_mode = .Protocol
+    app.table_state.sort_column = .Length
+    app.table_state.sort_dir = .Desc
+    app.filter_field.set("proto:quic")
+    app.refresh_filtered()
+    assert(app.filtered_indices.len() == 2)
+
+    let json = app.to_state_json()
+    assert(json.contains("Wireglass"))
+    let restored = WireglassApp.with_sample_capture()
+    restored.apply_state_json(json)?
+    assert(restored.window_title == "Wireglass")
+    assert(restored.prefs.reduced_motion)
+    assert(restored.prefs.high_contrast)
+    assert(restored.active_tab == .Waterfall)
+    assert(restored.color_mode == .Protocol)
+    assert(restored.table_state.sort_column == .Length)
+    assert(restored.table_state.sort_dir == .Desc)
+    assert(restored.filter_field.value == "proto:quic")
+    assert(restored.filtered_indices.len() == 2)
+}
+
+test "restoring persisted state with ai_opted_in true fails closed" {
+    let app = WireglassApp.with_sample_capture()
+    app.ai_drawer.toggle_opt_in()
+    assert(app.ai_drawer.opted_in)
+    assert(!app.persisted_state().ai_opted_in)
+
+    let base_json = app.to_state_json()
+    let forged = base_json.replace("\"ai_opted_in\":false", "\"ai_opted_in\":true")
+    if forged == base_json {
+        forged = base_json.replace("\"ai_opted_in\": false", "\"ai_opted_in\": true")
+    }
+    let decoded = std.json.decode<PersistedCockpitState>(forged)?
+    assert(decoded.ai_opted_in)
+
+    let restored = WireglassApp.with_sample_capture()
+    restored.ai_drawer.toggle_opt_in()
+    restored.ai_drawer.set_download_progress(0.5)
+    restored.apply_state_json(forged)?
+    assert(!restored.ai_drawer.opted_in)
+    assert(restored.ai_drawer.status == .Idle)
+    assert(restored.ai_drawer.download_progress == 0.0)
+
+    restored.ai_drawer.query_field.set("Why is this flagged?")
+    assert(!restored.ai_drawer.submit_query(restored.selected_row(), restored.stats()))
+    assert(restored.ai_drawer.status == .Blocked)
+}
+
+test "packet table filters, sorts, steps selection, and clamps window bounds" {
+    let app = WireglassApp.with_sample_capture()
+    assert(filter_packet_indices(app.packets.view_of(), "").len() == 8)
+    assert(filter_packet_indices(app.packets.view_of(), "posture:pqc").len() == 3)
+    assert(filter_packet_indices(app.packets.view_of(), "anomaly").len() == 2)
+    assert(filter_packet_indices(app.packets.view_of(), "proto:dns anomaly").len() == 1)
+    assert(filter_packet_indices(app.packets.view_of(), "no-such-host").len() == 0)
+    assert(filter_packet_indices(app.packets.view_of(), "frame:4").len() == 1)
+
+    let by_len_desc = filter_packet_indices(app.packets.view_of(), "")
+    sort_packet_indices(app.packets.view_of(), mut by_len_desc, .Length, .Desc)
+    assert(app.packets[by_len_desc[0]].length_bytes == 1380)
+    assert(app.packets[by_len_desc[by_len_desc.len() - 1]].length_bytes == 60)
+
+    let st = PacketTableState { visible_rows: 100, scroll_first: 50 }
+    st.clamp_window(8)
+    assert(st.visible_rows == PACKET_TABLE_MAX_VISIBLE)
+    assert(st.scroll_first == 7)
+
+    st.toggle_sort(.Length)
+    assert(st.sort_column == .Length && st.sort_dir == .Asc && st.scroll_first == 0)
+    st.toggle_sort(.Length)
+    assert(st.sort_dir == .Desc)
+
+    let step_st = PacketTableState { selected_index: .Some(0), visible_rows: 3 }
+    step_st.select_next(app.packets.view_of(), app.filtered_indices.view_of())
+    assert(step_st.selected_index == .Some(1))
+    step_st.select_prev(app.packets.view_of(), app.filtered_indices.view_of())
+    assert(step_st.selected_index == .Some(0))
+    assert(format_timestamp_ms(48) == "0.048 s")
+    assert(format_timestamp_ms(1250) == "1.250 s")
+}
+
+test "ai drawer is collapsed and fail-closed until opt-in, producing zero-payload insights" {
+    let app = WireglassApp.with_sample_capture()
+    let drawer = AiDrawerState.new()
+    assert(!drawer.open)
+    assert(!drawer.opted_in)
+    assert(drawer.status == .Idle)
+
+    // Fail-closed: query rejected while opted out.
+    drawer.query_field.set("Why is this packet flagged?")
+    assert(!drawer.submit_query(app.selected_row(), app.stats()))
+    assert(drawer.status == .Blocked)
+    assert(drawer.insights.len() == 0)
+
+    // Opt-in enables download progress clamping and local analysis.
+    drawer.toggle_opt_in()
+    assert(drawer.opted_in && drawer.status == .Ready)
+    drawer.set_download_progress(0.45)
+    assert(drawer.status == .Downloading)
+    drawer.set_download_progress(1.5)
+    assert(drawer.download_progress == 1.0 && drawer.status == .Ready)
+
+    // Empty query rejected cleanly.
+    drawer.query_field.set("   ")
+    assert(!drawer.submit_query(app.selected_row(), app.stats()))
+
+    // Overlong query rejected cleanly.
+    let long_q: str = ""
+    for _ in 0..260 { long_q.push("a") }
+    drawer.query_field.set(long_q)
+    assert(!drawer.submit_query(app.selected_row(), app.stats()))
+
+    // Valid query produces grounded zero-payload insight.
+    let capsule = build_capsule_preview(app.selected_row(), app.stats())
+    assert(capsule.zero_payload)
+    drawer.query_field.set("Summarise posture")
+    assert(drawer.submit_query(app.selected_row(), app.stats()))
+    assert(drawer.insights.len() == 1)
+    assert(drawer.insights[0].repetition_guarded)
+    assert(drawer.insights[0].grounded_frame == .Some(1))
+    assert(drawer.query_field.value == "")
+
+    // Opting back out resets status and progress.
+    drawer.toggle_opt_in()
+    assert(!drawer.opted_in && drawer.status == .Idle && drawer.download_progress == 0.0)
+}
+
+test "cockpit renders all tabs and dispatches interactions in headless scene" {
+    let scene = ui.Scene.open<WireglassMsg>(512, 1280.0, 800.0)
+    let app = WireglassApp.with_sample_capture()
+    let shell = ui.FakeShell {}
+    step_scene(mut scene, app, mut shell)
+    assert(scene.a11y_count() > 0)
+    assert(shell.quads > 0)
+    assert(shell.strokes > 0)
+
+    let root = marker_root()
+    let motion_id = root.child("toolbar").child("a11y").child("reduced-motion").child("action")
+    let contrast_id = root.child("toolbar").child("a11y").child("high-contrast").child("action")
+    let color_id = root.child("toolbar").child("controls").child("color-mode")
+    let capsule_id = root.child("toolbar").child("controls").child("ai-capsule")
+    let tabs_id = root.child("nav").child("items")
+
+    scene.input(mut app, .Activate { id: motion_id })
+    assert(app.prefs.reduced_motion)
+    scene.input(mut app, .Activate { id: contrast_id })
+    assert(app.prefs.high_contrast)
+    assert(high_contrast_ok(cockpit_theme(.WasmShark, app.prefs)))
+    scene.input(mut app, .Activate { id: color_id })
+    assert(app.color_mode == .Protocol)
+
+    // Switch across every cockpit tab and confirm each renders cleanly.
+    let tabs: [CockpitTab; 6] = [.Packets, .Constellation, .Waterfall, .Timeline, .Hex, .Overview]
+    for tab in tabs {
+        scene.input(mut app, .Activate { id: tabs_id.index(tab.index()).child("tab") })
+        assert(app.active_tab == tab)
+        step_scene(mut scene, app, mut shell)
+        assert(scene.a11y_count() > 0)
+    }
+
+    // Open AI capsule drawer, opt in, and close cleanly.
+    scene.input(mut app, .Activate { id: capsule_id })
+    assert(app.ai_drawer.open)
+    step_scene(mut scene, app, mut shell)
+    let opt_in_id = ui.key("ai-drawer").child("anchor").child("panel").child("body").child("opt-in").child("action")
+    let close_id = ui.key("ai-drawer").child("anchor").child("panel").child("body").child("actions").child("close")
+    scene.input(mut app, .Activate { id: opt_in_id })
+    assert(app.ai_drawer.opted_in)
+    scene.input(mut app, .Activate { id: close_id })
+    assert(!app.ai_drawer.open)
+
+    // Empty capture state renders cleanly.
+    let unload_id = root.child("filter-bar").child("clear-capture")
+    scene.input(mut app, .Activate { id: unload_id })
+    assert(app.packets.len() == 0)
+    step_scene(mut scene, app, mut shell)
+    assert(scene.a11y_count() > 0)
+}
