@@ -1,0 +1,203 @@
+/// Pure-Blood GPU hex/byte-class heatmap and Shannon entropy ribbon styled with BDS
+/// (`bordersquirrel_design` Ironbark & Obsidian D65 OKLCH accents).
+namespace wasmshark.ui
+
+/// Maximum raw packet bytes rendered and hit-tested in the GPU hex matrix.
+pub const HEX_VIZ_MAX_BYTES: u64 = 512
+
+/// Default byte columns per row in the hex heatmap matrix.
+pub const HEX_VIZ_COLS: u64 = 16
+
+/// Sliding byte window length for per-row Shannon entropy shading.
+pub const HEX_ENTROPY_WINDOW: u64 = 16
+
+/// Visual byte category for recessed forensic packet inspection.
+@derive(Copy, Eq, Hash, Show)
+pub enum ByteClass {
+    NullByte
+    ControlByte
+    PrintableAscii
+    ExtendedByte
+}
+
+/// Half-open byte highlight range `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct HexSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Layout parameters for the hex heatmap matrix and entropy ribbon.
+@derive(Copy, Eq, Show)
+pub struct HexGridLayout {
+    pub width: f32
+    pub height: f32
+    pub cols: u64 = HEX_VIZ_COLS
+    pub cell_pad: f32 = 2.0
+    pub ribbon_height: f32 = 20.0
+    pub selected: Option<HexSpan> = .None
+}
+
+/// Classify a single packet byte into its visual category.
+pub fn classify_byte(b: u8) -> ByteClass {
+    if b == 0 { return .NullByte }
+    if b >= 32 && b <= 126 { return .PrintableAscii }
+    if b < 32 || b == 127 { return .ControlByte }
+    .ExtendedByte
+}
+
+/// Resolve BDS swatch colour for a byte category.
+pub fn byte_class_color(cls: ByteClass, gp: GpuPalette, hc: bool) -> hero.core.RgbaColor {
+    match cls {
+        .NullByte => if hc { hero.core.oklch(0.28, 0.01, 268.0) } else { hero.core.oklch(0.24, 0.015, 268.0) }
+        .ControlByte => gp.proto_udp
+        .PrintableAscii => gp.pqc_flow
+        .ExtendedByte => gp.proto_quic
+    }
+}
+
+/// Compute Shannon entropy (bits per byte, `0.0..=8.0`) over `bytes[start..start+len]`.
+pub fn window_shannon_entropy(bytes: [u8], start: u64, len: u64) -> f32 {
+    if start >= bytes.len() || len == 0 { return 0.0 }
+    let end = std.num.min(bytes.len(), start + len)
+    let span = end - start
+    if span == 0 { return 0.0 }
+    let counts = Vec.filled<u64>(256, 0)
+    for i in start..end {
+        let idx = bytes[i].to_u64()
+        counts[idx] += 1
+    }
+    let total = span.to_f32()
+    let entropy: f32 = 0.0
+    for c in counts {
+        if c > 0 {
+            let p = c.to_f32() / total
+            entropy -= p * std.f32.log2(p)
+        }
+    }
+    std.f32.clamp(entropy, 0.0, 8.0)
+}
+
+/// Interpolate entropy colour using Cartesian OKLab (`mix_oklab` per ADR-002).
+pub fn entropy_strip_color(entropy: f32, gp: GpuPalette, hc: bool) -> hero.core.RgbaColor {
+    let t = std.f32.clamp(entropy / 8.0, 0.0, 1.0)
+    let low = if hc { gp.pqc_flow } else { hero.core.mix_oklab(bds_ironbark_surface(), gp.pqc_flow, 0.55) }
+    let mid = gp.proto_udp
+    let high = gp.anomaly
+    if t < 0.5 {
+        hero.core.mix_oklab(low, mid, t * 2.0)
+    } else {
+        hero.core.mix_oklab(mid, high, (t - 0.5) * 2.0)
+    }
+}
+
+/// Compute the rectangle of byte cell `index` inside the matrix below the entropy ribbon.
+pub fn hex_cell_rect(index: u64, layout: HexGridLayout) -> ui.Rect {
+    let cols = std.num.max(1, layout.cols)
+    let max_rows = (HEX_VIZ_MAX_BYTES + cols - 1) / cols
+    let grid_top = layout.ribbon_height + 6.0
+    let grid_w = std.f32.max(1.0, layout.width - layout.cell_pad * 2.0)
+    let grid_h = std.f32.max(1.0, layout.height - grid_top - layout.cell_pad)
+    let cell_w = grid_w / cols.to_f32()
+    let row_count = std.num.min(max_rows, 32)
+    let cell_h = std.f32.max(4.0, grid_h / row_count.to_f32())
+    let col = index % cols
+    let row = index / cols
+    let x = layout.cell_pad + col.to_f32() * cell_w + layout.cell_pad * 0.5
+    let y = grid_top + row.to_f32() * cell_h + layout.cell_pad * 0.5
+    ui.Rect {
+        x,
+        y,
+        w: std.f32.max(1.0, cell_w - layout.cell_pad),
+        h: std.f32.max(1.0, cell_h - layout.cell_pad),
+    }
+}
+
+/// Hit-test rendered byte cells capped strictly at `HEX_VIZ_MAX_BYTES`.
+pub fn hit_test_hex_byte(
+    byte_count: u64, layout: HexGridLayout, cursor: ui.canvas.Pt,
+) -> Option<u64> {
+    let limit = std.num.min(byte_count, HEX_VIZ_MAX_BYTES)
+    for i in 0..limit {
+        let r = hex_cell_rect(i, layout)
+        if cursor.x >= r.x && cursor.x <= r.x + r.w && cursor.y >= r.y && cursor.y <= r.y + r.h {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Paint the sliding Shannon entropy ribbon along the top edge of the hex well.
+pub fn paint_hex_entropy_ribbon(
+    mut ctx: ui.canvas.Ctx, bytes: [u8], layout: HexGridLayout, gp: GpuPalette, hc: bool,
+) {
+    let limit = std.num.min(bytes.len(), HEX_VIZ_MAX_BYTES)
+    if limit == 0 { return }
+    let windows = (limit + HEX_ENTROPY_WINDOW - 1) / HEX_ENTROPY_WINDOW
+    let seg_w = std.f32.max(1.0, (layout.width - layout.cell_pad * 2.0) / windows.to_f32())
+    for w in 0..windows {
+        let start = w * HEX_ENTROPY_WINDOW
+        let ent = window_shannon_entropy(bytes, start, HEX_ENTROPY_WINDOW)
+        let col = entropy_strip_color(ent, gp, hc)
+        let x = layout.cell_pad + w.to_f32() * seg_w
+        viz_paint_rect(mut ctx, x, layout.cell_pad, std.f32.max(1.0, seg_w - 1.0), layout.ribbon_height - layout.cell_pad, hero.ink(col))
+    }
+}
+
+/// Paint the recessed byte-class heatmap matrix with optional selected span outline.
+pub fn paint_hex_matrix(
+    mut ctx: ui.canvas.Ctx, bytes: [u8], layout: HexGridLayout, gp: GpuPalette, hc: bool,
+) {
+    let limit = std.num.min(bytes.len(), HEX_VIZ_MAX_BYTES)
+    let sel_st = ui.canvas.StrokeStyle { width: 1.5, ink: hero.ink(gp.selection) }
+    for i in 0..limit {
+        let r = hex_cell_rect(i, layout)
+        let cls = classify_byte(bytes[i])
+        let col = byte_class_color(cls, gp, hc)
+        let in_span = if layout.selected is .Some(sp) { i >= sp.start && i < sp.end } else { false }
+        let alpha: f32 = if in_span { 1.0 } else if cls == .NullByte { 0.45 } else { 0.82 }
+        viz_paint_rect(mut ctx, r.x, r.y, r.w, r.h, hero.ink(hero.core.with_alpha(col, alpha)))
+        if in_span {
+            let p0 = ui.canvas.Pt.new(r.x, r.y)
+            let p1 = ui.canvas.Pt.new(r.x + r.w, r.y)
+            let p2 = ui.canvas.Pt.new(r.x + r.w, r.y + r.h)
+            let p3 = ui.canvas.Pt.new(r.x, r.y + r.h)
+            ctx.line(p0, p1, sel_st)
+            ctx.line(p1, p2, sel_st)
+            ctx.line(p2, p3, sel_st)
+            ctx.line(p3, p0, sel_st)
+        }
+    }
+}
+
+/// Paint the complete recessed BDS hex/entropy visualisation frame.
+pub fn paint_hex_scene(
+    mut ctx: ui.canvas.Ctx, bytes: [u8], layout: HexGridLayout, prefs: CockpitPrefs,
+) {
+    let gp = gpu_palette(prefs)
+    let bg = if prefs.high_contrast { hc_void() } else { bds_ironbark_surface() }
+    viz_paint_rect(mut ctx, 0.0, 0.0, layout.width, layout.height, hero.ink(bg))
+    paint_hex_entropy_ribbon(mut ctx, bytes, layout, gp, prefs.high_contrast)
+    paint_hex_matrix(mut ctx, bytes, layout, gp, prefs.high_contrast)
+}
+
+/// Emit the retained-mode BDS-framed GPU hex/entropy visualisation widget.
+pub fn hex_viz_view<Msg>(
+    mut v: ui.View<Msg>, slot: str, bytes: [u8], layout: HexGridLayout, prefs: CockpitPrefs,
+) {
+    let gp = gpu_palette(prefs)
+    let border_col = if prefs.high_contrast { hc_border() } else { bds_ironbark_border() }
+    let frame = ui.Style {
+        bg: .Some(hero.ink(gp.clear_bg)),
+        border: .Some(hero.ink(border_col)),
+        border_w: 1.0,
+        radius: 8.0,
+    }
+    let count = std.num.min(bytes.len(), HEX_VIZ_MAX_BYTES)
+    v.stack(slot, ui.Box { w: .Fixed(layout.width), h: .Fixed(layout.height), style: v.style(frame) }) { mut v =>
+        v.canvas_static("hex-canvas", ui.Size { w: layout.width, h: layout.height }) { mut ctx =>
+            paint_hex_scene(mut ctx, bytes, layout, prefs)
+        }
+    }
+    v.describe(ui.READ_ONLY, "BDS Hex Matrix (${count} bytes)")
+}
