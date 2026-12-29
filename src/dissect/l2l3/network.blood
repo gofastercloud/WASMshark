@@ -247,6 +247,7 @@ priv fn is_ipv6_ext_header(proto: u8) -> bool {
         proto == IP_PROTO_SHIM6
 }
 
+@derive(Copy)
 priv struct Ipv6ExtChain {
     upper_protocol: u8,
     ext_header_count: u8,

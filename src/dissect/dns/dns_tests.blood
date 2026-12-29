@@ -415,3 +415,148 @@ test "parse_dns truncated, malformed RRs, invalid label type, and lossy UTF-8" {
     let utf8_msg = parse_dns(bad_utf8.view_of())?
     assert !utf8_msg.questions[0].qname.is_empty()
 }
+
+priv fn push_filled_label(mut buf: std.bytes.Bytes, len: u64, ch: u8) {
+    buf.push_byte(len.to_u8())
+    for _ in 0..len {
+        buf.push_byte(ch)
+    }
+}
+
+priv fn build_backward_hop_msg(hops: u8) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.new()
+    push_dns_header(mut buf, 1, 0x0100, 1, 2, 0, 0)
+    // Question at offset 12: root name + type + class
+    buf.push_byte(0)
+    buf.push_u16_be(DNS_TYPE_A)
+    buf.push_u16_be(DNS_CLASS_IN)
+    // Answer 1: unknown RR holding `hops` strictly backward compression pointers
+    let rdata_len = hops.to_u16() * 2
+    buf.push_u16_be(0xC00C)
+    buf.push_u16_be(99)
+    buf.push_u16_be(DNS_CLASS_IN)
+    buf.push_u32_be(60)
+    buf.push_u16_be(rdata_len)
+    let prev_off = buf.len().to_u16()
+    buf.push_u16_be(0xC00C)
+    for _ in 0..(hops - 1) {
+        let next_off = buf.len().to_u16()
+        buf.push_u16_be(0xC000 | prev_off)
+        prev_off = next_off
+    }
+    // Answer 2: pointer to the last pointer in Answer 1's RDATA -> `hops + 1` hops total
+    buf.push_u16_be(0xC000 | prev_off)
+    buf.push_u16_be(DNS_TYPE_A)
+    buf.push_u16_be(DNS_CLASS_IN)
+    buf.push_u32_be(60)
+    buf.push_u16_be(4)
+    buf.push_bytes(b"\x01\x02\x03\x04")
+    buf
+}
+
+test "parse_dns RFC 1035 wire-length, hop boundary, and truncated RDATA pointer guards" {
+    // Exact 255-octet wire name (3*64 + 62 + 1 root = 255) succeeds.
+    let max_ok = std.bytes.Bytes.new()
+    push_dns_header(mut max_ok, 1, 0x0100, 1, 0, 0, 0)
+    push_filled_label(mut max_ok, 63, 0x61)
+    push_filled_label(mut max_ok, 63, 0x62)
+    push_filled_label(mut max_ok, 63, 0x63)
+    push_filled_label(mut max_ok, 61, 0x64)
+    max_ok.push_byte(0)
+    max_ok.push_u16_be(DNS_TYPE_A)
+    max_ok.push_u16_be(DNS_CLASS_IN)
+    let ok_msg = parse_dns(max_ok.view_of())?
+    assert ok_msg.questions[0].qname.len() == 253
+
+    // 256-octet wire name (3*64 + 63 + 1 root = 256) fails NameTooLong.
+    let too_long = std.bytes.Bytes.new()
+    push_dns_header(mut too_long, 1, 0x0100, 1, 0, 0, 0)
+    push_filled_label(mut too_long, 63, 0x61)
+    push_filled_label(mut too_long, 63, 0x62)
+    push_filled_label(mut too_long, 63, 0x63)
+    push_filled_label(mut too_long, 62, 0x64)
+    too_long.push_byte(0)
+    too_long.push_u16_be(DNS_TYPE_A)
+    too_long.push_u16_be(DNS_CLASS_IN)
+    let .Err(e_long) = try { parse_dns(too_long.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_long == .NameTooLong
+
+    // Exactly MAX_POINTER_HOPS (16) backward hops succeeds (15 in Answer 1 + 1 in Answer 2).
+    let hop16 = build_backward_hop_msg(MAX_POINTER_HOPS - 1)
+    let hop16_msg = parse_dns(hop16.view_of())?
+    assert hop16_msg.answers.len() == 2
+    assert hop16_msg.answers[1].name == ""
+
+    // Pointer to header offset 0 is rejected as out of bounds.
+    let ptr0 = std.bytes.Bytes.new()
+    push_dns_header(mut ptr0, 1, 0x0100, 1, 0, 0, 0)
+    ptr0.push_u16_be(0xC000)
+    ptr0.push_u16_be(DNS_TYPE_A)
+    ptr0.push_u16_be(DNS_CLASS_IN)
+    let .Err(e_ptr0) = try { parse_dns(ptr0.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_ptr0 is .PointerOutOfBounds { offset: 0, msg_len: _ }
+
+    // Truncated compression pointer (single 0xC0 byte) inside CNAME RDATA.
+    let cname_trunc_ptr = std.bytes.Bytes.new()
+    push_dns_header(mut cname_trunc_ptr, 1, 0x8180, 0, 1, 0, 0)
+    cname_trunc_ptr.push_byte(0)
+    cname_trunc_ptr.push_u16_be(DNS_TYPE_CNAME)
+    cname_trunc_ptr.push_u16_be(DNS_CLASS_IN)
+    cname_trunc_ptr.push_u32_be(60)
+    cname_trunc_ptr.push_u16_be(1)
+    cname_trunc_ptr.push_byte(0xC0)
+    let .Err(e_ctp) = try { parse_dns(cname_trunc_ptr.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_ctp == .MalformedRdata { rtype: DNS_TYPE_CNAME }
+
+    // Self-loop compression pointer inside CNAME RDATA (offset 23 -> 23).
+    let cname_self = std.bytes.Bytes.new()
+    push_dns_header(mut cname_self, 1, 0x8180, 0, 1, 0, 0)
+    cname_self.push_byte(0)
+    cname_self.push_u16_be(DNS_TYPE_CNAME)
+    cname_self.push_u16_be(DNS_CLASS_IN)
+    cname_self.push_u32_be(60)
+    cname_self.push_u16_be(2)
+    cname_self.push_u16_be(0xC017)
+    let .Err(e_cs) = try { parse_dns(cname_self.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_cs == .PointerLoop { hops: 1 }
+
+    // Truncated compression pointer inside HTTPS target RDATA.
+    let https_trunc_ptr = std.bytes.Bytes.new()
+    push_dns_header(mut https_trunc_ptr, 1, 0x8180, 0, 1, 0, 0)
+    https_trunc_ptr.push_byte(0)
+    https_trunc_ptr.push_u16_be(DNS_TYPE_HTTPS)
+    https_trunc_ptr.push_u16_be(DNS_CLASS_IN)
+    https_trunc_ptr.push_u32_be(60)
+    https_trunc_ptr.push_u16_be(3)
+    https_trunc_ptr.push_u16_be(1)
+    https_trunc_ptr.push_byte(0xC0)
+    let .Err(e_htp) = try { parse_dns(https_trunc_ptr.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_htp == .MalformedRdata { rtype: DNS_TYPE_HTTPS }
+
+    // Valid TXT RR containing a single 0-length character string.
+    let empty_txt = std.bytes.Bytes.new()
+    push_dns_header(mut empty_txt, 1, 0x8180, 0, 1, 0, 0)
+    empty_txt.push_byte(0)
+    empty_txt.push_u16_be(DNS_TYPE_TXT)
+    empty_txt.push_u16_be(DNS_CLASS_IN)
+    empty_txt.push_u32_be(60)
+    empty_txt.push_u16_be(1)
+    empty_txt.push_byte(0)
+    let txt_msg = parse_dns(empty_txt.view_of())?
+    assert txt_msg.answers[0].rdata is .TXT(t) && t == ""
+}

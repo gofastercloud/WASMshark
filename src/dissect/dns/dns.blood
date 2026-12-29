@@ -281,7 +281,8 @@ priv fn dns_name_append_label(
     mut out: std.bytes.Bytes,
     mut anomalies: DnsAnomalies,
 ) fails { DnsError } {
-    if s.wire_len + 1 + label_len > MAX_DNS_NAME_LEN {
+    // Reserve 1 octet for the mandatory terminating root label (RFC 1035 §2.3.4).
+    if s.wire_len + 1 + label_len >= MAX_DNS_NAME_LEN {
         fail .NameTooLong
     }
     s.wire_len += 1 + label_len
