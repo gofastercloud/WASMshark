@@ -84,10 +84,10 @@ pub fn paint_timeline_axes(
     mut ctx: ui.canvas.Ctx, spec: TimelineViewSpec, gp: GpuPalette, hc: bool,
 ) {
     let bg = if hc { hc_void() } else { bds_ironbark_surface() }
-    viz_paint_rect(mut ctx, 0.0, 0.0, spec.width, spec.height, hero.ink(bg))
+    viz_paint_rect(mut ctx, 0.0, 0.0, spec.width, spec.height, bds_ink(bg))
     let st = ui.canvas.StrokeStyle {
         width: 1.0,
-        ink: hero.ink(hero.core.with_alpha(gp.grid_line, 0.5)),
+        ink: bds_ink(bds_with_alpha(gp.grid_line, 0.5)),
     }
     let plot_w = std.f32.max(1.0, spec.width - TIMELINE_PAD_X * 2.0)
     let plot_h = std.f32.max(1.0, spec.height - TIMELINE_PAD_Y * 2.0)
@@ -114,15 +114,15 @@ pub fn paint_timeline_bars(
         let x = cx - bar_w * 0.5
         let is_sel = spec.selected_bucket == .Some(b.index)
         let top_y = timeline_value_y(b.total_packets, peak, spec)
-        let base_col = if is_sel { gp.selection } else { hero.core.with_alpha(gp.proto_tcp, 0.75) }
-        viz_paint_rect(mut ctx, x, top_y, bar_w, base_y - top_y, hero.ink(base_col))
+        let base_col = if is_sel { gp.selection } else { bds_with_alpha(gp.proto_tcp, 0.75) }
+        viz_paint_rect(mut ctx, x, top_y, bar_w, base_y - top_y, bds_ink(base_col))
         if b.pqc_packets > 0 {
             let pqc_y = timeline_value_y(std.num.min(b.pqc_packets, b.total_packets), peak, spec)
-            viz_paint_rect(mut ctx, x, pqc_y, bar_w, base_y - pqc_y, hero.ink(gp.pqc_flow))
+            viz_paint_rect(mut ctx, x, pqc_y, bar_w, base_y - pqc_y, bds_ink(gp.pqc_flow))
         }
         if b.anomaly_packets > 0 {
             let anom_h = std.f32.max(3.0, base_y - timeline_value_y(std.num.min(b.anomaly_packets, b.total_packets), peak, spec))
-            viz_paint_rect(mut ctx, x, top_y, bar_w, std.f32.min(anom_h, base_y - top_y), hero.ink(gp.anomaly))
+            viz_paint_rect(mut ctx, x, top_y, bar_w, std.f32.min(anom_h, base_y - top_y), bds_ink(gp.anomaly))
         }
     }
 }
@@ -134,7 +134,7 @@ pub fn paint_timeline_envelope(
     let limit = std.num.min(buckets.len(), TIMELINE_MAX_BUCKETS)
     if limit == 0 { return }
     let peak = std.num.max(1, timeline_peak_packets(buckets))
-    let line_st = ui.canvas.StrokeStyle { width: 1.6, ink: hero.ink(gp.selection), caps: ui.CAP_ROUND }
+    let line_st = ui.canvas.StrokeStyle { width: 1.6, ink: bds_ink(gp.selection), caps: ui.CAP_ROUND }
     for i in 1..limit {
         let p0 = ui.canvas.Pt.new(timeline_bucket_x(i - 1, limit, spec), timeline_value_y(buckets[i - 1].total_packets, peak, spec))
         let p1 = ui.canvas.Pt.new(timeline_bucket_x(i, limit, spec), timeline_value_y(buckets[i].total_packets, peak, spec))
@@ -146,7 +146,7 @@ pub fn paint_timeline_envelope(
                 timeline_bucket_x(i, limit, spec),
                 timeline_value_y(buckets[i].total_packets, peak, spec) - 6.0,
             )
-            viz_paint_diamond(mut ctx, pin, 3.8, hero.ink(gp.anomaly))
+            viz_paint_diamond(mut ctx, pin, 3.8, bds_ink(gp.anomaly))
         }
     }
 }
@@ -158,7 +158,7 @@ pub fn paint_timeline_cursor(
     if spec.cursor_norm < 0.0 || spec.cursor_norm > 1.0 { return }
     let plot_w = std.f32.max(1.0, spec.width - TIMELINE_PAD_X * 2.0)
     let x = TIMELINE_PAD_X + spec.cursor_norm * plot_w
-    let st = ui.canvas.StrokeStyle { width: 1.5, ink: hero.ink(gp.selection), caps: ui.CAP_ROUND }
+    let st = ui.canvas.StrokeStyle { width: 1.5, ink: bds_ink(gp.selection), caps: ui.CAP_ROUND }
     ctx.line(ui.canvas.Pt.new(x, TIMELINE_PAD_Y * 0.5), ui.canvas.Pt.new(x, spec.height - TIMELINE_PAD_Y * 0.5), st)
 }
 
@@ -181,8 +181,8 @@ pub fn timeline_view<Msg>(
     let gp = gpu_palette(prefs)
     let border_col = if prefs.high_contrast { hc_border() } else { bds_ironbark_border() }
     let frame = ui.Style {
-        bg: .Some(hero.ink(gp.clear_bg)),
-        border: .Some(hero.ink(border_col)),
+        bg: .Some(bds_ink(gp.clear_bg)),
+        border: .Some(bds_ink(border_col)),
         border_w: 1.0,
         radius: 8.0,
     }

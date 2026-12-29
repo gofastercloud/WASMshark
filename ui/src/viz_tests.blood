@@ -153,11 +153,11 @@ test "bds css variables and ironbark obsidian contrast meet contract" {
         assert(entry.css_var.starts_with("--bds-"))
         assert(!entry.css_var.contains("bsq"))
     }
-    assert(hero.core.contrast(text_primary(), bds_ironbark_surface()) >= 7.0)
-    assert(hero.core.contrast(bds_ironbark_border(), obsidian_void()) >= 3.0)
+    assert(bds_contrast(text_primary(), bds_ironbark_surface()) >= 7.0)
+    assert(bds_contrast(bds_ironbark_border(), obsidian_void()) >= 3.0)
     let hc_gp = gpu_palette(CockpitPrefs { high_contrast: true })
-    assert(hero.core.contrast(hc_gp.selection, hc_gp.clear_bg) >= 7.0)
-    assert(hero.core.contrast(hc_gp.anomaly, hc_gp.clear_bg) >= 7.0)
+    assert(bds_contrast(hc_gp.selection, hc_gp.clear_bg) >= 7.0)
+    assert(bds_contrast(hc_gp.anomaly, hc_gp.clear_bg) >= 7.0)
     assert(viz_point_color(.PqcProtected, .Tcp, .Posture, hc_gp) == hc_gp.pqc_flow)
     assert(viz_point_color(.PqcProtected, .Tcp, .Protocol, hc_gp) == hc_gp.proto_tcp)
 }
@@ -252,11 +252,33 @@ test "hex classification, shannon entropy, hit test cap, and span rendering" {
     assert(ctx.len() == 16)
 }
 
-test "all four bds visualisation widgets render inside headless scene harness" {
-    let h = hero.scene.Harness.open<VizTestModel, VizTestMsg>(VizTestModel {}, 960.0, 640.0, true)
-    h.redraw()
-    assert(h.speak("viz-shell/content/target-marker/wf").contains("BDS Time-Strata Waterfall (12 packets)"))
-    assert(h.speak("viz-shell/content/target-marker/const").contains("BDS Constellation (2 rings, 3 hosts)"))
-    assert(h.speak("viz-shell/content/target-marker/tl").contains("BDS Traffic Timeline (16 buckets)"))
-    assert(h.speak("viz-shell/content/target-marker/hex").contains("BDS Hex Matrix (16 bytes)"))
+test "all four bds visualisation widgets render inside headless scene" {
+    let scene = ui.Scene.open<VizTestMsg>(256, 960.0, 640.0)
+    let model = VizTestModel {}
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    scene.step_outline(model, mut shell, text)
+    assert(scene.a11y_count() > 0)
+    assert(shell.strokes > 0)
+    let marker = ui.key("viz-shell").child("content").child("target-marker")
+    let .Some(wf_r) = scene.rect_of(marker.child("wf")) else {
+        assert(false)
+        return
+    }
+    let .Some(cn_r) = scene.rect_of(marker.child("const")) else {
+        assert(false)
+        return
+    }
+    let .Some(tl_r) = scene.rect_of(marker.child("tl")) else {
+        assert(false)
+        return
+    }
+    let .Some(hx_r) = scene.rect_of(marker.child("hex")) else {
+        assert(false)
+        return
+    }
+    assert(wf_r.w == 400.0 && wf_r.h == 180.0)
+    assert(cn_r.w == 400.0 && cn_r.h == 180.0)
+    assert(tl_r.w == 400.0 && tl_r.h == 100.0)
+    assert(hx_r.w == 400.0 && hx_r.h == 96.0)
 }

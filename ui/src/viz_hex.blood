@@ -47,9 +47,9 @@ pub fn classify_byte(b: u8) -> ByteClass {
 }
 
 /// Resolve BDS swatch colour for a byte category.
-pub fn byte_class_color(cls: ByteClass, gp: GpuPalette, hc: bool) -> hero.core.RgbaColor {
+pub fn byte_class_color(cls: ByteClass, gp: GpuPalette, hc: bool) -> color.Rgba {
     match cls {
-        .NullByte => if hc { hero.core.oklch(0.28, 0.01, 268.0) } else { hero.core.oklch(0.24, 0.015, 268.0) }
+        .NullByte => if hc { bds_oklch(0.28, 0.01, 268.0) } else { bds_oklch(0.24, 0.015, 268.0) }
         .ControlByte => gp.proto_udp
         .PrintableAscii => gp.pqc_flow
         .ExtendedByte => gp.proto_quic
@@ -79,15 +79,15 @@ pub fn window_shannon_entropy(bytes: [u8], start: u64, len: u64) -> f32 {
 }
 
 /// Interpolate entropy colour using Cartesian OKLab (`mix_oklab` per ADR-002).
-pub fn entropy_strip_color(entropy: f32, gp: GpuPalette, hc: bool) -> hero.core.RgbaColor {
+pub fn entropy_strip_color(entropy: f32, gp: GpuPalette, hc: bool) -> color.Rgba {
     let t = std.f32.clamp(entropy / 8.0, 0.0, 1.0)
-    let low = if hc { gp.pqc_flow } else { hero.core.mix_oklab(bds_ironbark_surface(), gp.pqc_flow, 0.55) }
+    let low = if hc { gp.pqc_flow } else { bds_mix_oklab(bds_ironbark_surface(), gp.pqc_flow, 0.55) }
     let mid = gp.proto_udp
     let high = gp.anomaly
     if t < 0.5 {
-        hero.core.mix_oklab(low, mid, t * 2.0)
+        bds_mix_oklab(low, mid, t * 2.0)
     } else {
-        hero.core.mix_oklab(mid, high, (t - 0.5) * 2.0)
+        bds_mix_oklab(mid, high, (t - 0.5) * 2.0)
     }
 }
 
@@ -140,7 +140,7 @@ pub fn paint_hex_entropy_ribbon(
         let ent = window_shannon_entropy(bytes, start, HEX_ENTROPY_WINDOW)
         let col = entropy_strip_color(ent, gp, hc)
         let x = layout.cell_pad + w.to_f32() * seg_w
-        viz_paint_rect(mut ctx, x, layout.cell_pad, std.f32.max(1.0, seg_w - 1.0), layout.ribbon_height - layout.cell_pad, hero.ink(col))
+        viz_paint_rect(mut ctx, x, layout.cell_pad, std.f32.max(1.0, seg_w - 1.0), layout.ribbon_height - layout.cell_pad, bds_ink(col))
     }
 }
 
@@ -149,14 +149,14 @@ pub fn paint_hex_matrix(
     mut ctx: ui.canvas.Ctx, bytes: [u8], layout: HexGridLayout, gp: GpuPalette, hc: bool,
 ) {
     let limit = std.num.min(bytes.len(), HEX_VIZ_MAX_BYTES)
-    let sel_st = ui.canvas.StrokeStyle { width: 1.5, ink: hero.ink(gp.selection) }
+    let sel_st = ui.canvas.StrokeStyle { width: 1.5, ink: bds_ink(gp.selection) }
     for i in 0..limit {
         let r = hex_cell_rect(i, layout)
         let cls = classify_byte(bytes[i])
         let col = byte_class_color(cls, gp, hc)
         let in_span = if layout.selected is .Some(sp) { i >= sp.start && i < sp.end } else { false }
         let alpha: f32 = if in_span { 1.0 } else if cls == .NullByte { 0.45 } else { 0.82 }
-        viz_paint_rect(mut ctx, r.x, r.y, r.w, r.h, hero.ink(hero.core.with_alpha(col, alpha)))
+        viz_paint_rect(mut ctx, r.x, r.y, r.w, r.h, bds_ink(bds_with_alpha(col, alpha)))
         if in_span {
             let p0 = ui.canvas.Pt.new(r.x, r.y)
             let p1 = ui.canvas.Pt.new(r.x + r.w, r.y)
@@ -176,7 +176,7 @@ pub fn paint_hex_scene(
 ) {
     let gp = gpu_palette(prefs)
     let bg = if prefs.high_contrast { hc_void() } else { bds_ironbark_surface() }
-    viz_paint_rect(mut ctx, 0.0, 0.0, layout.width, layout.height, hero.ink(bg))
+    viz_paint_rect(mut ctx, 0.0, 0.0, layout.width, layout.height, bds_ink(bg))
     paint_hex_entropy_ribbon(mut ctx, bytes, layout, gp, prefs.high_contrast)
     paint_hex_matrix(mut ctx, bytes, layout, gp, prefs.high_contrast)
 }
@@ -188,8 +188,8 @@ pub fn hex_viz_view<Msg>(
     let gp = gpu_palette(prefs)
     let border_col = if prefs.high_contrast { hc_border() } else { bds_ironbark_border() }
     let frame = ui.Style {
-        bg: .Some(hero.ink(gp.clear_bg)),
-        border: .Some(hero.ink(border_col)),
+        bg: .Some(bds_ink(gp.clear_bg)),
+        border: .Some(bds_ink(border_col)),
         border_w: 1.0,
         radius: 8.0,
     }

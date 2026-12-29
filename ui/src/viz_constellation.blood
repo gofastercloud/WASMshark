@@ -158,11 +158,11 @@ pub fn paint_constellation_rings(
     cam: ConstellationCamera, mode: VizColorMode, gp: GpuPalette, hc: bool,
 ) {
     let bg = if hc { hc_void() } else { gp.clear_bg }
-    viz_paint_rect(mut ctx, 0.0, 0.0, cam.width, cam.height, hero.ink(bg))
+    viz_paint_rect(mut ctx, 0.0, 0.0, cam.width, cam.height, bds_ink(bg))
     let center = constellation_project(0.0, 0.0, cam)
     let guide_st = ui.canvas.StrokeStyle {
         width: 0.75,
-        ink: hero.ink(hero.core.with_alpha(if hc { hc_border() } else { bds_ironbark_border() }, 0.35)),
+        ink: bds_ink(bds_with_alpha(if hc { hc_border() } else { bds_ironbark_border() }, 0.35)),
     }
     ctx.arc(center, std.f32.min(cam.width, cam.height) * 0.42, 0.0, std.f32.TAU, guide_st)
     let limit = std.num.min(rings.len(), CONSTELLATION_MAX_RINGS)
@@ -173,7 +173,7 @@ pub fn paint_constellation_rings(
         let col = if mode == .Posture { viz_posture_color(ring.posture, gp) } else { gp.grid_line }
         let st = ui.canvas.StrokeStyle {
             width: if ring.has_anomaly { 1.8 } else { 1.1 },
-            ink: hero.ink(hero.core.with_alpha(col, if hc { 0.9 } else { 0.45 })),
+            ink: bds_ink(bds_with_alpha(col, if hc { 0.9 } else { 0.45 })),
             caps: if ring.has_anomaly { ui.CAP_DASH } else { ui.CAP_ROUND },
             dash_period: if ring.has_anomaly { 8.0 } else { 0.0 },
             dash_duty: 0.55,
@@ -200,14 +200,14 @@ pub fn paint_constellation_conduits(
         let col = viz_point_color(c.posture, c.proto, mode, gp)
         let base_st = ui.canvas.StrokeStyle {
             width: if c.has_anomaly { 2.0 } else { 1.2 },
-            ink: hero.ink(hero.core.with_alpha(col, if c.has_anomaly { 0.85 } else { 0.48 })),
+            ink: bds_ink(bds_with_alpha(col, if c.has_anomaly { 0.85 } else { 0.48 })),
             caps: ui.CAP_ROUND,
         }
         ctx.quad_bezier(p0, ctrl, p1, base_st)
         if !reduced_motion {
             let pulse_st = ui.canvas.StrokeStyle {
                 width: 2.4,
-                ink: hero.ink(hero.core.with_alpha(col, 0.92)),
+                ink: bds_ink(bds_with_alpha(col, 0.92)),
                 caps: ui.CAP_ROUND,
                 drift: ui.canvas.Drift.Slide { period_ns: if c.has_anomaly { 1_300_000_000u64 } else { 2_400_000_000u64 } },
             }
@@ -228,7 +228,7 @@ pub fn paint_constellation_nodes(
         let .Some(pos) = constellation_node_screen(node, rings, cam) else { continue }
         let r = constellation_node_radius(node, cam.zoom)
         let col = viz_point_color(node.posture, node.proto, mode, gp)
-        viz_paint_disc(mut ctx, pos, r, hero.ink(col))
+        viz_paint_disc(mut ctx, pos, r, bds_ink(col))
         if node.has_anomaly || selected_id == .Some(node.id) {
             let is_sel = selected_id == .Some(node.id)
             let drift = if !reduced_motion && node.has_anomaly {
@@ -238,7 +238,7 @@ pub fn paint_constellation_nodes(
             }
             let halo_st = ui.canvas.StrokeStyle {
                 width: if is_sel { 2.0 } else { 1.4 },
-                ink: hero.ink(if is_sel { gp.selection } else { gp.anomaly }),
+                ink: bds_ink(if is_sel { gp.selection } else { gp.anomaly }),
                 drift,
             }
             ctx.arc(pos, r + 4.5, 0.0, std.f32.TAU, halo_st)
@@ -267,8 +267,8 @@ pub fn constellation_view<Msg>(
     let gp = gpu_palette(prefs)
     let border_col = if prefs.high_contrast { hc_border() } else { bds_ironbark_border() }
     let frame = ui.Style {
-        bg: .Some(hero.ink(gp.clear_bg)),
-        border: .Some(hero.ink(border_col)),
+        bg: .Some(bds_ink(gp.clear_bg)),
+        border: .Some(bds_ink(border_col)),
         border_w: 1.0,
         radius: 8.0,
     }

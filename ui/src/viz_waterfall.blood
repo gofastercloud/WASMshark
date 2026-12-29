@@ -74,13 +74,13 @@ pub struct BdsVarEntry {
 }
 
 /// Ironbark recessed surface swatch (D65 OKLCH) complementing Obsidian Void.
-pub fn bds_ironbark_surface() -> hero.core.RgbaColor {
-    hero.core.oklch(0.180, 0.022, 42.0)
+pub fn bds_ironbark_surface() -> color.Rgba {
+    bds_oklch(0.180, 0.022, 42.0)
 }
 
 /// Ironbark structural hairline swatch (D65 OKLCH) for recessed viz frames.
-pub fn bds_ironbark_border() -> hero.core.RgbaColor {
-    hero.core.oklch(0.560, 0.045, 42.0)
+pub fn bds_ironbark_border() -> color.Rgba {
+    bds_oklch(0.560, 0.045, 42.0)
 }
 
 /// Canonical `--bds-*` CSS variable list exposed by pure-Blood visualisations.
@@ -96,7 +96,7 @@ pub fn bds_viz_css_vars() -> Vec<BdsVarEntry> {
 }
 
 /// Resolve a protocol colour from the active `GpuPalette`.
-pub fn viz_proto_color(proto: VizProto, gp: GpuPalette) -> hero.core.RgbaColor {
+pub fn viz_proto_color(proto: VizProto, gp: GpuPalette) -> color.Rgba {
     match proto {
         .Tcp => gp.proto_tcp
         .Udp => gp.proto_udp
@@ -109,7 +109,7 @@ pub fn viz_proto_color(proto: VizProto, gp: GpuPalette) -> hero.core.RgbaColor {
 }
 
 /// Resolve a posture colour from the active `GpuPalette`.
-pub fn viz_posture_color(posture: VizPosture, gp: GpuPalette) -> hero.core.RgbaColor {
+pub fn viz_posture_color(posture: VizPosture, gp: GpuPalette) -> color.Rgba {
     match posture {
         .PqcProtected => gp.pqc_flow
         .ClassicalOffered => gp.proto_udp
@@ -120,7 +120,7 @@ pub fn viz_posture_color(posture: VizPosture, gp: GpuPalette) -> hero.core.RgbaC
 /// Resolve final GPU point ink using the active colouring mode.
 pub fn viz_point_color(
     posture: VizPosture, proto: VizProto, mode: VizColorMode, gp: GpuPalette,
-) -> hero.core.RgbaColor {
+) -> color.Rgba {
     match mode {
         .Posture => viz_posture_color(posture, gp)
         .Protocol => viz_proto_color(proto, gp)
@@ -230,8 +230,8 @@ pub fn paint_waterfall_grid(
     mut ctx: ui.canvas.Ctx, layout: WaterfallLayout, gp: GpuPalette, hc: bool,
 ) {
     let bg = if hc { hc_void() } else { bds_ironbark_surface() }
-    viz_paint_rect(mut ctx, 0.0, 0.0, layout.width, layout.height, hero.ink(bg))
-    let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: hero.ink(hero.core.with_alpha(gp.grid_line, 0.55)) }
+    viz_paint_rect(mut ctx, 0.0, 0.0, layout.width, layout.height, bds_ink(bg))
+    let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: bds_ink(bds_with_alpha(gp.grid_line, 0.55)) }
     let lane_cap = std.num.min(std.num.max(1, layout.lanes), WATERFALL_MAX_LANES)
     let plot_w = std.f32.max(1.0, layout.width - WATERFALL_PAD_X * 2.0)
     for l in 0..lane_cap {
@@ -264,7 +264,7 @@ pub fn paint_waterfall_stems(
         }
         let st = ui.canvas.StrokeStyle {
             width: if is_sel { 2.2 } else { 1.3 },
-            ink: hero.ink(hero.core.with_alpha(col, alpha)),
+            ink: bds_ink(bds_with_alpha(col, alpha)),
             caps: ui.CAP_ROUND,
             drift,
         }
@@ -284,9 +284,9 @@ pub fn paint_waterfall_points(
         let r = waterfall_point_radius(pt, layout.max_bytes)
         let col = viz_point_color(pt.posture, pt.proto, mode, gp)
         if pt.is_handshake {
-            viz_paint_diamond(mut ctx, head, r + 1.5, hero.ink(col))
+            viz_paint_diamond(mut ctx, head, r + 1.5, bds_ink(col))
         } else {
-            viz_paint_disc(mut ctx, head, r, hero.ink(col))
+            viz_paint_disc(mut ctx, head, r, bds_ink(col))
         }
         let is_sel = layout.selected_index == .Some(pt.packet_index)
         if is_sel || pt.posture == .WeakOrAnomaly {
@@ -298,7 +298,7 @@ pub fn paint_waterfall_points(
             }
             let ring_st = ui.canvas.StrokeStyle {
                 width: if is_sel { 2.0 } else { 1.4 },
-                ink: hero.ink(ring_col),
+                ink: bds_ink(ring_col),
                 drift,
             }
             ctx.arc(head, r + 4.5, 0.0, std.f32.TAU, ring_st)
@@ -325,8 +325,8 @@ pub fn waterfall_view<Msg>(
     let gp = gpu_palette(prefs)
     let border_col = if prefs.high_contrast { hc_border() } else { bds_ironbark_border() }
     let frame = ui.Style {
-        bg: .Some(hero.ink(gp.clear_bg)),
-        border: .Some(hero.ink(border_col)),
+        bg: .Some(bds_ink(gp.clear_bg)),
+        border: .Some(bds_ink(border_col)),
         border_w: 1.0,
         radius: 8.0,
     }
