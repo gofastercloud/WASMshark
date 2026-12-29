@@ -223,31 +223,112 @@ priv fn inspect_label_anomalies(label: [u8], mut anomalies: DnsAnomalies) {
     }
 }
 
-/// Reads an RFC 1035 domain name from `r` (advancing `r` past the wire name in
-/// the current section) while following compression pointers in `msg` with strict
-/// hop, cycle, and 255-octet length guards.
-priv fn read_dns_name(
+@derive(Copy)
+priv struct DnsNameState {
+    msg_len: u64,
+    base_offset: u64,
+    jumped: bool,
+    hops: u8,
+    min_ptr: u64,
+    wire_len: u64,
+}
+
+priv fn dns_name_cur_pos(
+    r: wasmshark.dissect.cursor.ByteReader,
+    jump_r: wasmshark.dissect.cursor.ByteReader,
+    s: DnsNameState,
+) -> u64 {
+    if s.jumped { jump_r.pos() } else { s.base_offset + r.pos() }
+}
+
+priv fn dns_name_next_u8(
+    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut jump_r: wasmshark.dissect.cursor.ByteReader,
+    s: DnsNameState,
+) -> u8 fails { DnsError } {
+    if s.jumped {
+        return jump_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+    }
+    r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+}
+
+/// Validates and follows an RFC 1035 compression pointer, rejecting targets
+/// inside the header, out of bounds, forward, or revisiting prior jump offsets.
+priv fn dns_name_follow_pointer(
+    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut jump_r: wasmshark.dissect.cursor.ByteReader,
+    mut s: DnsNameState,
+    tag: u8,
+    cur_pos: u64,
+) fails { DnsError } {
+    let b2 = dns_name_next_u8(mut r, mut jump_r, s)?
+    let ptr_offset = (((tag & 0x3F).to_u64()) << 8) | b2.to_u64()
+    if ptr_offset < DNS_HEADER_LEN || ptr_offset >= s.msg_len {
+        fail .PointerOutOfBounds { offset: ptr_offset, msg_len: s.msg_len }
+    }
+    if ptr_offset >= cur_pos || ptr_offset >= s.min_ptr {
+        fail .PointerLoop { hops: s.hops + 1 }
+    }
+    s.hops += 1
+    if s.hops > MAX_POINTER_HOPS {
+        fail .PointerLoop { hops: s.hops }
+    }
+    s.min_ptr = ptr_offset
+    s.jumped = true
+    jump_r.seek(ptr_offset) catch { e => fail dns_from_cursor_err(e) }
+}
+
+priv fn dns_name_append_label(
+    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut jump_r: wasmshark.dissect.cursor.ByteReader,
+    mut s: DnsNameState,
+    label_len: u64,
+    mut out: std.bytes.Bytes,
+    mut anomalies: DnsAnomalies,
+) fails { DnsError } {
+    if s.wire_len + 1 + label_len > MAX_DNS_NAME_LEN {
+        fail .NameTooLong
+    }
+    s.wire_len += 1 + label_len
+    let label_bytes = if s.jumped {
+        jump_r.read_bytes(label_len) catch { e => fail dns_from_cursor_err(e) }
+    } else {
+        r.read_bytes(label_len) catch { e => fail dns_from_cursor_err(e) }
+    }
+    inspect_label_anomalies(label_bytes, mut anomalies)
+    if !out.is_empty() {
+        out.push_byte(0x2E) // '.'
+    }
+    out.push_bytes(label_bytes)
+}
+
+/// Reads an RFC 1035 domain name from `r` (starting at `base_offset` within `msg`),
+/// advancing `r` past the wire name in the current section while following backward
+/// compression pointers in `msg` with strict hop, cycle, and 255-octet length guards.
+priv fn read_dns_name_at(
     msg: [u8],
     mut r: wasmshark.dissect.cursor.ByteReader,
+    base_offset: u64,
     mut anomalies: DnsAnomalies,
 ) -> str fails { DnsError } {
-    let out = std.bytes.Bytes.new()
-    let wire_len: u64 = 0
-    let hops: u8 = 0
-    let jumped: bool = false
     let jump_r = wasmshark.dissect.cursor.ByteReader.new(msg)
+    let s = DnsNameState {
+        msg_len: msg.len(),
+        base_offset,
+        jumped: false,
+        hops: 0,
+        min_ptr: msg.len(),
+        wire_len: 0,
+    }
+    let out = std.bytes.Bytes.new()
 
     loop {
-        let cur_pos = if jumped { jump_r.pos() } else { r.pos() }
-        let tag = if jumped {
-            jump_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
-        } else {
-            r.read_u8() catch { e => fail dns_from_cursor_err(e) }
-        }
+        let cur_pos = dns_name_cur_pos(r, jump_r, s)
+        let tag = dns_name_next_u8(mut r, mut jump_r, s)?
 
         if tag == 0 {
-            wire_len += 1
-            if wire_len > MAX_DNS_NAME_LEN {
+            s.wire_len += 1
+            if s.wire_len > MAX_DNS_NAME_LEN {
                 fail .NameTooLong
             }
             break
@@ -255,24 +336,7 @@ priv fn read_dns_name(
 
         let top_bits = tag & 0xC0
         if top_bits == 0xC0 {
-            let b2 = if jumped {
-                jump_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
-            } else {
-                r.read_u8() catch { e => fail dns_from_cursor_err(e) }
-            }
-            let ptr_offset = (((tag & 0x3F).to_u64()) << 8) | b2.to_u64()
-            if ptr_offset >= msg.len() {
-                fail .PointerOutOfBounds { offset: ptr_offset, msg_len: msg.len() }
-            }
-            if ptr_offset == cur_pos {
-                fail .PointerLoop { hops: hops + 1 }
-            }
-            hops += 1
-            if hops > MAX_POINTER_HOPS {
-                fail .PointerLoop { hops }
-            }
-            jumped = true
-            jump_r.seek(ptr_offset) catch { e => fail dns_from_cursor_err(e) }
+            dns_name_follow_pointer(mut r, mut jump_r, mut s, tag, cur_pos)?
             continue
         }
 
@@ -280,29 +344,121 @@ priv fn read_dns_name(
             fail .InvalidLabelType { tag: top_bits }
         }
 
-        let label_len = tag.to_u64()
-        if wire_len + 1 + label_len > MAX_DNS_NAME_LEN {
-            fail .NameTooLong
-        }
-        wire_len += 1 + label_len
-
-        let label_bytes = if jumped {
-            jump_r.read_bytes(label_len) catch { e => fail dns_from_cursor_err(e) }
-        } else {
-            r.read_bytes(label_len) catch { e => fail dns_from_cursor_err(e) }
-        }
-
-        inspect_label_anomalies(label_bytes, mut anomalies)
-        if !out.is_empty() {
-            out.push_byte(0x2E) // '.'
-        }
-        out.push_bytes(label_bytes)
+        dns_name_append_label(mut r, mut jump_r, mut s, tag.to_u64(), mut out, mut anomalies)?
     }
 
     if out.is_empty() {
         return ""
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn read_dns_name(
+    msg: [u8],
+    mut r: wasmshark.dissect.cursor.ByteReader,
+    mut anomalies: DnsAnomalies,
+) -> str fails { DnsError } {
+    read_dns_name_at(msg, mut r, 0, mut anomalies)?
+}
+
+priv fn read_rdata_name(
+    msg: [u8],
+    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    rtype: u16,
+    rdata_start: u64,
+    mut anomalies: DnsAnomalies,
+) -> str fails { DnsError } {
+    read_dns_name_at(msg, mut rdata_r, rdata_start, mut anomalies) catch {
+        DnsError.Truncated { needed: _, available: _ } => fail .MalformedRdata { rtype },
+        e => fail e,
+    }
+}
+
+priv fn parse_rdata_a(
+    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    rtype: u16,
+    rdlength: u16,
+) -> DnsRdata fails { DnsError } {
+    if rdlength != 4 {
+        fail .MalformedRdlength { rtype, rdlength }
+    }
+    let b0 = rdata_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+    let b1 = rdata_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+    let b2 = rdata_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+    let b3 = rdata_r.read_u8() catch { e => fail dns_from_cursor_err(e) }
+    .A(wasmshark.dissect.l2l3.Ipv4Addr { b0, b1, b2, b3 })
+}
+
+priv fn parse_rdata_aaaa(
+    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    rtype: u16,
+    rdlength: u16,
+) -> DnsRdata fails { DnsError } {
+    if rdlength != 16 {
+        fail .MalformedRdlength { rtype, rdlength }
+    }
+    let hi = rdata_r.read_u64_be() catch { e => fail dns_from_cursor_err(e) }
+    let lo = rdata_r.read_u64_be() catch { e => fail dns_from_cursor_err(e) }
+    .AAAA(wasmshark.dissect.l2l3.Ipv6Addr { hi, lo })
+}
+
+priv fn parse_rdata_cname(
+    msg: [u8],
+    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    rtype: u16,
+    rdata_start: u64,
+    rdlen: u64,
+    mut anomalies: DnsAnomalies,
+) -> DnsRdata fails { DnsError } {
+    let cname = read_rdata_name(msg, mut rdata_r, rtype, rdata_start, mut anomalies)?
+    if rdata_r.pos() != rdlen {
+        fail .MalformedRdata { rtype }
+    }
+    .CNAME(cname)
+}
+
+priv fn parse_rdata_txt(
+    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    rdlen: u64,
+) -> DnsRdata fails { DnsError } {
+    let txt_buf = std.bytes.Bytes.new()
+    while rdata_r.pos() < rdlen {
+        let chunk_len = (rdata_r.read_u8() catch { e => fail dns_from_cursor_err(e) }).to_u64()
+        if chunk_len > rdata_r.remaining() {
+            fail .MalformedRdata { rtype: DNS_TYPE_TXT }
+        }
+        let chunk = rdata_r.read_bytes(chunk_len) catch { e => fail dns_from_cursor_err(e) }
+        txt_buf.push_bytes(chunk)
+    }
+    .TXT(std.text.from_utf8_lossy(txt_buf.view_of()))
+}
+
+priv fn parse_rdata_svcb(
+    msg: [u8],
+    mut rdata_r: wasmshark.dissect.cursor.ByteReader,
+    rtype: u16,
+    rdlength: u16,
+    rdata_start: u64,
+    rdlen: u64,
+    mut anomalies: DnsAnomalies,
+) -> DnsRdata fails { DnsError } {
+    if rdlen < 3 {
+        fail .MalformedRdlength { rtype, rdlength }
+    }
+    let priority = rdata_r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
+    let target = read_rdata_name(msg, mut rdata_r, rtype, rdata_start, mut anomalies)?
+    let params_offset = rdata_r.pos()
+    if params_offset > rdlen {
+        fail .MalformedRdata { rtype }
+    }
+    let params_start = rdata_start + params_offset
+    let rdata_end = rdata_start + rdlen
+    let params_len = rdlen - params_offset
+    let svc_params = msg[params_start..rdata_end].to_vec()
+    if rtype == DNS_TYPE_HTTPS {
+        return .HTTPS { priority, target, svc_params_len: params_len, svc_params }
+    }
+    .SVCB { priority, target, svc_params_len: params_len, svc_params }
 }
 
 priv fn parse_rr_rdata(
@@ -317,72 +473,24 @@ priv fn parse_rr_rdata(
         fail .Truncated { needed: rdlen, available: r.remaining() }
     }
     let rdata_start = r.pos()
+    let rdata_r = r.sub_reader(rdlen) catch { e => fail dns_from_cursor_err(e) }
 
     if rtype == DNS_TYPE_A {
-        if rdlen != 4 {
-            fail .MalformedRdlength { rtype, rdlength }
-        }
-        let b0 = r.read_u8() catch { e => fail dns_from_cursor_err(e) }
-        let b1 = r.read_u8() catch { e => fail dns_from_cursor_err(e) }
-        let b2 = r.read_u8() catch { e => fail dns_from_cursor_err(e) }
-        let b3 = r.read_u8() catch { e => fail dns_from_cursor_err(e) }
-        return .A(wasmshark.dissect.l2l3.Ipv4Addr { b0, b1, b2, b3 })
+        return parse_rdata_a(mut rdata_r, rtype, rdlength)?
     }
-
     if rtype == DNS_TYPE_AAAA {
-        if rdlen != 16 {
-            fail .MalformedRdlength { rtype, rdlength }
-        }
-        let hi = r.read_u64_be() catch { e => fail dns_from_cursor_err(e) }
-        let lo = r.read_u64_be() catch { e => fail dns_from_cursor_err(e) }
-        return .AAAA(wasmshark.dissect.l2l3.Ipv6Addr { hi, lo })
+        return parse_rdata_aaaa(mut rdata_r, rtype, rdlength)?
     }
-
     if rtype == DNS_TYPE_CNAME {
-        let cname = read_dns_name(msg, mut r, mut anomalies)?
-        if r.pos() != rdata_start + rdlen {
-            fail .MalformedRdata { rtype }
-        }
-        return .CNAME(cname)
+        return parse_rdata_cname(msg, mut rdata_r, rtype, rdata_start, rdlen, mut anomalies)?
     }
-
     if rtype == DNS_TYPE_TXT {
-        let txt_buf = std.bytes.Bytes.new()
-        let rdata_end = rdata_start + rdlen
-        while r.pos() < rdata_end {
-            let chunk_len = (r.read_u8() catch { e => fail dns_from_cursor_err(e) }).to_u64()
-            if r.pos() + chunk_len > rdata_end {
-                fail .MalformedRdata { rtype: DNS_TYPE_TXT }
-            }
-            let chunk = r.read_bytes(chunk_len) catch { e => fail dns_from_cursor_err(e) }
-            txt_buf.push_bytes(chunk)
-        }
-        return .TXT(std.text.from_utf8_lossy(txt_buf.view_of()))
+        return parse_rdata_txt(mut rdata_r, rdlen)?
     }
-
     if rtype == DNS_TYPE_HTTPS || rtype == DNS_TYPE_SVCB {
-        if rdlen < 3 {
-            fail .MalformedRdlength { rtype, rdlength }
-        }
-        let priority = r.read_u16_be() catch { e => fail dns_from_cursor_err(e) }
-        let target = read_dns_name(msg, mut r, mut anomalies)?
-        let rdata_end = rdata_start + rdlen
-        if r.pos() > rdata_end {
-            fail .MalformedRdata { rtype }
-        }
-        let params_start = r.pos()
-        let params_len = rdata_end - params_start
-        r.skip(params_len) catch { e => fail dns_from_cursor_err(e) }
-        let svc_params = msg[params_start..rdata_end].to_vec()
-        if rtype == DNS_TYPE_HTTPS {
-            return .HTTPS { priority, target, svc_params_len: params_len, svc_params }
-        }
-        return .SVCB { priority, target, svc_params_len: params_len, svc_params }
+        return parse_rdata_svcb(msg, mut rdata_r, rtype, rdlength, rdata_start, rdlen, mut anomalies)?
     }
-
-    r.skip(rdlen) catch { e => fail dns_from_cursor_err(e) }
-    let raw = msg[rdata_start..(rdata_start + rdlen)].to_vec()
-    .Unknown { rtype, data: raw }
+    .Unknown { rtype, data: msg[rdata_start..(rdata_start + rdlen)].to_vec() }
 }
 
 /// Parses an RFC 1035 DNS message (header, questions, answer RRs, and anomalies).

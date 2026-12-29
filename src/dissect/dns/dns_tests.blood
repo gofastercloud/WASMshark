@@ -182,7 +182,7 @@ test "parse_dns pointer loops and out-of-bounds pointers" {
     }
     assert e_self is .PointerLoop { hops: _ }
 
-    // 2-node cycle: offset 12 -> 14, offset 14 -> 12
+    // 2-node cycle: offset 12 -> 14 (forward pointer rejected immediately per RFC 1035)
     let cycle = std.bytes.Bytes.new()
     push_dns_header(mut cycle, 1, 0x0100, 1, 0, 0, 0)
     cycle.push_u16_be(0xC00E) // 14
@@ -194,7 +194,70 @@ test "parse_dns pointer loops and out-of-bounds pointers" {
         assert false
         return
     }
-    assert e_cycle == .PointerLoop { hops: MAX_POINTER_HOPS + 1 }
+    assert e_cycle == .PointerLoop { hops: 1 }
+
+    // Forward pointer to a valid later name at offset 18
+    let fwd = std.bytes.Bytes.new()
+    push_dns_header(mut fwd, 1, 0x0100, 1, 0, 0, 0)
+    fwd.push_u16_be(0xC012) // 18 (forward!)
+    fwd.push_u16_be(DNS_TYPE_A)
+    fwd.push_u16_be(DNS_CLASS_IN)
+    push_dns_label(mut fwd, b"com")
+    fwd.push_byte(0)
+
+    let .Err(e_fwd) = try { parse_dns(fwd.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_fwd == .PointerLoop { hops: 1 }
+
+    // Pointer into the 12-byte DNS header (offset 0 and 11)
+    let hdr_ptr = std.bytes.Bytes.new()
+    push_dns_header(mut hdr_ptr, 1, 0x0100, 1, 0, 0, 0)
+    hdr_ptr.push_u16_be(0xC00B) // 11 (inside header)
+    hdr_ptr.push_u16_be(DNS_TYPE_A)
+    hdr_ptr.push_u16_be(DNS_CLASS_IN)
+
+    let .Err(e_hdr_ptr) = try { parse_dns(hdr_ptr.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_hdr_ptr is .PointerOutOfBounds { offset: 11, msg_len: _ }
+
+    // Backward pointer chain exceeding MAX_POINTER_HOPS (17 strictly backward hops)
+    let chain = std.bytes.Bytes.new()
+    push_dns_header(mut chain, 1, 0x0100, 1, 2, 0, 0)
+    // Question at offset 12: root name + type + class
+    chain.push_byte(0)
+    chain.push_u16_be(DNS_TYPE_A)
+    chain.push_u16_be(DNS_CLASS_IN)
+    // Answer 1: unknown RR carrying (MAX_POINTER_HOPS + 1) strictly backward pointers
+    let rdata_len = (MAX_POINTER_HOPS.to_u16() + 1) * 2
+    chain.push_u16_be(0xC00C)
+    chain.push_u16_be(99)
+    chain.push_u16_be(DNS_CLASS_IN)
+    chain.push_u32_be(60)
+    chain.push_u16_be(rdata_len)
+    let prev_off = chain.len().to_u16()
+    chain.push_u16_be(0xC00C) // -> root (12)
+    for _ in 0..MAX_POINTER_HOPS {
+        let next_off = chain.len().to_u16()
+        chain.push_u16_be(0xC000 | prev_off)
+        prev_off = next_off
+    }
+    // Answer 2: pointer to the last pointer in Answer 1's RDATA -> 17 backward hops
+    chain.push_u16_be(0xC000 | prev_off)
+    chain.push_u16_be(DNS_TYPE_A)
+    chain.push_u16_be(DNS_CLASS_IN)
+    chain.push_u32_be(60)
+    chain.push_u16_be(4)
+    chain.push_bytes(b"\x01\x02\x03\x04")
+
+    let .Err(e_chain) = try { parse_dns(chain.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_chain == .PointerLoop { hops: MAX_POINTER_HOPS + 1 }
 
     // Out-of-bounds pointer: offset 12 -> 0xC0FF (255) in a 18-byte packet
     let oob = std.bytes.Bytes.new()
@@ -208,6 +271,89 @@ test "parse_dns pointer loops and out-of-bounds pointers" {
         return
     }
     assert e_oob is .PointerOutOfBounds { offset: 255, msg_len: _ }
+}
+
+test "parse_dns RDATA bounds for CNAME, TXT, HTTPS, and forward RDATA pointers" {
+    // CNAME whose wire name overruns rdlength (rdlength=4, bytes=\x03cdn\x00 + trailing RR bytes)
+    let cname_over = std.bytes.Bytes.new()
+    push_dns_header(mut cname_over, 1, 0x8180, 0, 1, 0, 0)
+    cname_over.push_byte(0)
+    cname_over.push_u16_be(DNS_TYPE_CNAME)
+    cname_over.push_u16_be(DNS_CLASS_IN)
+    cname_over.push_u32_be(60)
+    cname_over.push_u16_be(4)
+    push_dns_label(mut cname_over, b"cdn")
+    cname_over.push_byte(0) // past rdlength=4!
+    let .Err(e_co) = try { parse_dns(cname_over.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_co == .MalformedRdata { rtype: DNS_TYPE_CNAME }
+
+    // CNAME with trailing garbage inside rdlength (rdlength=5, valid root + 4 extra bytes)
+    let cname_trail = std.bytes.Bytes.new()
+    push_dns_header(mut cname_trail, 1, 0x8180, 0, 1, 0, 0)
+    cname_trail.push_byte(0)
+    cname_trail.push_u16_be(DNS_TYPE_CNAME)
+    cname_trail.push_u16_be(DNS_CLASS_IN)
+    cname_trail.push_u32_be(60)
+    cname_trail.push_u16_be(5)
+    cname_trail.push_bytes(b"\x00\x01\x02\x03\x04")
+    let .Err(e_ct) = try { parse_dns(cname_trail.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_ct == .MalformedRdata { rtype: DNS_TYPE_CNAME }
+
+    // CNAME with forward pointer inside RDATA (relative offset computed from rdata_start)
+    let cname_fwd = std.bytes.Bytes.new()
+    push_dns_header(mut cname_fwd, 1, 0x8180, 0, 1, 0, 0)
+    cname_fwd.push_byte(0)                  // offset 12
+    cname_fwd.push_u16_be(DNS_TYPE_CNAME)   // 13..14
+    cname_fwd.push_u16_be(DNS_CLASS_IN)     // 15..16
+    cname_fwd.push_u32_be(60)               // 17..20
+    cname_fwd.push_u16_be(2)                // 21..22
+    cname_fwd.push_u16_be(0xC019)           // offset 23 -> 25 (forward!)
+    push_dns_label(mut cname_fwd, b"com")   // offset 25
+    cname_fwd.push_byte(0)
+    let .Err(e_cf) = try { parse_dns(cname_fwd.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_cf == .PointerLoop { hops: 1 }
+
+    // HTTPS target name overrunning rdlength (rdlength=4: 2 prio + 2 bytes of unterminated label)
+    let https_over = std.bytes.Bytes.new()
+    push_dns_header(mut https_over, 1, 0x8180, 0, 1, 0, 0)
+    https_over.push_byte(0)
+    https_over.push_u16_be(DNS_TYPE_HTTPS)
+    https_over.push_u16_be(DNS_CLASS_IN)
+    https_over.push_u32_be(60)
+    https_over.push_u16_be(4)
+    https_over.push_u16_be(1)
+    https_over.push_bytes(b"\x03ab") // unterminated inside rdlength=4
+    https_over.push_bytes(b"c\x00")  // outside RDATA
+    let .Err(e_ho) = try { parse_dns(https_over.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_ho == .MalformedRdata { rtype: DNS_TYPE_HTTPS }
+
+    // TXT chunk length overrunning rdlength
+    let txt_over = std.bytes.Bytes.new()
+    push_dns_header(mut txt_over, 1, 0x8180, 0, 1, 0, 0)
+    txt_over.push_byte(0)
+    txt_over.push_u16_be(DNS_TYPE_TXT)
+    txt_over.push_u16_be(DNS_CLASS_IN)
+    txt_over.push_u32_be(60)
+    txt_over.push_u16_be(3)
+    txt_over.push_bytes(b"\x05ab")
+    txt_over.push_bytes(b"cde")
+    let .Err(e_to) = try { parse_dns(txt_over.view_of())? } else {
+        assert false
+        return
+    }
+    assert e_to == .MalformedRdata { rtype: DNS_TYPE_TXT }
 }
 
 test "parse_dns truncated, malformed RRs, invalid label type, and lossy UTF-8" {

@@ -247,6 +247,50 @@ priv fn is_ipv6_ext_header(proto: u8) -> bool {
         proto == IP_PROTO_SHIM6
 }
 
+priv struct Ipv6ExtChain {
+    upper_protocol: u8,
+    ext_header_count: u8,
+}
+
+priv fn advance_ipv6_ext_header(
+    mut sub: wasmshark.dissect.cursor.ByteReader,
+    cur_proto: u8,
+) -> u8 fails { NetworkError } {
+    let next_hdr = sub.read_u8() catch { e => fail net_from_cursor_err(e) }
+    if cur_proto == IP_PROTO_FRAGMENT {
+        sub.skip(7) catch { e => fail net_from_cursor_err(e) }
+        return next_hdr
+    }
+    if cur_proto == IP_PROTO_AH {
+        let ah_len_words = sub.read_u8() catch { e => fail net_from_cursor_err(e) }
+        // RFC 4302: AH length is (Payload Len + 2) * 4 bytes; 2 bytes already consumed.
+        let skip_bytes = ah_len_words.to_u64() * 4 + 6
+        sub.skip(skip_bytes) catch { e => fail net_from_cursor_err(e) }
+        return next_hdr
+    }
+    let ext_len = sub.read_u8() catch { e => fail net_from_cursor_err(e) }
+    // Standard IPv6 extension header length is (Hdr Ext Len + 1) * 8 bytes; 2 bytes consumed.
+    let skip_bytes = ext_len.to_u64() * 8 + 6
+    sub.skip(skip_bytes) catch { e => fail net_from_cursor_err(e) }
+    next_hdr
+}
+
+priv fn walk_ipv6_ext_headers(
+    mut sub: wasmshark.dissect.cursor.ByteReader,
+    next_header: u8,
+) -> Ipv6ExtChain fails { NetworkError } {
+    let cur_proto: u8 = next_header
+    let ext_count: u8 = 0
+    while is_ipv6_ext_header(cur_proto) {
+        if ext_count >= MAX_IPV6_EXT_HEADERS {
+            fail .Ipv6ExtHeaderLimitExceeded
+        }
+        cur_proto = advance_ipv6_ext_header(mut sub, cur_proto)?
+        ext_count += 1
+    }
+    Ipv6ExtChain { upper_protocol: cur_proto, ext_header_count: ext_count }
+}
+
 /// Dissects an IPv6 packet and traverses up to `MAX_IPV6_EXT_HEADERS` extension headers.
 pub fn parse_ipv6(data: [u8]) -> Ipv6Packet fails { NetworkError } {
     let r = wasmshark.dissect.cursor.ByteReader.new(data)
@@ -267,31 +311,7 @@ pub fn parse_ipv6(data: [u8]) -> Ipv6Packet fails { NetworkError } {
     let avail = r.remaining()
     let truncated = payload_len.to_u64() > avail
     let sub = r.sub_reader_clamped(payload_len.to_u64())
-
-    let cur_proto: u8 = next_header
-    let ext_count: u8 = 0
-
-    while is_ipv6_ext_header(cur_proto) {
-        if ext_count >= MAX_IPV6_EXT_HEADERS {
-            fail .Ipv6ExtHeaderLimitExceeded
-        }
-        let next_hdr = sub.read_u8() catch { e => fail net_from_cursor_err(e) }
-        if cur_proto == IP_PROTO_FRAGMENT {
-            sub.skip(7) catch { e => fail net_from_cursor_err(e) }
-        } else if cur_proto == IP_PROTO_AH {
-            let ah_len_words = sub.read_u8() catch { e => fail net_from_cursor_err(e) }
-            // RFC 4302: AH length is (Payload Len + 2) * 4 bytes; 2 bytes already consumed.
-            let skip_bytes = ah_len_words.to_u64() * 4 + 6
-            sub.skip(skip_bytes) catch { e => fail net_from_cursor_err(e) }
-        } else {
-            let ext_len = sub.read_u8() catch { e => fail net_from_cursor_err(e) }
-            // Standard IPv6 extension header length is (Hdr Ext Len + 1) * 8 bytes; 2 bytes consumed.
-            let skip_bytes = ext_len.to_u64() * 8 + 6
-            sub.skip(skip_bytes) catch { e => fail net_from_cursor_err(e) }
-        }
-        cur_proto = next_hdr
-        ext_count += 1
-    }
+    let chain = walk_ipv6_ext_headers(mut sub, next_header)?
 
     let payload_start = 40 + sub.pos()
     let payload_end = 40 + sub.pos() + sub.remaining()
@@ -305,8 +325,8 @@ pub fn parse_ipv6(data: [u8]) -> Ipv6Packet fails { NetworkError } {
         hop_limit,
         src_ip,
         dst_ip,
-        ext_header_count: ext_count,
-        upper_protocol: cur_proto,
+        ext_header_count: chain.ext_header_count,
+        upper_protocol: chain.upper_protocol,
         truncated,
         payload: data[payload_start..payload_end],
     }
