@@ -1,0 +1,418 @@
+namespace wasmshark.tls
+
+/// TLS 1.3 cipher suite identifiers (RFC 8446 Appendix B.4).
+pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301
+pub const TLS_AES_256_GCM_SHA384: u16 = 0x1302
+pub const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303
+
+/// TLS AEAD nonce and authentication tag sizes (bytes).
+pub const TLS_AEAD_NONCE_LEN: u64 = 12
+pub const TLS_AEAD_TAG_LEN: u64 = 16
+
+/// Export policy marking decrypted payloads strictly local-only (never sent to AI prompts).
+@derive(Copy, Eq, Show)
+pub enum ExportPolicy { NonExportableToAi }
+/// Returns `true` only if `policy` permits export to AI prompts.
+pub fn ExportPolicy.is_ai_exportable(policy: ExportPolicy) -> bool {
+    policy != .NonExportableToAi
+}
+
+/// Supported hash algorithms for TLS 1.2 PRF and TLS 1.3 HKDF-Expand-Label.
+@derive(Copy, Eq, Show)
+pub enum TlsHashAlg {
+    Sha256
+    Sha384
+}
+
+/// Supported AEAD algorithms for TLS 1.2 and TLS 1.3 record decryption.
+@derive(Copy, Eq, Show)
+pub enum TlsAeadAlg {
+    Aes128Gcm
+    Aes256Gcm
+    ChaCha20Poly1305
+}
+
+/// Parameters for a supported TLS 1.3 cipher suite.
+@derive(Copy, Eq, Show)
+pub struct Tls13CipherParams {
+    pub aead: TlsAeadAlg,
+    pub hash: TlsHashAlg,
+    pub key_len: u64,
+    pub iv_len: u64,
+}
+
+/// Structured errors returned by local TLS decryption and HTTP/2 frame hooks.
+@derive(Copy, Eq, Show)
+pub enum DecryptError {
+    UnsupportedCipherSuite { cipher_suite: u16 }
+    InvalidSecretLength { expected: u64, actual: u64 }
+    InvalidRandomLength { actual: u64 }
+    InvalidRecordType { content_type: u8 }
+    InvalidNonceLength { actual: u64 }
+    CiphertextTooShort { length: u64, min: u64 }
+    HkdfFailed
+    AuthenticationFailed
+    InputTooLong
+    MissingInnerContentType
+    KeyNotFound
+    Http2FrameError
+}
+
+/// Derived TLS 1.3 traffic key and IV wrapped in linear `std.crypto.Secret`.
+pub linear struct TrafficKeys {
+    pub cipher_suite: u16,
+    pub params: Tls13CipherParams,
+    priv key: std.crypto.Secret<std.bytes.Bytes>,
+    priv iv: std.crypto.Secret<std.bytes.Bytes>,
+}
+
+pub fn TrafficKeys.with_key<R: ?Discard>(keys: TrafficKeys, f: |[u8]| -> R from { f }) -> R {
+    std.crypto.Secret.with_bytes(keys.key, f)
+}
+pub fn TrafficKeys.with_iv<R: ?Discard>(keys: TrafficKeys, f: |[u8]| -> R from { f }) -> R {
+    std.crypto.Secret.with_bytes(keys.iv, f)
+}
+pub fn TrafficKeys.wipe(move keys: TrafficKeys) {
+    let TrafficKeys { cipher_suite: _, params: _, key, iv } = keys
+    std.crypto.Secret.wipe(move key)
+    std.crypto.Secret.wipe(move iv)
+}
+
+/// Decrypted TLS record payload marked non-exportable to AI prompts (no `std.Json`).
+pub struct DecryptedTlsRecord {
+    pub inner_content_type: u8,
+    pub seq_num: u64,
+    pub plaintext: Vec<u8>,
+    pub export_policy: ExportPolicy,
+    pub ai_exportable: bool,
+}
+
+pub fn DecryptedTlsRecord.wipe(mut rec: DecryptedTlsRecord) {
+    std.crypto.Wipe.wipe_in_place(mut rec.plaintext)
+}
+
+/// Reassembled decrypted TLS stream, marked non-exportable to AI prompts (no `std.Json`).
+pub struct DecryptedStream {
+    pub plaintext: Vec<u8>,
+    pub record_count: u64,
+    pub export_policy: ExportPolicy,
+    pub ai_exportable: bool,
+}
+
+pub fn DecryptedStream.is_ai_exportable(stream: DecryptedStream) -> bool {
+    stream.ai_exportable && ExportPolicy.is_ai_exportable(stream.export_policy)
+}
+pub fn DecryptedStream.wipe(mut stream: DecryptedStream) {
+    std.crypto.Wipe.wipe_in_place(mut stream.plaintext)
+}
+
+/// Decrypted HTTP/2 frame extracted from a local decrypted TLS stream (no `std.Json`).
+pub struct DecryptedHttp2Frame {
+    pub header: wasmshark.dissect.http.Http2FrameHeader,
+    pub payload: Vec<u8>,
+    pub export_policy: ExportPolicy,
+    pub ai_exportable: bool,
+}
+
+/// Parsed HTTP/2 frames from a decrypted local TLS stream, non-exportable to AI prompts.
+pub struct DecryptedHttp2Stream {
+    pub saw_preface: bool,
+    pub frames: Vec<DecryptedHttp2Frame>,
+    pub remaining_bytes: u64,
+    pub export_policy: ExportPolicy,
+    pub ai_exportable: bool,
+}
+
+pub fn DecryptedHttp2Stream.is_ai_exportable(stream: DecryptedHttp2Stream) -> bool {
+    stream.ai_exportable && ExportPolicy.is_ai_exportable(stream.export_policy)
+}
+pub fn DecryptedHttp2Stream.wipe(mut stream: DecryptedHttp2Stream) {
+    for i in 0..stream.frames.len() {
+        std.crypto.Wipe.wipe_in_place(mut stream.frames[i].payload)
+    }
+}
+
+/// Returns cipher parameters for supported TLS 1.3 cipher suites.
+pub fn tls13_cipher_params(cipher_suite: u16) -> Option<Tls13CipherParams> {
+    if cipher_suite == TLS_AES_128_GCM_SHA256 {
+        return .Some(Tls13CipherParams { aead: .Aes128Gcm, hash: .Sha256, key_len: 16, iv_len: 12 })
+    }
+    if cipher_suite == TLS_AES_256_GCM_SHA384 {
+        return .Some(Tls13CipherParams { aead: .Aes256Gcm, hash: .Sha384, key_len: 32, iv_len: 12 })
+    }
+    if cipher_suite == TLS_CHACHA20_POLY1305_SHA256 {
+        return .Some(Tls13CipherParams { aead: .ChaCha20Poly1305, hash: .Sha256, key_len: 32, iv_len: 12 })
+    }
+    .None
+}
+
+/// Expected hash digest length in bytes for `hash`.
+pub fn tls_hash_len(hash: TlsHashAlg) -> u64 {
+    match hash {
+        .Sha256 => 32,
+        .Sha384 => 48,
+    }
+}
+
+/// RFC 8446 Section 7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)`.
+pub fn hkdf_expand_label(
+    hash: TlsHashAlg,
+    secret: [u8],
+    label: str,
+    context: [u8],
+    out_len: u64,
+) -> std.bytes.Bytes fails { DecryptError } {
+    if out_len > 65535 || label.len() > 249 || context.len() > 255 {
+        fail .InputTooLong
+    }
+    let full_label_len = 6 + label.len()
+    let info = std.bytes.Bytes.with_capacity(4 + full_label_len + context.len())
+    info.push_u16_be(out_len.to_u16())
+    info.push_byte(full_label_len.to_u8())
+    info.push_str("tls13 ")
+    info.push_str(label)
+    info.push_byte(context.len().to_u8())
+    info.push_bytes(context)
+
+    let out = std.bytes.Bytes.zeroed(out_len)
+    let ok = match hash {
+        .Sha256 => try {
+            std.crypto.hkdf_sha256_expand_into(secret, info.view_of(), mut out.slice_mut(0, out_len))?
+        },
+        .Sha384 => try {
+            std.crypto.hkdf_sha384_expand_into(secret, info.view_of(), mut out.slice_mut(0, out_len))?
+        },
+    }
+    info.zeroize()
+    if ok.is_err() {
+        out.zeroize()
+        fail .HkdfFailed
+    }
+    out
+}
+
+/// Derives TLS 1.3 traffic key and IV from a traffic secret (RFC 8446 Section 7.3).
+pub fn derive_tls13_traffic_keys(
+    cipher_suite: u16,
+    traffic_secret: [u8],
+) -> TrafficKeys fails { DecryptError } {
+    let .Some(params) = tls13_cipher_params(cipher_suite) else {
+        fail .UnsupportedCipherSuite { cipher_suite }
+    }
+    let expected = tls_hash_len(params.hash)
+    if traffic_secret.len() != expected {
+        fail .InvalidSecretLength { expected, actual: traffic_secret.len() }
+    }
+    let empty_ctx: [u8; 0] = []
+    let key_buf = hkdf_expand_label(params.hash, traffic_secret, "key", empty_ctx[0..0], params.key_len)?
+    let iv_buf = hkdf_expand_label(params.hash, traffic_secret, "iv", empty_ctx[0..0], params.iv_len) catch {
+        err => {
+            key_buf.zeroize()
+            fail err
+        }
+    }
+    TrafficKeys {
+        cipher_suite,
+        params,
+        key: std.crypto.Secret.from_mut(mut key_buf),
+        iv: std.crypto.Secret.from_mut(mut iv_buf),
+    }
+}
+
+/// Looks up a TLS 1.3 traffic secret in `table` and derives `TrafficKeys` in place.
+pub fn derive_tls13_keys_from_keylog(
+    table: KeylogTable,
+    label: KeylogLabel,
+    client_random: [u8],
+    cipher_suite: u16,
+) -> TrafficKeys fails { DecryptError } {
+    let .Some(idx) = KeylogTable.find_index(table, label, client_random) else {
+        fail .KeyNotFound
+    }
+    let res = KeylogTable.with_secret_at(table, idx) { secret =>
+        try { derive_tls13_traffic_keys(cipher_suite, secret)? }
+    }
+    res?
+}
+
+/// XORs 64-bit big-endian `seq_num` into the low 8 bytes of a 12-byte IV.
+pub fn xor_seq_into_iv(iv: [u8], seq_num: u64) -> [u8; 12] fails { DecryptError } {
+    if iv.len() != TLS_AEAD_NONCE_LEN {
+        fail .InvalidNonceLength { actual: iv.len() }
+    }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12 { nonce[i] = iv[i] }
+    for i in 0..8 {
+        nonce[4 + i] = nonce[4 + i] ^ ((seq_num >> ((7 - i) * 8)) & 0xFF).to_u8()
+    }
+    nonce
+}
+
+/// Opens a TLS AEAD ciphertext using `std.crypto` primitives (zero-egress local only).
+pub fn open_aead(
+    aead: TlsAeadAlg,
+    key: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { DecryptError } {
+    match aead {
+        .Aes128Gcm | .Aes256Gcm => {
+            std.crypto.aes_gcm_open(key, nonce[0..12], aad, sealed, mut out) catch {
+                err => {
+                    out.zeroize()
+                    match err {
+                        .InputTooLong => fail .InputTooLong,
+                        .BadTag | .InvalidKeyLength | .InvalidNonceLength => fail .AuthenticationFailed,
+                    }
+                }
+            }
+        }
+        .ChaCha20Poly1305 => {
+            if key.len() != 32 {
+                out.zeroize()
+                fail .AuthenticationFailed
+            }
+            let key_arr: [u8; 32] = [0; 32]
+            for i in 0..32 { key_arr[i] = key[i] }
+            let open_res = try { std.crypto.chacha20_poly1305_open(key_arr, nonce, aad, sealed, mut out)? }
+            std.crypto.Wipe.wipe_in_place(mut key_arr)
+            if open_res is .Err(err) {
+                out.zeroize()
+                match err {
+                    .InputTooLong => fail .InputTooLong,
+                    .BadTag => fail .AuthenticationFailed,
+                }
+            }
+        }
+    }
+}
+
+/// Strips trailing zero padding from TLS 1.3 inner plaintext (RFC 8446 Section 5.4).
+pub fn strip_tls13_padding(plain: [u8]) -> (u8, [u8]) fails { DecryptError } {
+    let end = plain.len()
+    while end > 0 && plain[end - 1] == 0 { end -= 1 }
+    if end == 0 { fail .MissingInnerContentType }
+    (plain[end - 1], plain[0..(end - 1)])
+}
+
+/// Decrypts a single TLS 1.3 `application_data` record and marks it non-exportable to AI prompts.
+pub fn decrypt_tls13_record(
+    keys: TrafficKeys,
+    seq_num: u64,
+    record: TlsRecord,
+) -> DecryptedTlsRecord fails { DecryptError } {
+    if record.content_type != CONTENT_TYPE_APPLICATION_DATA {
+        fail .InvalidRecordType { content_type: record.content_type }
+    }
+    let ct_len = record.payload.len()
+    if ct_len < TLS_AEAD_TAG_LEN {
+        fail .CiphertextTooShort { length: ct_len, min: TLS_AEAD_TAG_LEN }
+    }
+    let nonce_res = std.crypto.Secret.with_bytes(keys.iv) { iv =>
+        try { xor_seq_into_iv(iv, seq_num)? }
+    }
+    let nonce = nonce_res?
+    let aad = std.bytes.Bytes.with_capacity(5)
+    aad.push_byte(record.content_type)
+    aad.push_u16_be(record.version_raw)
+    aad.push_u16_be(record.length)
+
+    let plain_buf = std.bytes.Bytes.with_capacity(ct_len - TLS_AEAD_TAG_LEN)
+    let aead = keys.params.aead
+    let open_res = std.crypto.Secret.with_bytes(keys.key) { key =>
+        try { open_aead(aead, key, nonce, aad.view_of(), record.payload, mut plain_buf)? }
+    }
+    open_res?
+    let (inner_ct, content) = strip_tls13_padding(plain_buf.view_of()) catch {
+        err => { plain_buf.zeroize(); fail err }
+    }
+    let content_out = std.bytes.Bytes.with_capacity(content.len())
+    content_out.push_bytes(content)
+    plain_buf.zeroize()
+    DecryptedTlsRecord {
+        inner_content_type: inner_ct,
+        seq_num,
+        plaintext: content_out.into_vec(),
+        export_policy: .NonExportableToAi,
+        ai_exportable: false,
+    }
+}
+
+/// Decrypts TLS 1.3 records, concatenating inner `application_data` plaintext.
+pub fn decrypt_tls13_stream(
+    keys: TrafficKeys,
+    records: [TlsRecord],
+) -> DecryptedStream fails { DecryptError } {
+    let out = std.bytes.Bytes.new()
+    let seq: u64 = 0
+    for i in 0..records.len() {
+        let rec = decrypt_tls13_record(keys, seq, records[i]) catch {
+            err => { out.zeroize(); fail err }
+        }
+        if rec.inner_content_type == CONTENT_TYPE_APPLICATION_DATA {
+            out.push_bytes(rec.plaintext)
+        }
+        DecryptedTlsRecord.wipe(mut rec)
+        seq += 1
+    }
+    DecryptedStream {
+        plaintext: out.into_vec(),
+        record_count: seq,
+        export_policy: .NonExportableToAi,
+        ai_exportable: false,
+    }
+}
+
+/// Parses HTTP/2 frames (with optional 24-byte preface) from a decrypted local stream.
+pub fn parse_decrypted_http2_frames(stream: DecryptedStream) -> DecryptedHttp2Stream fails { DecryptError } {
+    let data = stream.plaintext.view_of()
+    let offset: u64 = 0
+    let saw_preface = wasmshark.dissect.http.is_http2_preface(data)
+    if saw_preface { offset = wasmshark.dissect.http.HTTP2_PREFACE_LEN }
+    let frames: Vec<DecryptedHttp2Frame> = []
+    while offset < data.len() {
+        let rem = data[offset..data.len()]
+        if rem.len() < wasmshark.dissect.http.HTTP2_FRAME_HEADER_LEN { break }
+        let frame = wasmshark.dissect.http.parse_http2_frame(rem) catch {
+            err => match err {
+                .Truncated { needed: _, available: _ } => break,
+                .LineTooLong { max: _ } | .TooManyHeaders { max: _ } | .MalformedStartLine
+                | .InvalidStatusCode | .MalformedHeader | .InvalidPreface => {
+                    for i in 0..frames.len() { std.crypto.Wipe.wipe_in_place(mut frames[i].payload) }
+                    fail .Http2FrameError
+                }
+            }
+        }
+        let payload_copy = std.bytes.Bytes.with_capacity(frame.payload.len())
+        payload_copy.push_bytes(frame.payload)
+        frames.push(DecryptedHttp2Frame {
+            header: frame.header,
+            payload: payload_copy.into_vec(),
+            export_policy: .NonExportableToAi,
+            ai_exportable: false,
+        })
+        offset += wasmshark.dissect.http.HTTP2_FRAME_HEADER_LEN + frame.header.length.to_u64()
+    }
+    DecryptedHttp2Stream {
+        saw_preface,
+        frames,
+        remaining_bytes: data.len() - offset,
+        export_policy: .NonExportableToAi,
+        ai_exportable: false,
+    }
+}
+
+/// Decrypts TLS 1.3 records locally and parses HTTP/2 frames marked non-exportable to AI prompts.
+pub fn decrypt_tls13_http2_frames(
+    keys: TrafficKeys,
+    records: [TlsRecord],
+) -> DecryptedHttp2Stream fails { DecryptError } {
+    let stream = decrypt_tls13_stream(keys, records)?
+    let parsed = parse_decrypted_http2_frames(stream) catch {
+        err => { DecryptedStream.wipe(mut stream); fail err }
+    }
+    DecryptedStream.wipe(mut stream)
+    parsed
+}

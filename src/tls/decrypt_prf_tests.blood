@@ -1,0 +1,293 @@
+namespace wasmshark.tls
+
+priv fn prf_hex_vec(hex: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let decoded: u64 = b.push_hex_decoded(hex) catch {
+        std.Malformed { .. } => {
+            assert false
+            0
+        }
+    }
+    assert decoded * 2 == hex.len()
+    b.into_vec()
+}
+
+priv fn seal_tls12_test_record(
+    keys: Tls12KeyBlock,
+    from_server: bool,
+    seq_num: u64,
+    explicit_nonce: [u8; 8],
+    plain: [u8],
+) -> TlsRecord {
+    let aad = std.bytes.Bytes.with_capacity(13)
+    aad.push_u64_be(seq_num)
+    aad.push_byte(CONTENT_TYPE_APPLICATION_DATA)
+    aad.push_u16_be(TLS_VERSION_1_2)
+    aad.push_u16_be(plain.len().to_u16())
+
+    let params = keys.params
+    let nonce: [u8; 12] = [0; 12]
+    let iv_fn = if from_server {
+        Tls12KeyBlock.with_server_iv(keys) { iv =>
+            let out: [u8; 12] = [0; 12]
+            if params.explicit_nonce_len == 0 {
+                out = match (try { xor_seq_into_iv(iv, seq_num)? }) {
+                    .Ok(n) => n,
+                    .Err(_) => {
+                        assert false
+                        [0; 12]
+                    }
+                }
+            } else {
+                for i in 0..4 { out[i] = iv[i] }
+                for i in 0..8 { out[4 + i] = explicit_nonce[i] }
+            }
+            out
+        }
+    } else {
+        Tls12KeyBlock.with_client_iv(keys) { iv =>
+            let out: [u8; 12] = [0; 12]
+            if params.explicit_nonce_len == 0 {
+                out = match (try { xor_seq_into_iv(iv, seq_num)? }) {
+                    .Ok(n) => n,
+                    .Err(_) => {
+                        assert false
+                        [0; 12]
+                    }
+                }
+            } else {
+                for i in 0..4 { out[i] = iv[i] }
+                for i in 0..8 { out[4 + i] = explicit_nonce[i] }
+            }
+            out
+        }
+    }
+    nonce = iv_fn
+
+    let payload = std.bytes.Bytes.with_capacity(params.explicit_nonce_len + plain.len() + TLS_AEAD_TAG_LEN)
+    if params.explicit_nonce_len == 8 {
+        payload.push_bytes(explicit_nonce[0..8])
+    }
+    if from_server {
+        Tls12KeyBlock.with_server_key(keys) { key =>
+            match params.aead {
+                .Aes128Gcm | .Aes256Gcm => {
+                    std.crypto.aes_gcm_seal(key, nonce[0..12], aad.view_of(), plain, mut payload) catch {
+                        std.crypto.AeadError.BadTag
+                        | std.crypto.AeadError.InvalidKeyLength
+                        | std.crypto.AeadError.InvalidNonceLength
+                        | std.crypto.AeadError.InputTooLong => assert false
+                    }
+                }
+                .ChaCha20Poly1305 => {
+                    let ka: [u8; 32] = [0; 32]
+                    for i in 0..32 { ka[i] = key[i] }
+                    std.crypto.chacha20_poly1305_seal(ka, nonce, aad.view_of(), plain, mut payload) catch {
+                        std.crypto.AeadSealError.InputTooLong => assert false
+                    }
+                }
+            }
+        }
+    } else {
+        Tls12KeyBlock.with_client_key(keys) { key =>
+            match params.aead {
+                .Aes128Gcm | .Aes256Gcm => {
+                    std.crypto.aes_gcm_seal(key, nonce[0..12], aad.view_of(), plain, mut payload) catch {
+                        std.crypto.AeadError.BadTag
+                        | std.crypto.AeadError.InvalidKeyLength
+                        | std.crypto.AeadError.InvalidNonceLength
+                        | std.crypto.AeadError.InputTooLong => assert false
+                    }
+                }
+                .ChaCha20Poly1305 => {
+                    let ka: [u8; 32] = [0; 32]
+                    for i in 0..32 { ka[i] = key[i] }
+                    std.crypto.chacha20_poly1305_seal(ka, nonce, aad.view_of(), plain, mut payload) catch {
+                        std.crypto.AeadSealError.InputTooLong => assert false
+                    }
+                }
+            }
+        }
+    }
+    let vec = payload.into_vec()
+    TlsRecord {
+        content_type: CONTENT_TYPE_APPLICATION_DATA,
+        version: .Tls12,
+        version_raw: TLS_VERSION_1_2,
+        length: vec.len().to_u16(),
+        payload: vec,
+        alert: .None,
+    }
+}
+
+test "RFC 5246 TLS 1.2 PRF SHA-256 hardcoded known-answer vector" {
+    let secret = prf_hex_vec("9bbe436ba940f017b17652849a71db35")
+    let seed = prf_hex_vec("a0ba9f936cda311827a6f796ffd5198c")
+    let expected = prf_hex_vec(
+        "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66",
+    )
+    let actual = tls12_prf(.Sha256, secret.view_of(), "test label", seed.view_of(), 100)
+    assert std.crypto.ct_eq(actual.view_of(), expected.view_of())
+}
+
+test "RFC 5246 TLS 1.2 PRF SHA-384 hardcoded known-answer vector" {
+    let secret = prf_hex_vec("9bbe436ba940f017b17652849a71db35")
+    let seed = prf_hex_vec("a0ba9f936cda311827a6f796ffd5198c")
+    let expected = prf_hex_vec(
+        "dd88775cd827187b67a3f7652b5c13f715791cc46e0274a6d3fb16651103defc544cd8afb68369a219bb918b8b21ddb1",
+    )
+    let actual = tls12_prf(.Sha384, secret.view_of(), "test label", seed.view_of(), 48)
+    assert std.crypto.ct_eq(actual.view_of(), expected.view_of())
+}
+
+test "TLS 1.2 AES-128-GCM key derivation hardcoded KAT vectors" {
+    let ms = prf_hex_vec("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+    let cr = prf_hex_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let sr = prf_hex_vec("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+
+    let .Ok(kb) = try {
+        derive_tls12_traffic_keys(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ms.view_of(), sr.view_of(), cr.view_of())?
+    } else {
+        assert false
+        return
+    }
+    let exp_ckey = prf_hex_vec("4e50c7eb9444b106d5bacd5006edaa5e")
+    let exp_skey = prf_hex_vec("1759507e82d821401f94b5d64755dbfd")
+    let exp_civ = prf_hex_vec("dbfa46e7")
+    let exp_siv = prf_hex_vec("64bfdb67")
+    assert Tls12KeyBlock.with_client_key(kb) { k => std.crypto.ct_eq(k, exp_ckey.view_of()) }
+    assert Tls12KeyBlock.with_server_key(kb) { k => std.crypto.ct_eq(k, exp_skey.view_of()) }
+    assert Tls12KeyBlock.with_client_iv(kb) { iv => std.crypto.ct_eq(iv, exp_civ.view_of()) }
+    assert Tls12KeyBlock.with_server_iv(kb) { iv => std.crypto.ct_eq(iv, exp_siv.view_of()) }
+    Tls12KeyBlock.wipe(move kb)
+}
+
+test "TLS 1.2 AES-256-GCM and ChaCha20-Poly1305 key derivation hardcoded KAT vectors" {
+    let ms = prf_hex_vec("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+    let cr = prf_hex_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let sr = prf_hex_vec("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+
+    let .Ok(kb256) = try {
+        derive_tls12_traffic_keys(TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, ms.view_of(), sr.view_of(), cr.view_of())?
+    } else {
+        assert false
+        return
+    }
+    let exp_ckey256 = prf_hex_vec("c8fb04ae52a394dc243bbcf84d0e9ce462d90ecca329c08a459d19c866d52748")
+    let exp_skey256 = prf_hex_vec("b1e719f22fff1b4a57ae8389393b6bf658a635c4e5696673726fa44e73cadce1")
+    let exp_civ256 = prf_hex_vec("8a649f43")
+    let exp_siv256 = prf_hex_vec("a0c771b5")
+    assert Tls12KeyBlock.with_client_key(kb256) { k => std.crypto.ct_eq(k, exp_ckey256.view_of()) }
+    assert Tls12KeyBlock.with_server_key(kb256) { k => std.crypto.ct_eq(k, exp_skey256.view_of()) }
+    assert Tls12KeyBlock.with_client_iv(kb256) { iv => std.crypto.ct_eq(iv, exp_civ256.view_of()) }
+    assert Tls12KeyBlock.with_server_iv(kb256) { iv => std.crypto.ct_eq(iv, exp_siv256.view_of()) }
+    Tls12KeyBlock.wipe(move kb256)
+
+    let .Ok(kbcc) = try {
+        derive_tls12_traffic_keys(TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, ms.view_of(), sr.view_of(), cr.view_of())?
+    } else {
+        assert false
+        return
+    }
+    let exp_ckeycc = prf_hex_vec("4e50c7eb9444b106d5bacd5006edaa5e1759507e82d821401f94b5d64755dbfd")
+    let exp_skeycc = prf_hex_vec("dbfa46e764bfdb676d5bc33b7a26187fa9eb8d8e638023c943cba5ebc564c494")
+    let exp_civcc = prf_hex_vec("36a521742af9683d02b71d79")
+    let exp_sivcc = prf_hex_vec("1c5c48af9573dda517eedb14")
+    assert Tls12KeyBlock.with_client_key(kbcc) { k => std.crypto.ct_eq(k, exp_ckeycc.view_of()) }
+    assert Tls12KeyBlock.with_server_key(kbcc) { k => std.crypto.ct_eq(k, exp_skeycc.view_of()) }
+    assert Tls12KeyBlock.with_client_iv(kbcc) { iv => std.crypto.ct_eq(iv, exp_civcc.view_of()) }
+    assert Tls12KeyBlock.with_server_iv(kbcc) { iv => std.crypto.ct_eq(iv, exp_sivcc.view_of()) }
+    Tls12KeyBlock.wipe(move kbcc)
+}
+
+test "TLS 1.2 AES-GCM and ChaCha20-Poly1305 record decryption and rejection" {
+    let ms = prf_hex_vec("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+    let cr = prf_hex_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let sr = prf_hex_vec("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+    let explicit: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1]
+
+    let .Ok(kb) = try {
+        derive_tls12_traffic_keys(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ms.view_of(), sr.view_of(), cr.view_of())?
+    } else {
+        assert false
+        return
+    }
+    let rec = seal_tls12_test_record(kb, true, 0, explicit, b"tls12 gcm payload")
+    let .Ok(dec) = try { decrypt_tls12_record(kb, true, 0, rec)? } else {
+        Tls12KeyBlock.wipe(move kb)
+        assert false
+        return
+    }
+    assert !dec.ai_exportable
+    assert dec.export_policy == .NonExportableToAi
+    assert std.crypto.ct_eq(dec.plaintext.view_of(), b"tls12 gcm payload")
+    DecryptedTlsRecord.wipe(mut dec)
+    assert dec.plaintext.is_empty()
+
+    // Wrong sequence number fails AAD verification.
+    assert (try { decrypt_tls12_record(kb, true, 5, rec)? }) is .Err(.AuthenticationFailed)
+
+    // Too-short AES-GCM payload fails.
+    let short_payload: Vec<u8> = Vec.filled(12, 0u8)
+    let short_rec = TlsRecord {
+        content_type: CONTENT_TYPE_APPLICATION_DATA,
+        version: .Tls12,
+        version_raw: TLS_VERSION_1_2,
+        length: 12,
+        payload: short_payload,
+        alert: .None,
+    }
+    assert (try { decrypt_tls12_record(kb, true, 0, short_rec)? }) is .Err(.CiphertextTooShort { length: 12, min: 24 })
+    Tls12KeyBlock.wipe(move kb)
+
+    // ChaCha20-Poly1305 implicit nonce (RFC 7905) client -> server HTTP/2 frame hook.
+    let .Ok(kbcc) = try {
+        derive_tls12_traffic_keys(TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, ms.view_of(), sr.view_of(), cr.view_of())?
+    } else {
+        assert false
+        return
+    }
+    let h2 = std.bytes.Bytes.new()
+    h2.push_bytes(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    h2.push_u24_be(8)
+    h2.push_byte(wasmshark.dissect.http.HTTP2_FRAME_PING)
+    h2.push_byte(0)
+    h2.push_u32_be(0)
+    h2.push_bytes(b"12345678")
+    let rec_cc = seal_tls12_test_record(kbcc, false, 3, explicit, h2.view_of())
+    let .Ok(dec_cc) = try { decrypt_tls12_record(kbcc, false, 3, rec_cc)? } else {
+        Tls12KeyBlock.wipe(move kbcc)
+        assert false
+        return
+    }
+    assert std.crypto.ct_eq(dec_cc.plaintext.view_of(), h2.view_of())
+    DecryptedTlsRecord.wipe(mut dec_cc)
+
+    let rec0 = seal_tls12_test_record(kbcc, false, 0, explicit, h2.view_of())
+    let recs: Vec<TlsRecord> = [rec0]
+    let .Ok(h2s) = try { decrypt_tls12_http2_frames(kbcc, false, recs.view_of())? } else {
+        Tls12KeyBlock.wipe(move kbcc)
+        assert false
+        return
+    }
+    assert h2s.saw_preface
+    assert !DecryptedHttp2Stream.is_ai_exportable(h2s)
+    assert h2s.frames.len() == 1
+    assert h2s.frames[0].header.frame_type == wasmshark.dissect.http.HTTP2_FRAME_PING
+    assert !h2s.frames[0].ai_exportable
+    assert std.crypto.ct_eq(h2s.frames[0].payload.view_of(), b"12345678")
+    DecryptedHttp2Stream.wipe(mut h2s)
+    assert h2s.frames[0].payload.is_empty()
+    Tls12KeyBlock.wipe(move kbcc)
+}
+
+test "TLS 1.2 rejects unsupported suite and invalid lengths" {
+    let ms = prf_hex_vec("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+    let cr = prf_hex_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let sr = prf_hex_vec("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+
+    assert (try { derive_tls12_key_block(0x002F, ms.view_of(), sr.view_of(), cr.view_of())? }) is .Err(.UnsupportedCipherSuite { cipher_suite: 0x002F })
+    assert (try { derive_tls12_key_block(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ms.view_of()[0..16], sr.view_of(), cr.view_of())? }) is .Err(.InvalidSecretLength { expected: 48, actual: 16 })
+    assert (try { derive_tls12_key_block(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ms.view_of(), sr.view_of()[0..12], cr.view_of())? }) is .Err(.InvalidRandomLength { actual: 12 })
+    assert (try { derive_tls12_key_block(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ms.view_of(), sr.view_of(), cr.view_of()[0..8])? }) is .Err(.InvalidRandomLength { actual: 8 })
+}

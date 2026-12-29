@@ -1,0 +1,299 @@
+namespace wasmshark.tls
+
+priv fn hex_to_vec(hex: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let decoded: u64 = b.push_hex_decoded(hex) catch {
+        std.Malformed { .. } => {
+            assert false
+            0
+        }
+    }
+    assert decoded * 2 == hex.len()
+    b.into_vec()
+}
+
+priv fn seal_tls13_test_record(
+    keys: TrafficKeys,
+    seq_num: u64,
+    inner_ct: u8,
+    content: [u8],
+    pad_len: u64,
+) -> TlsRecord {
+    let inner = std.bytes.Bytes.with_capacity(content.len() + 1 + pad_len)
+    inner.push_bytes(content)
+    inner.push_byte(inner_ct)
+    for _ in 0..pad_len {
+        inner.push_byte(0)
+    }
+    let wire_len = inner.len() + TLS_AEAD_TAG_LEN
+    let aad = std.bytes.Bytes.with_capacity(5)
+    aad.push_byte(CONTENT_TYPE_APPLICATION_DATA)
+    aad.push_u16_be(TLS_VERSION_1_2)
+    aad.push_u16_be(wire_len.to_u16())
+
+    let nonce_res = std.crypto.Secret.with_bytes(keys.iv) { iv =>
+        try { xor_seq_into_iv(iv, seq_num)? }
+    }
+    let nonce: [u8; 12] = match nonce_res {
+        .Ok(n) => n,
+        .Err(_) => {
+            assert false
+            [0; 12]
+        }
+    }
+    let sealed = std.bytes.Bytes.with_capacity(wire_len)
+    let aead = keys.params.aead
+    std.crypto.Secret.with_bytes(keys.key) { key =>
+        match aead {
+            .Aes128Gcm | .Aes256Gcm => {
+                std.crypto.aes_gcm_seal(key, nonce[0..12], aad.view_of(), inner.view_of(), mut sealed) catch {
+                    std.crypto.AeadError.BadTag
+                    | std.crypto.AeadError.InvalidKeyLength
+                    | std.crypto.AeadError.InvalidNonceLength
+                    | std.crypto.AeadError.InputTooLong => assert false
+                }
+            }
+            .ChaCha20Poly1305 => {
+                let ka: [u8; 32] = [0; 32]
+                for i in 0..32 { ka[i] = key[i] }
+                std.crypto.chacha20_poly1305_seal(ka, nonce, aad.view_of(), inner.view_of(), mut sealed) catch {
+                    std.crypto.AeadSealError.InputTooLong => assert false
+                }
+            }
+        }
+    }
+    let payload = sealed.into_vec()
+    TlsRecord {
+        content_type: CONTENT_TYPE_APPLICATION_DATA,
+        version: .Tls12,
+        version_raw: TLS_VERSION_1_2,
+        length: payload.len().to_u16(),
+        payload,
+        alert: .None,
+    }
+}
+
+test "RFC 8448 TLS 1.3 client handshake traffic secret KAT vectors" {
+    // RFC 8448 Section 3: {server} derive read traffic keys for handshake data
+    let c_hs = hex_to_vec("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+    let exp_key = hex_to_vec("dbfaa693d1762c5b666af5d950258d01")
+    let exp_iv = hex_to_vec("5bd3c71b836e0b76bb73265f")
+
+    let .Ok(keys) = try { derive_tls13_traffic_keys(TLS_AES_128_GCM_SHA256, c_hs.view_of())? } else {
+        assert false
+        return
+    }
+    assert TrafficKeys.with_key(keys) { k => std.crypto.ct_eq(k, exp_key.view_of()) }
+    assert TrafficKeys.with_iv(keys) { iv => std.crypto.ct_eq(iv, exp_iv.view_of()) }
+    TrafficKeys.wipe(move keys)
+}
+
+test "RFC 8448 TLS 1.3 server handshake traffic secret KAT vectors" {
+    // RFC 8448 Section 3: {server} derive write traffic keys for handshake data
+    let s_hs = hex_to_vec("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+    let exp_key = hex_to_vec("3fce516009c21727d0f2e4e86ee403bc")
+    let exp_iv = hex_to_vec("5d313eb2671276ee13000b30")
+
+    let .Ok(keys) = try { derive_tls13_traffic_keys(TLS_AES_128_GCM_SHA256, s_hs.view_of())? } else {
+        assert false
+        return
+    }
+    assert TrafficKeys.with_key(keys) { k => std.crypto.ct_eq(k, exp_key.view_of()) }
+    assert TrafficKeys.with_iv(keys) { iv => std.crypto.ct_eq(iv, exp_iv.view_of()) }
+    TrafficKeys.wipe(move keys)
+}
+
+test "TLS 1.3 AES-256-GCM-SHA384 and ChaCha20-Poly1305 hardcoded KAT vectors" {
+    let s384 = hex_to_vec("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30")
+    let exp_k384 = hex_to_vec("ab56e7ea07eaef99986a0f0accb58f3ac7db5ce322196d9667722ed2a63d8a64")
+    let exp_iv384 = hex_to_vec("fc4dc87e05fa4337db00ad3d")
+
+    let .Ok(k256) = try { derive_tls13_traffic_keys(TLS_AES_256_GCM_SHA384, s384.view_of())? } else {
+        assert false
+        return
+    }
+    assert TrafficKeys.with_key(k256) { k => std.crypto.ct_eq(k, exp_k384.view_of()) }
+    assert TrafficKeys.with_iv(k256) { iv => std.crypto.ct_eq(iv, exp_iv384.view_of()) }
+    TrafficKeys.wipe(move k256)
+
+    let c_hs = hex_to_vec("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+    let exp_kcc = hex_to_vec("73bfffe9212112f34b54106f2be9617a394d95c8f360452bd4ef2be66b9d8392")
+    let exp_ivcc = hex_to_vec("5bd3c71b836e0b76bb73265f")
+
+    let .Ok(kcc) = try { derive_tls13_traffic_keys(TLS_CHACHA20_POLY1305_SHA256, c_hs.view_of())? } else {
+        assert false
+        return
+    }
+    assert TrafficKeys.with_key(kcc) { k => std.crypto.ct_eq(k, exp_kcc.view_of()) }
+    assert TrafficKeys.with_iv(kcc) { iv => std.crypto.ct_eq(iv, exp_ivcc.view_of()) }
+    TrafficKeys.wipe(move kcc)
+}
+
+test "xor_seq_into_iv XORs big-endian sequence number into low 8 bytes" {
+    let iv = hex_to_vec("5bd3c71b836e0b76bb73265f")
+    let .Ok(n0) = try { xor_seq_into_iv(iv.view_of(), 0)? } else { assert false; return }
+    assert std.crypto.ct_eq(n0[0..12], iv.view_of())
+
+    let .Ok(n1) = try { xor_seq_into_iv(iv.view_of(), 1)? } else { assert false; return }
+    let exp_n1 = hex_to_vec("5bd3c71b836e0b76bb73265e")
+    assert std.crypto.ct_eq(n1[0..12], exp_n1.view_of())
+
+    let .Ok(n2) = try { xor_seq_into_iv(iv.view_of(), 0x0102030405060708)? } else { assert false; return }
+    let exp_n2 = hex_to_vec("5bd3c71b826c0872be752157")
+    assert std.crypto.ct_eq(n2[0..12], exp_n2.view_of())
+
+    let bad = try { xor_seq_into_iv(iv.view_of()[0..8], 0)? }
+    assert bad is .Err(.InvalidNonceLength { actual: 8 })
+}
+
+test "TLS 1.3 record decryption strips padding and rejects tampering" {
+    let secret = hex_to_vec("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+    let .Ok(keys) = try { derive_tls13_traffic_keys(TLS_AES_128_GCM_SHA256, secret.view_of())? } else {
+        assert false
+        return
+    }
+    let rec = seal_tls13_test_record(keys, 0, CONTENT_TYPE_APPLICATION_DATA, b"hello tls13", 4)
+    let .Ok(dec) = try { decrypt_tls13_record(keys, 0, rec)? } else {
+        TrafficKeys.wipe(move keys)
+        assert false
+        return
+    }
+    assert dec.inner_content_type == CONTENT_TYPE_APPLICATION_DATA
+    assert dec.seq_num == 0
+    assert dec.export_policy == .NonExportableToAi
+    assert !dec.ai_exportable
+    assert std.crypto.ct_eq(dec.plaintext.view_of(), b"hello tls13")
+    DecryptedTlsRecord.wipe(mut dec)
+    assert dec.plaintext.len() == 0
+
+    // Tampered byte fails authentication.
+    let bad_rec = rec.clone()
+    bad_rec.payload[0] = bad_rec.payload[0] ^ 0x01
+    let r_tamper = try { decrypt_tls13_record(keys, 0, bad_rec)? }
+    assert r_tamper is .Err(.AuthenticationFailed)
+
+    // Wrong sequence number fails authentication.
+    let r_seq = try { decrypt_tls13_record(keys, 1, rec)? }
+    assert r_seq is .Err(.AuthenticationFailed)
+
+    // Non-application-data record rejected.
+    let hs_payload: Vec<u8> = Vec.filled(16, 0u8)
+    let hs_rec = TlsRecord {
+        content_type: CONTENT_TYPE_HANDSHAKE,
+        version: .Tls12,
+        version_raw: TLS_VERSION_1_2,
+        length: 16,
+        payload: hs_payload,
+        alert: .None,
+    }
+    let r_ct = try { decrypt_tls13_record(keys, 0, hs_rec)? }
+    assert r_ct is .Err(.InvalidRecordType { content_type: CONTENT_TYPE_HANDSHAKE })
+
+    // All-zero plaintext lacks inner content type.
+    let zeros: [u8; 4] = [0; 4]
+    assert (try { strip_tls13_padding(zeros[0..4])? }) is .Err(.MissingInnerContentType)
+
+    TrafficKeys.wipe(move keys)
+}
+
+test "TLS 1.3 ChaCha20-Poly1305 record decrypts and stays non-exportable" {
+    let secret = hex_to_vec("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+    let .Ok(keys) = try { derive_tls13_traffic_keys(TLS_CHACHA20_POLY1305_SHA256, secret.view_of())? } else {
+        assert false
+        return
+    }
+    let rec = seal_tls13_test_record(keys, 7, CONTENT_TYPE_HANDSHAKE, b"finished", 2)
+    let .Ok(dec) = try { decrypt_tls13_record(keys, 7, rec)? } else {
+        TrafficKeys.wipe(move keys)
+        assert false
+        return
+    }
+    assert dec.inner_content_type == CONTENT_TYPE_HANDSHAKE
+    assert !dec.ai_exportable
+    assert dec.export_policy == .NonExportableToAi
+    assert std.crypto.ct_eq(dec.plaintext.view_of(), b"finished")
+    DecryptedTlsRecord.wipe(mut dec)
+    TrafficKeys.wipe(move keys)
+}
+
+test "TLS 1.3 keylog hook decrypts HTTP/2 preface and frames marked non-exportable" {
+    let cr_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    let s0_hex = "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"
+    let kl_text = "CLIENT_TRAFFIC_SECRET_0 $cr_hex $s0_hex\n"
+    let .Ok(table) = try { parse_keylog_str(kl_text)? } else {
+        assert false
+        return
+    }
+    let cr = hex_to_vec(cr_hex)
+    let .Ok(keys) = try {
+        derive_tls13_keys_from_keylog(table, .ClientTrafficSecret0, cr.view_of(), TLS_AES_128_GCM_SHA256)?
+    } else {
+        KeylogTable.wipe(move table)
+        assert false
+        return
+    }
+
+    // Build HTTP/2 preface + SETTINGS frame (type=4, len=6, stream=0) + HEADERS frame (type=1, len=4, stream=1)
+    let h2 = std.bytes.Bytes.new()
+    h2.push_bytes(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    h2.push_u24_be(6)
+    h2.push_byte(wasmshark.dissect.http.HTTP2_FRAME_SETTINGS)
+    h2.push_byte(0)
+    h2.push_u32_be(0)
+    h2.push_u16_be(0x0003)
+    h2.push_u32_be(100)
+
+    let h2_part2 = std.bytes.Bytes.new()
+    h2_part2.push_u24_be(4)
+    h2_part2.push_byte(wasmshark.dissect.http.HTTP2_FRAME_HEADERS)
+    h2_part2.push_byte(0x04)
+    h2_part2.push_u32_be(1)
+    h2_part2.push_bytes(b"\x82\x86\x41\x8a")
+
+    let r0 = seal_tls13_test_record(keys, 0, CONTENT_TYPE_APPLICATION_DATA, h2.view_of(), 0)
+    let r1 = seal_tls13_test_record(keys, 1, CONTENT_TYPE_APPLICATION_DATA, h2_part2.view_of(), 3)
+    let recs: Vec<TlsRecord> = [r0, r1]
+
+    let .Ok(h2_stream) = try { decrypt_tls13_http2_frames(keys, recs.view_of())? } else {
+        TrafficKeys.wipe(move keys)
+        KeylogTable.wipe(move table)
+        assert false
+        return
+    }
+    assert h2_stream.saw_preface
+    assert h2_stream.remaining_bytes == 0
+    assert h2_stream.export_policy == .NonExportableToAi
+    assert !DecryptedHttp2Stream.is_ai_exportable(h2_stream)
+    assert h2_stream.frames.len() == 2
+    assert h2_stream.frames[0].header.frame_type == wasmshark.dissect.http.HTTP2_FRAME_SETTINGS
+    assert h2_stream.frames[0].header.stream_id == 0
+    assert !h2_stream.frames[0].ai_exportable
+    assert h2_stream.frames[1].header.frame_type == wasmshark.dissect.http.HTTP2_FRAME_HEADERS
+    assert h2_stream.frames[1].header.stream_id == 1
+    assert h2_stream.frames[1].header.flags == 0x04
+    assert std.crypto.ct_eq(h2_stream.frames[1].payload.view_of(), b"\x82\x86\x41\x8a")
+
+    DecryptedHttp2Stream.wipe(mut h2_stream)
+    assert h2_stream.frames[0].payload.is_empty()
+    TrafficKeys.wipe(move keys)
+    KeylogTable.wipe(move table)
+}
+
+test "TLS 1.3 rejects unsupported cipher suite and wrong secret length" {
+    let s32 = hex_to_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    match (try { derive_tls13_traffic_keys(0x00FF, s32.view_of())? }) {
+        .Ok(k) => {
+            TrafficKeys.wipe(move k)
+            assert false
+        }
+        .Err(e) => assert e == .UnsupportedCipherSuite { cipher_suite: 0x00FF },
+    }
+
+    match (try { derive_tls13_traffic_keys(TLS_AES_256_GCM_SHA384, s32.view_of())? }) {
+        .Ok(k) => {
+            TrafficKeys.wipe(move k)
+            assert false
+        }
+        .Err(e) => assert e == .InvalidSecretLength { expected: 48, actual: 32 },
+    }
+}

@@ -1,0 +1,192 @@
+namespace wasmshark.tls
+
+priv fn hex_bytes_vec(hex: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let decoded: u64 = b.push_hex_decoded(hex) catch {
+        std.Malformed { .. } => {
+            assert false
+            0
+        }
+    }
+    assert decoded * 2 == hex.len()
+    b.into_vec()
+}
+
+priv fn assert_secret_hex_eq(table: KeylogTable, idx: u64, expected_hex: str) {
+    let expected = hex_bytes_vec(expected_hex)
+    let matched = KeylogTable.with_secret_at(table, idx) { secret =>
+        std.crypto.ct_eq(secret, expected.view_of())
+    }
+    assert matched
+}
+
+test "keylog parses all five supported labels, comments, CRLF, and mixed case" {
+    let cr_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let ms_hex = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+    let s256_a = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+    let s256_b = "AABBCCDDEEFF0011223344556677889900112233445566778899AABBCCDDEEFF"
+    let s384_a = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+    let s384_b = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef"
+
+    let text = "# SSL/TLS secrets log file\r\n"
+    text.push("\r\n")
+    text.push("   # indented comment\r\n")
+    text.push("CLIENT_RANDOM $cr_hex $ms_hex\r\n")
+    text.push("CLIENT_HANDSHAKE_TRAFFIC_SECRET\t$cr_hex\t$s256_a\r\n")
+    text.push("SERVER_HANDSHAKE_TRAFFIC_SECRET $cr_hex $s256_b\r\n")
+    text.push("CLIENT_TRAFFIC_SECRET_0 $cr_hex $s384_a\r\n")
+    text.push("SERVER_TRAFFIC_SECRET_0 $cr_hex $s384_b\r\n")
+    text.push("EXPORTER_SECRET $cr_hex $s256_a\r\n")
+
+    let .Ok(table) = try { parse_keylog_str(text)? } else {
+        assert false
+        return
+    }
+    assert KeylogTable.len(table) == 5
+    let cr = hex_bytes_vec(cr_hex)
+
+    let .Some(i_cr) = KeylogTable.find_index(table, .ClientRandom, cr.view_of()) else {
+        KeylogTable.wipe(move table)
+        assert false
+        return
+    }
+    assert KeylogTable.label_at(table, i_cr) == .ClientRandom
+    assert KeylogTable.secret_len_at(table, i_cr) == 48
+    assert_secret_hex_eq(table, i_cr, ms_hex)
+
+    let .Some(i_chs) = KeylogTable.find_index(table, .ClientHandshakeTrafficSecret, cr.view_of()) else {
+        KeylogTable.wipe(move table)
+        assert false
+        return
+    }
+    assert KeylogTable.secret_len_at(table, i_chs) == 32
+    assert_secret_hex_eq(table, i_chs, s256_a)
+
+    let .Some(i_shs) = KeylogTable.find_index(table, .ServerHandshakeTrafficSecret, cr.view_of()) else {
+        KeylogTable.wipe(move table)
+        assert false
+        return
+    }
+    assert_secret_hex_eq(table, i_shs, s256_b)
+
+    let .Some(i_c0) = KeylogTable.find_index(table, .ClientTrafficSecret0, cr.view_of()) else {
+        KeylogTable.wipe(move table)
+        assert false
+        return
+    }
+    assert KeylogTable.secret_len_at(table, i_c0) == 48
+    assert_secret_hex_eq(table, i_c0, s384_a)
+
+    let .Some(i_s0) = KeylogTable.find_index(table, .ServerTrafficSecret0, cr.view_of()) else {
+        KeylogTable.wipe(move table)
+        assert false
+        return
+    }
+    assert_secret_hex_eq(table, i_s0, s384_b)
+
+    let other_cr = hex_bytes_vec("ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    assert KeylogTable.find_index(table, .ClientRandom, other_cr.view_of()).is_none()
+
+    KeylogTable.wipe(move table)
+}
+
+test "keylog latest matching entry wins on duplicate client_random" {
+    let cr_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    let first_hex = "1111111111111111111111111111111111111111111111111111111111111111"
+    let second_hex = "2222222222222222222222222222222222222222222222222222222222222222"
+    let text = "CLIENT_TRAFFIC_SECRET_0 $cr_hex $first_hex\nCLIENT_TRAFFIC_SECRET_0 $cr_hex $second_hex\n"
+    let .Ok(table) = try { parse_keylog_str(text)? } else {
+        assert false
+        return
+    }
+    let cr = hex_bytes_vec(cr_hex)
+    let .Some(idx) = KeylogTable.find_index(table, .ClientTrafficSecret0, cr.view_of()) else {
+        KeylogTable.wipe(move table)
+        assert false
+        return
+    }
+    assert idx == 1
+    assert_secret_hex_eq(table, idx, second_hex)
+    KeylogTable.wipe(move table)
+}
+
+priv fn expect_keylog_err(move res: Result<KeylogTable, KeylogError>) -> Option<KeylogError> {
+    match res {
+        .Ok(t) => {
+            KeylogTable.wipe(move t)
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+test "keylog rejects malformed lines, bad hex, odd hex, and wrong lengths" {
+    let cr_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let s32 = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+
+    assert expect_keylog_err(try { parse_keylog_str("CLIENT_RANDOM $cr_hex\n")? }) is .Some(.MalformedLine { line: 1 })
+    assert expect_keylog_err(try { parse_keylog_str("CLIENT_TRAFFIC_SECRET_0 $cr_hex zzz1\n")? }) is .Some(.InvalidHex { line: 1 })
+    assert expect_keylog_err(try { parse_keylog_str("CLIENT_TRAFFIC_SECRET_0 $cr_hex abc\n")? }) is .Some(.InvalidHex { line: 1 })
+    assert expect_keylog_err(try { parse_keylog_str("CLIENT_TRAFFIC_SECRET_0 aabb $s32\n")? }) is .Some(.InvalidClientRandomLength { line: 1, length: 2 })
+    // CLIENT_RANDOM requires 48 bytes, not 32 bytes.
+    assert expect_keylog_err(try { parse_keylog_str("CLIENT_RANDOM $cr_hex $s32\n")? }) is .Some(.InvalidSecretLength { line: 1, length: 32 })
+    // TLS 1.3 secret rejects 16-byte secret.
+    assert expect_keylog_err(try { parse_keylog_str("SERVER_TRAFFIC_SECRET_0 $cr_hex 00112233445566778899aabbccddeeff\n")? }) is .Some(.InvalidSecretLength { line: 1, length: 16 })
+    // Invalid UTF-8 rejected in byte parser.
+    let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0xFD]
+    assert expect_keylog_err(try { parse_keylog_bytes(bad_utf8[0..3])? }) is .Some(.InvalidUtf8 { line: 0 })
+}
+
+test "keylog enforces 16MiB byte cap and 65536 entry cap" {
+    assert MAX_KEYLOG_BYTES == 16 * 1024 * 1024
+    assert MAX_KEYLOG_ENTRIES == 65_536
+
+    let cr_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let s32 = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+    let line = "CLIENT_TRAFFIC_SECRET_0 $cr_hex $s32\n"
+
+    assert expect_keylog_err(try { parse_keylog_str_with_limits(line, 16, 10)? }) == .Some(.InputTooLarge { length: line.len(), max: 16 })
+
+    let two_lines = "$line$line"
+    assert expect_keylog_err(try { parse_keylog_str_with_limits(two_lines, 1024, 1)? }) is .Some(.TooManyEntries { max: 1 })
+
+    let exact_one = try { parse_keylog_str_with_limits(line, line.len(), 1)? }
+    let .Ok(t) = exact_one else {
+        assert false
+        return
+    }
+    assert KeylogTable.len(t) == 1
+    KeylogTable.wipe(move t)
+}
+
+test "keylog entry rejects wrong client_random length and exposes label strings" {
+    assert KeylogLabel.as_str(.ClientRandom) == "CLIENT_RANDOM"
+    assert KeylogLabel.as_str(.ClientHandshakeTrafficSecret) == "CLIENT_HANDSHAKE_TRAFFIC_SECRET"
+    assert KeylogLabel.as_str(.ServerHandshakeTrafficSecret) == "SERVER_HANDSHAKE_TRAFFIC_SECRET"
+    assert KeylogLabel.as_str(.ClientTrafficSecret0) == "CLIENT_TRAFFIC_SECRET_0"
+    assert KeylogLabel.as_str(.ServerTrafficSecret0) == "SERVER_TRAFFIC_SECRET_0"
+    assert KeylogLabel.from_str("UNKNOWN_LABEL").is_none()
+
+    let table = KeylogTable.empty()
+    assert KeylogTable.is_empty(table)
+    let short_cr: [u8; 4] = [1, 2, 3, 4]
+    assert KeylogTable.find_index(table, .ClientRandom, short_cr[0..4]).is_none()
+    KeylogTable.wipe(move table)
+}
+
+test "keylog wipes secret buffer transferred via KeylogEntry.new" {
+    let secret_buf = std.bytes.Bytes.new()
+    let decoded: u64 = secret_buf.push_hex_decoded("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20") catch {
+        std.Malformed { .. } => {
+            assert false
+            0
+        }
+    }
+    assert decoded == 32
+    let cr: [u8; 32] = [0xAA; 32]
+    let entry = KeylogEntry.new(.ClientTrafficSecret0, cr, mut secret_buf)
+    assert secret_buf.is_empty()
+    assert entry.secret_len == 32
+    assert KeylogEntry.matches_random(entry, cr[0..32])
+    KeylogEntry.wipe(move entry)
+}
