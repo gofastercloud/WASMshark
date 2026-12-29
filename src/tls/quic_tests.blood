@@ -1,0 +1,368 @@
+namespace wasmshark.tls
+
+priv fn push_varint_q(mut b: std.bytes.Bytes, v: u64) {
+    if v <= 63 {
+        b.push_byte(v.to_u8())
+    } else if v <= 16383 {
+        b.push_u16_be(0x4000 | v.to_u16())
+    } else {
+        b.push_u32_be(0x80000000 | v.to_u32())
+    }
+}
+
+priv fn push_hs_msg_q(mut b: std.bytes.Bytes, msg_type: u8, body: [u8]) {
+    b.push_byte(msg_type)
+    b.push_u24_be(body.len().to_u32())
+    b.push_bytes(body)
+}
+
+priv fn build_minimal_client_hello(sni_host: str) -> std.bytes.Bytes {
+    let ch_body = std.bytes.Bytes.new()
+    ch_body.push_u16_be(TLS_VERSION_1_2)
+    for i in 0..32 {
+        ch_body.push_byte(i.to_u8())
+    }
+    ch_body.push_byte(0)
+    ch_body.push_u16_be(2)
+    ch_body.push_u16_be(0x1301)
+    ch_body.push_byte(1)
+    ch_body.push_byte(0)
+
+    let host_bytes = std.bytes.of_str(sni_host)
+    let sni_ext = std.bytes.Bytes.new()
+    sni_ext.push_u16_be(EXT_SERVER_NAME)
+    sni_ext.push_u16_be((5 + host_bytes.len()).to_u16())
+    sni_ext.push_u16_be((3 + host_bytes.len()).to_u16())
+    sni_ext.push_byte(0)
+    sni_ext.push_u16_be(host_bytes.len().to_u16())
+    sni_ext.push_bytes(host_bytes)
+    ch_body.push_u16_be(sni_ext.len().to_u16())
+    ch_body.push_bytes(sni_ext)
+
+    let hs_stream = std.bytes.Bytes.new()
+    push_hs_msg_q(mut hs_stream, HANDSHAKE_CLIENT_HELLO, ch_body)
+    hs_stream
+}
+
+priv fn protect_initial_fixture(
+    version: u32,
+    dcid: [u8],
+    scid: [u8],
+    pn: u8,
+    plain_payload: [u8],
+    from_server: bool,
+) -> std.bytes.Bytes fails { QuicError, DecryptError, std.crypto.AeadError } {
+    let mat = derive_quic_initial_material(version, dcid, from_server)?
+    // First byte: long header (0x80) | fixed (0x40) | type (v1=0x00, v2=0x10) | pn_len=1 (0x00)
+    let clear_first: u8 = if version == QUIC_VERSION_2 { 0xD0 } else { 0xC0 }
+    let header_prefix = std.bytes.Bytes.new()
+    header_prefix.push_byte(clear_first)
+    header_prefix.push_u32_be(version)
+    header_prefix.push_byte(dcid.len().to_u8())
+    header_prefix.push_bytes(dcid)
+    header_prefix.push_byte(scid.len().to_u8())
+    header_prefix.push_bytes(scid)
+    header_prefix.push_byte(0)
+    let total_payload_len = 1 + plain_payload.len() + TLS_AEAD_TAG_LEN
+    push_varint_q(mut header_prefix, total_payload_len)
+
+    let aad = std.bytes.Bytes.new()
+    aad.push_bytes(header_prefix.view_of())
+    aad.push_byte(pn)
+
+    let nonce_res = QuicInitialMaterial.with_iv(mat) { iv_bytes =>
+        try { xor_seq_into_iv(iv_bytes, pn.to_u64())? }
+    }
+    let nonce = match nonce_res {
+        .Ok(n) => n,
+        .Err(e) => {
+            QuicInitialMaterial.wipe(move mat)
+            fail e
+        }
+    }
+    let sealed = std.bytes.Bytes.new()
+    let seal_res = QuicInitialMaterial.with_aead(mat) { aead_bytes =>
+        try {
+            std.crypto.aes_gcm_seal(aead_bytes, nonce[0..12], aad.view_of(), plain_payload, mut sealed)?
+        }
+    }
+    if seal_res is .Err(e) {
+        QuicInitialMaterial.wipe(move mat)
+        fail e
+    }
+
+    // Assemble packet before header protection so sample sits at pn_offset + 4.
+    let pn_offset = header_prefix.len()
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_bytes(header_prefix.view_of())
+    pkt.push_byte(pn)
+    pkt.push_bytes(sealed.view_of())
+
+    let pv = pkt.view_of()
+    let sample_blk: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        sample_blk[i] = pv[pn_offset + 4 + i]
+    }
+    let mask = QuicInitialMaterial.with_hp(mat) { hp_bytes =>
+        let hp_arr: [u8; 16] = [0; 16]
+        for i in 0..16 {
+            hp_arr[i] = hp_bytes[i]
+        }
+        let m = aes128_encrypt_block(hp_arr, sample_blk)
+        std.crypto.Wipe.wipe_in_place(mut hp_arr)
+        m
+    }
+    pkt.set(0, clear_first ^ (mask[0] & 0x0F))
+    pkt.set(pn_offset, pn ^ mask[1])
+    QuicInitialMaterial.wipe(move mat)
+    pkt
+}
+
+test "QUIC varint RFC 9000 vectors and Long Header / Initial packet parsing" {
+    assert parse_varint(b"\x25")? == 37
+    assert parse_varint(b"\x7B\xBD")? == 15293
+    assert parse_varint(b"\x9D\x7F\x3E\x7D")? == 494878333
+    assert parse_varint(b"\xC2\x19\x7C\x5E\xFF\x14\xE8\x8C")? == 151288809941952652
+
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_byte(0xC1)
+    pkt.push_u32_be(QUIC_VERSION_1)
+    pkt.push_byte(4)
+    pkt.push_bytes(b"\x83\x94\xC8\xF0")
+    pkt.push_byte(2)
+    pkt.push_bytes(b"\xAA\xBB")
+    push_varint_q(mut pkt, 2)
+    pkt.push_bytes(b"\x11\x22")
+
+    let rem = std.bytes.Bytes.new()
+    rem.push_u16_be(0x0102)
+    rem.push_byte(0x00)
+    rem.push_byte(0x06)
+    push_varint_q(mut rem, 0)
+    push_varint_q(mut rem, 3)
+    rem.push_bytes(b"\x01\x02\x03")
+
+    push_varint_q(mut pkt, rem.len())
+    pkt.push_bytes(rem)
+
+    let init = parse_initial_packet(pkt)?
+    assert init.header.packet_type == .Initial
+    assert init.header.version == QUIC_VERSION_1
+    assert init.header.dcid.len() == 4
+    assert init.header.scid.len() == 2
+    assert init.token.len() == 2
+    assert init.packet_number_len == 2
+    assert init.packet_number == 0x0102
+
+    let frames = parse_crypto_frames(init.payload)?
+    assert frames.len() == 1
+    assert frames[0].offset == 0
+    assert frames[0].data.len() == 3
+}
+
+test "QUIC error mapping preserves real offending first_byte and avoids fabricated zeros" {
+    let short_hdr = b"\x43\x01\x02\x03\x04\x05\x06"
+    let .Err(e_hdr) = try { parse_long_header(short_hdr)? } else {
+        assert false
+        return
+    }
+    assert e_hdr == .NotLongHeader { first_byte: 0x43 }
+
+    let .Err(e_init) = try { parse_initial_packet(b"\x57\x00\x00\x00\x01\x00\x00\x00\x00")? } else {
+        assert false
+        return
+    }
+    assert e_init == .NotLongHeader { first_byte: 0x57 }
+
+    let .Err(e_frame) = try { parse_crypto_frames(b"\x08")? } else {
+        assert false
+        return
+    }
+    assert e_frame == .UnsupportedFrame { frame_type: 0x08 }
+}
+
+test "QUIC Initial fragmented CRYPTO frame reassembly into TLS ClientHello" {
+    let hs_stream = build_minimal_client_hello("quic.test")
+    let split = 20
+    let p1_payload = std.bytes.Bytes.new()
+    p1_payload.push_byte(0x06)
+    push_varint_q(mut p1_payload, split)
+    push_varint_q(mut p1_payload, hs_stream.len() - split)
+    p1_payload.push_bytes(hs_stream.view_of()[split..hs_stream.len()])
+
+    let p2_payload = std.bytes.Bytes.new()
+    p2_payload.push_byte(0x06)
+    push_varint_q(mut p2_payload, 0)
+    push_varint_q(mut p2_payload, split)
+    p2_payload.push_bytes(hs_stream.view_of()[0..split])
+
+    let reasm = CryptoReassembler.new(MAX_CRYPTO_BUFFER_SIZE)
+    for f in parse_crypto_frames(p1_payload)? {
+        reasm.push_frame(f)?
+    }
+    assert !reasm.is_complete()
+    for f in parse_crypto_frames(p2_payload)? {
+        reasm.push_frame(f)?
+    }
+    assert reasm.is_complete()
+
+    let handshakes = reasm.dispatch_handshakes()?
+    assert handshakes.len() == 1
+    let .ClientHello(ch) = handshakes[0] else {
+        assert false
+        return
+    }
+    assert ch.cipher_suites[0] == 0x1301
+    assert ch.extensions.sni.len() == 1
+    assert ch.extensions.sni[0] == "quic.test"
+}
+
+test "QUIC CRYPTO reassembler rejects overlapping, out-of-bounds, and gapped offsets" {
+    let reasm = CryptoReassembler.new(16)
+    reasm.push_frame(QuicCryptoFrame { offset: 0, data: b"\x01\x02\x03\x04".to_vec() })?
+
+    let .Err(e_overlap) = try {
+        reasm.push_frame(QuicCryptoFrame { offset: 2, data: b"\xAA\xBB\xCC\xDD".to_vec() })?
+    } else {
+        assert false
+        return
+    }
+    assert e_overlap == .OverlappingCryptoOffset { offset: 2, length: 4 }
+
+    let .Err(e_oob) = try {
+        reasm.push_frame(QuicCryptoFrame { offset: 14, data: b"\x01\x02\x03\x04".to_vec() })?
+    } else {
+        assert false
+        return
+    }
+    assert e_oob == .CryptoBufferExceeded { offset: 14, length: 4, max: 16 }
+
+    reasm.push_frame(QuicCryptoFrame { offset: 8, data: b"\x05\x06".to_vec() })?
+    assert !reasm.is_complete()
+    let .Err(e_gap) = try { reasm.assemble()? } else {
+        assert false
+        return
+    }
+    assert e_gap == .MissingCryptoRange { expected_offset: 4 }
+}
+
+test "FIPS 197 Appendix B AES-128 block encrypt and RFC 9001 Appendix A.1 derivation KAT" {
+    let aes_seed: [u8; 16] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+    ]
+    let aes_block: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+    ]
+    let exp_out = "69c4e0d86a7b0430d8cdb78070b4c55a"
+    let got_blk = aes128_encrypt_block(aes_seed, aes_block)
+    assert std.enc.hex_str(got_blk[0..16]) == exp_out
+
+    // RFC 9001 Appendix A.1 Client Initial derivation for DCID 0x8394c8f03e515708
+    let cid_fixture = b"\x83\x94\xC8\xF0\x3E\x51\x57\x08"
+    let mat = derive_quic_initial_material(QUIC_VERSION_1, cid_fixture, false)?
+    assert !QuicInitialMaterial.is_ai_exportable(mat)
+    assert QuicInitialMaterial.with_aead(mat) { b => std.enc.hex_str(b) } == "1f369613dd76d5467730efcbe3b1a22d"
+    assert QuicInitialMaterial.with_iv(mat) { b => std.enc.hex_str(b) } == "fa044b2f42a3fd3b46fb255c"
+    assert QuicInitialMaterial.with_hp(mat) { b => std.enc.hex_str(b) } == "9f50449e04a0e810283a1e9933adedd2"
+    QuicInitialMaterial.wipe(move mat)
+}
+
+test "RFC 9001 v1 and RFC 9369 v2 protected Initial packet unprotection round-trip" {
+    let ch_hs = build_minimal_client_hello("protected.quic")
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(0x06)
+    push_varint_q(mut payload, 0)
+    push_varint_q(mut payload, ch_hs.len())
+    payload.push_bytes(ch_hs.view_of())
+
+    let cid_fixture = b"\x83\x94\xC8\xF0\x3E\x51\x57\x08"
+    let pkt_v1 = protect_initial_fixture(QUIC_VERSION_1, cid_fixture, b"\xAA\xBB", 2, payload.view_of(), false)?
+    let res_v1 = dissect_quic_initial_protected(pkt_v1.view_of(), false, 1_750_000_000)?
+    let .Some(ch_v1) = res_v1.client_hello else {
+        assert false
+        return
+    }
+    assert ch_v1.extensions.sni == ["protected.quic"]
+
+    let pkt_v2 = protect_initial_fixture(QUIC_VERSION_2, cid_fixture, b"", 5, payload.view_of(), false)?
+    let res_v2 = dissect_quic_initial_protected(pkt_v2.view_of(), false, 1_750_000_000)?
+    let .Some(ch_v2) = res_v2.client_hello else {
+        assert false
+        return
+    }
+    assert ch_v2.extensions.sni == ["protected.quic"]
+
+    // Wrong direction (server instead of client) must fail authentication.
+    let .Err(e_dir) = try { unprotect_quic_initial(pkt_v1.view_of(), true)? } else {
+        assert false
+        return
+    }
+    assert e_dir == .DecryptionFailed
+}
+
+test "IPv6 Ethernet-trailer L7 offset and PacketMeta ts_ns saturation in tls/mod.blood" {
+    let ch_hs = build_minimal_client_hello("ipv6-trailer.test")
+    let tls_rec = std.bytes.Bytes.new()
+    tls_rec.push_byte(CONTENT_TYPE_HANDSHAKE)
+    tls_rec.push_u16_be(TLS_VERSION_1_2)
+    tls_rec.push_u16_be(ch_hs.len().to_u16())
+    tls_rec.push_bytes(ch_hs.view_of())
+
+    let tcp = std.bytes.Bytes.new()
+    tcp.push_u16_be(54321)
+    tcp.push_u16_be(443)
+    tcp.push_u32_be(100)
+    tcp.push_u32_be(200)
+    tcp.push_byte(0x50)
+    tcp.push_byte(0x18)
+    tcp.push_u16_be(65535)
+    tcp.push_u16_be(0)
+    tcp.push_u16_be(0)
+    tcp.push_bytes(tls_rec.view_of())
+
+    let frame = std.bytes.Bytes.new()
+    // Ethernet header (14 bytes), EtherType IPv6 (0x86DD)
+    frame.push_bytes(b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xAA\xBB")
+    frame.push_u16_be(0x86DD)
+    // IPv6 header (40 bytes)
+    frame.push_u32_be(0x60000000)
+    frame.push_u16_be(tcp.len().to_u16())
+    frame.push_byte(6)
+    frame.push_byte(64)
+    for _i in 0..32 {
+        frame.push_byte(0x01)
+    }
+    frame.push_bytes(tcp.view_of())
+    // Append 12 bytes of Ethernet trailer padding after the IPv6 payload!
+    frame.push_bytes(b"\xDE\xAD\xBE\xEF\xDE\xAD\xBE\xEF\xDE\xAD\xBE\xEF")
+
+    let sip_fixture = std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    let tracker = wasmshark.dissect.session.SessionTracker.with_key(sip_fixture)
+    let out = dissect_packet_with_tls(frame.view_of(), wasmshark.dissect.l2l3.LINKTYPE_ETHERNET, 1_000, mut tracker, 1_750_000_000)
+    let .Some(tls_res) = out.tls else {
+        assert false
+        return
+    }
+    let .Some(ch) = tls_res.client_hello else {
+        assert false
+        return
+    }
+    assert ch.extensions.sni == ["ipv6-trailer.test"]
+
+    // Saturating timestamp_ns prevents u64 overflow trap when ts_sec is huge.
+    let meta = wasmshark.types.PacketMeta {
+        index: 0,
+        ts_sec: std.u64.MAX,
+        ts_nsec: 500,
+        cap_len: frame.len().to_u32(),
+        orig_len: frame.len().to_u32(),
+        data_offset: 0,
+        link_type: wasmshark.dissect.l2l3.LINKTYPE_ETHERNET,
+        interface_id: 0,
+    }
+    let tracker2 = wasmshark.dissect.session.SessionTracker.with_key(sip_fixture)
+    let meta_out = dissect_packet_meta_with_tls(meta, frame.view_of(), mut tracker2, 1_750_000_000)
+    assert meta_out.tls.is_some()
+}

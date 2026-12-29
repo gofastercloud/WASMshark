@@ -1,0 +1,296 @@
+namespace wasmshark.tls
+
+/// Maximum ASN.1 DER container nesting depth to prevent stack overflow / OOM.
+pub const MAX_ASN1_DEPTH: u64 = 32
+
+/// ASN.1 DER universal and context-specific tags used in X.509 certificates.
+pub const TAG_BOOLEAN: u8 = 0x01
+pub const TAG_INTEGER: u8 = 0x02
+pub const TAG_BIT_STRING: u8 = 0x03
+pub const TAG_OCTET_STRING: u8 = 0x04
+pub const TAG_OBJECT_IDENTIFIER: u8 = 0x06
+pub const TAG_UTF8_STRING: u8 = 0x0C
+pub const TAG_PRINTABLE_STRING: u8 = 0x13
+pub const TAG_TELETEX_STRING: u8 = 0x14
+pub const TAG_IA5_STRING: u8 = 0x16
+pub const TAG_UTC_TIME: u8 = 0x17
+pub const TAG_GENERALIZED_TIME: u8 = 0x18
+pub const TAG_BMP_STRING: u8 = 0x1E
+pub const TAG_SEQUENCE: u8 = 0x30
+pub const TAG_SET: u8 = 0x31
+pub const TAG_EXPLICIT_VERSION: u8 = 0xA0
+pub const TAG_EXPLICIT_EXTENSIONS: u8 = 0xA3
+pub const TAG_SAN_DNS: u8 = 0x82
+pub const TAG_SAN_IP: u8 = 0x87
+
+/// Structured errors returned by the ASN.1 DER, X.509, and TLS Certificate parsers.
+@derive(Copy, Eq, Show, std.Json)
+pub enum X509Error {
+    Truncated { needed: u64, available: u64 }
+    UnexpectedTag { expected: u8, actual: u8 }
+    IndefiniteLength
+    NonCanonicalLength
+    LengthOverflow { length: u64, remaining: u64 }
+    NestingTooDeep { max: u64 }
+    TrailingBytes { remaining: u64 }
+    InvalidOid
+    InvalidTimestamp
+    InvalidIpLength { length: u64 }
+    TooManyCertificates { max: u64 }
+    TooManySanEntries { max: u64 }
+    TooManyRdnAttrs { max: u64 }
+    NotCertificateHandshake { msg_type: u8 }
+}
+
+/// Parsed X.509 timestamp (`UTCTime` or `GeneralizedTime`) as Unix epoch seconds.
+@derive(Eq, Show, std.Json)
+pub struct X509Timestamp {
+    pub unix_seconds: i64,
+    pub raw: str,
+}
+
+/// A single ASN.1 DER TLV (tag, value slice).
+@derive(Copy)
+pub struct DerTlv {
+    pub tag: u8,
+    pub value: [u8],
+}
+
+/// Reads a single byte from `r`, failing with `X509Error.Truncated` if empty.
+pub fn read_u8_x509(mut r: std.bytes.Reader) -> u8 fails { X509Error } {
+    let avail = r.remaining()
+    let .Some(b) = r.u8() else {
+        fail .Truncated { needed: 1, available: avail }
+    }
+    b
+}
+
+/// Reads `len` bytes from `r`, failing with `LengthOverflow` or `Truncated` if short.
+pub fn read_slice_x509(mut r: std.bytes.Reader, len: u64) -> [u8] fails { X509Error } {
+    let avail = r.remaining()
+    if avail < len {
+        fail .LengthOverflow { length: len, remaining: avail }
+    }
+    let .Some(s) = r.take(len) else {
+        fail .Truncated { needed: len, available: avail }
+    }
+    s
+}
+
+/// Reads a definite-length ASN.1 DER length field with canonical encoding checks.
+pub fn read_der_length(mut r: std.bytes.Reader) -> u64 fails { X509Error } {
+    let first = read_u8_x509(mut r)?
+    if first < 0x80 {
+        return first.to_u64()
+    }
+    if first == 0x80 {
+        fail .IndefiniteLength
+    }
+    if first == 0xFF {
+        fail .NonCanonicalLength
+    }
+    let num_octets = (first & 0x7F).to_u64()
+    if num_octets > 4 {
+        fail .NonCanonicalLength
+    }
+    let avail = r.remaining()
+    if avail < num_octets {
+        fail .Truncated { needed: num_octets, available: avail }
+    }
+    let len: u64 = 0
+    for i in 0..num_octets {
+        let b = read_u8_x509(mut r)?
+        if i == 0 && b == 0 {
+            fail .NonCanonicalLength
+        }
+        len = (len << 8) | b.to_u64()
+    }
+    if num_octets == 1 && len < 128 {
+        fail .NonCanonicalLength
+    }
+    len
+}
+
+/// Reads one ASN.1 DER TLV, enforcing nesting depth and definite-length bounds.
+pub fn read_tlv(mut r: std.bytes.Reader, depth: u64) -> DerTlv fails { X509Error } {
+    if depth > MAX_ASN1_DEPTH {
+        fail .NestingTooDeep { max: MAX_ASN1_DEPTH }
+    }
+    let tag = read_u8_x509(mut r)?
+    let len = read_der_length(mut r)?
+    let value = read_slice_x509(mut r, len)?
+    DerTlv { tag, value }
+}
+
+/// Reads an ASN.1 DER TLV expecting `expected_tag`.
+pub fn read_expected_tlv(
+    mut r: std.bytes.Reader,
+    expected_tag: u8,
+    depth: u64,
+) -> [u8] fails { X509Error } {
+    let tlv = read_tlv(mut r, depth)?
+    if tlv.tag != expected_tag {
+        fail .UnexpectedTag { expected: expected_tag, actual: tlv.tag }
+    }
+    tlv.value
+}
+
+/// Reads a base-128 VLQ OID subidentifier (up to 8 octets, rejecting non-canonical leading 0x80).
+priv fn read_oid_subid(mut r: std.bytes.Reader, initial: Option<u8>) -> u64 fails { X509Error } {
+    let val: u64 = 0
+    let count: u64 = 0
+    if initial is .Some(b0) {
+        val = (b0 & 0x7F).to_u64()
+        if val == 0 {
+            fail .InvalidOid
+        }
+        count = 1
+    }
+    while true {
+        if r.is_empty() || count >= 8 {
+            fail .InvalidOid
+        }
+        let b = read_u8_x509(mut r)?
+        if count == 0 && b == 0x80 {
+            fail .InvalidOid
+        }
+        val = (val << 7) | (b & 0x7F).to_u64()
+        count += 1
+        if (b & 0x80) == 0 {
+            break
+        }
+    }
+    val
+}
+
+/// Decodes a DER OBJECT IDENTIFIER value (without tag/length) into dotted string form.
+pub fn decode_oid(bytes: [u8]) -> str fails { X509Error } {
+    if bytes.is_empty() {
+        fail .InvalidOid
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let b0 = read_u8_x509(mut r)?
+    let out = std.bytes.Bytes.new()
+    if b0 < 80 {
+        out.push_u64((b0 / 40).to_u64())
+        out.push_byte('.')
+        out.push_u64((b0 % 40).to_u64())
+    } else if b0 < 128 {
+        out.push_str("2.")
+        out.push_u64((b0 - 80).to_u64())
+    } else {
+        let val = read_oid_subid(mut r, .Some(b0))?
+        if val < 80 {
+            fail .InvalidOid
+        }
+        out.push_str("2.")
+        out.push_u64(val - 80)
+    }
+
+    while !r.is_empty() {
+        let val = read_oid_subid(mut r, .None)?
+        out.push_byte('.')
+        out.push_u64(val)
+    }
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidOid }
+}
+
+/// Validates ASN.1 DER definite-length bounds and nesting depth across all constructed TLVs.
+pub fn validate_der_bounds(data: [u8], depth: u64) fails { X509Error } {
+    if depth > MAX_ASN1_DEPTH {
+        fail .NestingTooDeep { max: MAX_ASN1_DEPTH }
+    }
+    let r = std.bytes.Reader.new(data)
+    while !r.is_empty() {
+        let tlv = read_tlv(mut r, depth)?
+        if (tlv.tag & 0x20) != 0 {
+            validate_der_bounds(tlv.value, depth + 1)?
+        }
+    }
+}
+
+priv fn parse_2_digits(bytes: [u8], pos: u64) -> i64 fails { X509Error } {
+    if pos + 2 > bytes.len() {
+        fail .InvalidTimestamp
+    }
+    let d0 = bytes[pos]
+    let d1 = bytes[pos + 1]
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' {
+        fail .InvalidTimestamp
+    }
+    ((d0 - '0').to_i64() * 10) + (d1 - '0').to_i64()
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+        return 31
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    if is_leap_year(year) { 29 } else { 28 }
+}
+
+/// Converts a UTC calendar date/time into Unix epoch seconds (Howard Hinnant's civil-from-days formula).
+priv fn civil_to_unix(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    days * 86400 + hour * 3600 + minute * 60 + second
+}
+
+/// Parses an ASN.1 `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) into `X509Timestamp`.
+pub fn parse_x509_time(tlv: DerTlv) -> X509Timestamp fails { X509Error } {
+    let b = tlv.value
+    let year: i64 = 0
+    let offset: u64 = 0
+    if tlv.tag == TAG_UTC_TIME {
+        // YYMMDDHHMMSSZ (13 bytes)
+        if b.len() != 13 || b[12] != 'Z' {
+            fail .InvalidTimestamp
+        }
+        let yy = parse_2_digits(b, 0)?
+        year = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+        offset = 2
+    } else if tlv.tag == TAG_GENERALIZED_TIME {
+        // YYYYMMDDHHMMSSZ (15 bytes)
+        if b.len() != 15 || b[14] != 'Z' {
+            fail .InvalidTimestamp
+        }
+        let hi = parse_2_digits(b, 0)?
+        let lo = parse_2_digits(b, 2)?
+        year = hi * 100 + lo
+        offset = 4
+    } else {
+        fail .UnexpectedTag { expected: TAG_UTC_TIME, actual: tlv.tag }
+    }
+
+    let month = parse_2_digits(b, offset)?
+    let day = parse_2_digits(b, offset + 2)?
+    let hour = parse_2_digits(b, offset + 4)?
+    let minute = parse_2_digits(b, offset + 6)?
+    let second = parse_2_digits(b, offset + 8)?
+
+    if month < 1 || month > 12 {
+        fail .InvalidTimestamp
+    }
+    if day < 1 || day > days_in_month(year, month) {
+        fail .InvalidTimestamp
+    }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 {
+        fail .InvalidTimestamp
+    }
+
+    X509Timestamp {
+        unix_seconds: civil_to_unix(year, month, day, hour, minute, second),
+        raw: std.text.from_utf8_lossy(b),
+    }
+}

@@ -1,14 +1,14 @@
 namespace wasmshark.tls
 
-/// QUIC protocol version constants (RFC 9000 / RFC 9369).
+/// QUIC protocol version constants (re-exported from `wasmshark.dissect.quic`).
 pub const QUIC_VERSION_NEGOTIATION: u32 = 0x00000000
-pub const QUIC_VERSION_1: u32 = 0x00000001
-pub const QUIC_VERSION_2: u32 = 0x6B3343CF
+pub const QUIC_VERSION_1: u32 = wasmshark.dissect.quic.QUIC_VERSION_1
+pub const QUIC_VERSION_2: u32 = wasmshark.dissect.quic.QUIC_VERSION_2
 
-/// QUIC frame type constants (RFC 9000 Section 12.4).
-pub const QUIC_FRAME_PADDING: u64 = 0x00
-pub const QUIC_FRAME_PING: u64 = 0x01
-pub const QUIC_FRAME_CRYPTO: u64 = 0x06
+/// QUIC frame type constants (re-exported from `wasmshark.dissect.quic`).
+pub const QUIC_FRAME_PADDING: u64 = wasmshark.dissect.quic.FRAME_PADDING
+pub const QUIC_FRAME_PING: u64 = wasmshark.dissect.quic.FRAME_PING
+pub const QUIC_FRAME_CRYPTO: u64 = wasmshark.dissect.quic.FRAME_CRYPTO
 
 /// Maximum QUIC connection ID length for QUIC v1/v2 (RFC 9000 Section 17.2).
 pub const MAX_QUIC_CID_LEN: u64 = 20
@@ -17,9 +17,9 @@ pub const MAX_QUIC_CID_LEN: u64 = 20
 pub const MAX_CRYPTO_BUFFER_SIZE: u64 = 65536
 
 /// Maximum number of CRYPTO frames decoded from a single packet payload.
-pub const MAX_CRYPTO_FRAMES: u64 = 1024
+pub const MAX_CRYPTO_FRAMES: u64 = wasmshark.dissect.quic.MAX_QUIC_FRAMES
 
-/// Structured errors returned by the QUIC header, varint, and CRYPTO dissectors.
+/// Structured errors returned by the QUIC header, varint, AEAD, and CRYPTO dissectors.
 @derive(Copy, Eq, Show, std.Json)
 pub enum QuicError {
     Truncated { needed: u64, available: u64 }
@@ -29,6 +29,11 @@ pub enum QuicError {
     UnsupportedVersion { version: u32 }
     UnsupportedFrame { frame_type: u64 }
     TooManyCryptoFrames { max: u64 }
+    TooManyAckRanges { count: u64 }
+    IntegerOverflow
+    MalformedHeader
+    MalformedFrame
+    DecryptionFailed
     CryptoBufferExceeded { offset: u64, length: u64, max: u64 }
     OverlappingCryptoOffset { offset: u64, length: u64 }
     MissingCryptoRange { expected_offset: u64 }
@@ -74,59 +79,50 @@ pub struct QuicCryptoFrame {
     pub data: Vec<u8>,
 }
 
-priv fn copy_slice_quic(slice: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    b.push_bytes(slice)
-    b.into_vec()
+/// Maps `wasmshark.dissect.quic.QuicError` into `wasmshark.tls.QuicError` without
+/// fabricating placeholder zeros for unit variants.
+pub fn map_dissect_quic_err(err: wasmshark.dissect.quic.QuicError, input: [u8]) -> QuicError {
+    match err {
+        .Truncated { needed, available } => .Truncated { needed, available },
+        .NotLongHeader => {
+            if input.is_empty() {
+                .Truncated { needed: 1, available: 0 }
+            } else {
+                .NotLongHeader { first_byte: input[0] }
+            }
+        }
+        .UnsupportedVersion { version } => .UnsupportedVersion { version },
+        .UnsupportedPacketType { packet_type } => .NotInitialPacket { packet_type },
+        .InvalidCidLength { len } => .InvalidCidLength { length: len.to_u64(), max: MAX_QUIC_CID_LEN },
+        .UnsupportedFrameType { frame_type } => .UnsupportedFrame { frame_type },
+        .TooManyFrames { max } => .TooManyCryptoFrames { max },
+        .TooManyAckRanges { count } => .TooManyAckRanges { count },
+        .IntegerOverflow => .IntegerOverflow,
+        .MalformedHeader => .MalformedHeader,
+        .MalformedFrame => .MalformedFrame,
+    }
 }
 
-priv fn read_u8_quic(mut r: std.bytes.Reader) -> u8 fails { QuicError } {
-    let avail = r.remaining()
-    let .Some(b) = r.u8() else {
-        fail .Truncated { needed: 1, available: avail }
+priv fn convert_packet_type(t: wasmshark.dissect.quic.QuicPacketType) -> QuicLongPacketType {
+    match t {
+        .Initial => .Initial,
+        .ZeroRtt => .ZeroRtt,
+        .Handshake => .Handshake,
+        .Retry => .Retry,
+        .VersionNegotiation => .VersionNegotiation,
     }
-    b
 }
 
-priv fn read_u32_quic(mut r: std.bytes.Reader) -> u32 fails { QuicError } {
-    let avail = r.remaining()
-    let .Some(v) = r.u32_be() else {
-        fail .Truncated { needed: 4, available: avail }
+/// Decodes an RFC 9000 Section 16 variable-length integer from `r` via `wasmshark.dissect.quic`.
+pub fn decode_varint(mut r: wasmshark.dissect.cursor.ByteReader) -> u64 fails { QuicError } {
+    wasmshark.dissect.quic.read_varint(mut r) catch {
+        err => fail map_dissect_quic_err(err, b"")
     }
-    v
-}
-
-priv fn read_slice_quic(mut r: std.bytes.Reader, len: u64) -> [u8] fails { QuicError } {
-    let avail = r.remaining()
-    if avail < len {
-        fail .Truncated { needed: len, available: avail }
-    }
-    let .Some(s) = r.take(len) else {
-        fail .Truncated { needed: len, available: avail }
-    }
-    s
-}
-
-/// Decodes an RFC 9000 Section 16 variable-length integer from `r` and advances the cursor.
-pub fn decode_varint(mut r: std.bytes.Reader) -> u64 fails { QuicError } {
-    let first = read_u8_quic(mut r)?
-    let prefix = first >> 6
-    let byte_len: u64 = 1 << prefix.to_u64()
-    let avail = r.remaining()
-    if avail + 1 < byte_len {
-        fail .Truncated { needed: byte_len, available: avail + 1 }
-    }
-    let val = (first & 0x3F).to_u64()
-    for _i in 1..byte_len {
-        let b = read_u8_quic(mut r)?
-        val = (val << 8) | b.to_u64()
-    }
-    val
 }
 
 /// Decodes a single RFC 9000 variable-length integer from `data`, rejecting trailing bytes.
 pub fn parse_varint(data: [u8]) -> u64 fails { QuicError } {
-    let r = std.bytes.Reader.new(data)
+    let r = wasmshark.dissect.cursor.ByteReader.new(data)
     let v = decode_varint(mut r)?
     if !r.is_empty() {
         fail .TrailingBytes { remaining: r.remaining() }
@@ -134,122 +130,65 @@ pub fn parse_varint(data: [u8]) -> u64 fails { QuicError } {
     v
 }
 
-priv fn classify_long_packet_type(first_byte: u8, version: u32) -> QuicLongPacketType {
-    if version == QUIC_VERSION_NEGOTIATION {
-        return .VersionNegotiation
-    }
-    let raw_type = (first_byte >> 4) & 0x03
-    if version == QUIC_VERSION_2 {
-        // RFC 9369 Section 3.2 rotates Long Packet types in QUIC v2
-        if raw_type == 0x01 { return .Initial }
-        if raw_type == 0x02 { return .ZeroRtt }
-        if raw_type == 0x03 { return .Handshake }
-        return .Retry
-    }
-    if raw_type == 0x00 { return .Initial }
-    if raw_type == 0x01 { return .ZeroRtt }
-    if raw_type == 0x02 { return .Handshake }
-    .Retry
-}
-
-/// Reads a QUIC Long Header from `r` and advances the cursor past `scid`.
-pub fn read_long_header(mut r: std.bytes.Reader) -> QuicLongHeader fails { QuicError } {
-    let first_byte = read_u8_quic(mut r)?
-    if (first_byte & 0x80) == 0 {
-        fail .NotLongHeader { first_byte }
-    }
-    let version = read_u32_quic(mut r)?
-    let dcid_len = read_u8_quic(mut r)?.to_u64()
-    if version != QUIC_VERSION_NEGOTIATION && dcid_len > MAX_QUIC_CID_LEN {
-        fail .InvalidCidLength { length: dcid_len, max: MAX_QUIC_CID_LEN }
-    }
-    let dcid = copy_slice_quic(read_slice_quic(mut r, dcid_len)?)
-    let scid_len = read_u8_quic(mut r)?.to_u64()
-    if version != QUIC_VERSION_NEGOTIATION && scid_len > MAX_QUIC_CID_LEN {
-        fail .InvalidCidLength { length: scid_len, max: MAX_QUIC_CID_LEN }
-    }
-    let scid = copy_slice_quic(read_slice_quic(mut r, scid_len)?)
-    let packet_type = classify_long_packet_type(first_byte, version)
-    QuicLongHeader {
-        first_byte,
-        packet_type,
-        version,
-        dcid,
-        scid,
-    }
-}
-
-/// Parses a QUIC Long Header from `data` (ignoring trailing payload bytes).
+/// Parses a QUIC Long Header from `data` via `wasmshark.dissect.quic`.
 pub fn parse_long_header(data: [u8]) -> QuicLongHeader fails { QuicError } {
-    let r = std.bytes.Reader.new(data)
-    read_long_header(mut r)?
+    let raw = wasmshark.dissect.quic.parse_quic_long_header(data) catch {
+        err => fail map_dissect_quic_err(err, data)
+    }
+    QuicLongHeader {
+        first_byte: raw.first_byte,
+        packet_type: convert_packet_type(raw.packet_type),
+        version: raw.version,
+        dcid: raw.dcid.to_vec(),
+        scid: raw.scid.to_vec(),
+    }
 }
 
-/// Parses an unprotected QUIC Initial packet (RFC 9000 Section 17.2.2).
+/// Parses an unprotected QUIC Initial packet (RFC 9000 Section 17.2.2) via `wasmshark.dissect.quic`.
 pub fn parse_initial_packet(data: [u8]) -> QuicInitialPacket fails { QuicError } {
-    let r = std.bytes.Reader.new(data)
-    let header = read_long_header(mut r)?
-    if header.version != QUIC_VERSION_1 && header.version != QUIC_VERSION_2 {
-        fail .UnsupportedVersion { version: header.version }
+    let raw = wasmshark.dissect.quic.parse_quic_long_header(data) catch {
+        err => fail map_dissect_quic_err(err, data)
     }
-    let is_initial = match header.packet_type {
-        .Initial => true,
-        _ => false,
+    if raw.packet_type != .Initial {
+        fail .NotInitialPacket { packet_type: (raw.first_byte >> 4) & 0x03 }
     }
-    if !is_initial {
-        fail .NotInitialPacket { packet_type: (header.first_byte >> 4) & 0x03 }
-    }
-
-    let token_len = decode_varint(mut r)?
-    let token = copy_slice_quic(read_slice_quic(mut r, token_len)?)
-    let length = decode_varint(mut r)?
-    let remainder = read_slice_quic(mut r, length)?
-
-    let pn_len = ((header.first_byte & 0x03) + 1).to_u64()
-    let rr = std.bytes.Reader.new(remainder)
-    if rr.remaining() < pn_len {
-        fail .Truncated { needed: pn_len, available: rr.remaining() }
+    let pn_len = ((raw.first_byte & 0x03) + 1).to_u64()
+    if raw.payload.len() < pn_len {
+        fail .Truncated { needed: pn_len, available: raw.payload.len() }
     }
     let packet_number: u64 = 0
-    for _i in 0..pn_len {
-        let b = read_u8_quic(mut rr)?
-        packet_number = (packet_number << 8) | b.to_u64()
+    for i in 0..pn_len {
+        packet_number = (packet_number << 8) | raw.payload[i].to_u64()
     }
-    let payload_slice = read_slice_quic(mut rr, rr.remaining())?
-
+    let payload_slice = raw.payload[pn_len..raw.payload.len()]
     QuicInitialPacket {
-        header,
-        token,
-        length,
+        header: QuicLongHeader {
+            first_byte: raw.first_byte,
+            packet_type: .Initial,
+            version: raw.version,
+            dcid: raw.dcid.to_vec(),
+            scid: raw.scid.to_vec(),
+        },
+        token: raw.token.to_vec(),
+        length: raw.payload_len,
         packet_number_len: pn_len.to_u8(),
         packet_number,
-        payload: copy_slice_quic(payload_slice),
+        payload: payload_slice.to_vec(),
     }
 }
 
-/// Extracts QUIC `CRYPTO` (`0x06`) frames from an unprotected Initial packet payload.
+/// Extracts QUIC `CRYPTO` (`0x06`) frames from an unprotected Initial packet payload
+/// via `wasmshark.dissect.quic`.
 pub fn parse_crypto_frames(payload: [u8]) -> Vec<QuicCryptoFrame> fails { QuicError } {
-    let r = std.bytes.Reader.new(payload)
-    let frames: Vec<QuicCryptoFrame> = []
-    while !r.is_empty() {
-        let frame_type = decode_varint(mut r)?
-        if frame_type == QUIC_FRAME_PADDING || frame_type == QUIC_FRAME_PING {
-            continue
-        }
-        if frame_type == QUIC_FRAME_CRYPTO {
-            if frames.len() >= MAX_CRYPTO_FRAMES {
-                fail .TooManyCryptoFrames { max: MAX_CRYPTO_FRAMES }
-            }
-            let offset = decode_varint(mut r)?
-            let len = decode_varint(mut r)?
-            let data_slice = read_slice_quic(mut r, len)?
-            frames.push(QuicCryptoFrame {
-                offset,
-                data: copy_slice_quic(data_slice),
-            })
-        } else {
-            fail .UnsupportedFrame { frame_type }
-        }
+    let raw_frames = wasmshark.dissect.quic.parse_crypto_frames(payload) catch {
+        err => fail map_dissect_quic_err(err, payload)
+    }
+    let frames: Vec<QuicCryptoFrame> = Vec.with_capacity(raw_frames.len())
+    for i in 0..raw_frames.len() {
+        frames.push(QuicCryptoFrame {
+            offset: raw_frames[i].offset,
+            data: raw_frames[i].data.to_vec(),
+        })
     }
     frames
 }
@@ -350,7 +289,7 @@ pub fn parse_quic_crypto_handshakes(frames: [QuicCryptoFrame]) -> Vec<TlsHandsha
     for i in 0..frames.len() {
         reasm.push_frame(QuicCryptoFrame {
             offset: frames[i].offset,
-            data: copy_slice_quic(frames[i].data),
+            data: frames[i].data.clone(),
         })?
     }
     reasm.dispatch_handshakes()?

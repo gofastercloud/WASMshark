@@ -1,8 +1,4 @@
-//bsq:allow-large-file — combines ASN.1 DER parser, X.509 metadata extraction, and TLS Certificate message parser within Owned File
 namespace wasmshark.tls
-
-/// Maximum ASN.1 DER container nesting depth to prevent stack overflow / OOM.
-pub const MAX_ASN1_DEPTH: u64 = 32
 
 /// Maximum number of certificates in a TLS Certificate chain.
 pub const MAX_CERT_CHAIN_LEN: u64 = 32
@@ -10,43 +6,8 @@ pub const MAX_CERT_CHAIN_LEN: u64 = 32
 /// Maximum number of SAN entries extracted from a single certificate.
 pub const MAX_SAN_ENTRIES: u64 = 128
 
-/// ASN.1 DER universal and context-specific tags used in X.509 certificates.
-const TAG_BOOLEAN: u8 = 0x01
-const TAG_INTEGER: u8 = 0x02
-const TAG_BIT_STRING: u8 = 0x03
-const TAG_OCTET_STRING: u8 = 0x04
-const TAG_OBJECT_IDENTIFIER: u8 = 0x06
-const TAG_UTF8_STRING: u8 = 0x0C
-const TAG_PRINTABLE_STRING: u8 = 0x13
-const TAG_TELETEX_STRING: u8 = 0x14
-const TAG_IA5_STRING: u8 = 0x16
-const TAG_UTC_TIME: u8 = 0x17
-const TAG_GENERALIZED_TIME: u8 = 0x18
-const TAG_BMP_STRING: u8 = 0x1E
-const TAG_SEQUENCE: u8 = 0x30
-const TAG_SET: u8 = 0x31
-const TAG_EXPLICIT_VERSION: u8 = 0xA0
-const TAG_EXPLICIT_EXTENSIONS: u8 = 0xA3
-const TAG_SAN_DNS: u8 = 0x82
-const TAG_SAN_IP: u8 = 0x87
-
-/// Structured errors returned by the X.509 DER and TLS Certificate parsers.
-@derive(Copy, Eq, Show, std.Json)
-pub enum X509Error {
-    Truncated { needed: u64, available: u64 }
-    UnexpectedTag { expected: u8, actual: u8 }
-    IndefiniteLength
-    NonCanonicalLength
-    LengthOverflow { length: u64, remaining: u64 }
-    NestingTooDeep { max: u64 }
-    TrailingBytes { remaining: u64 }
-    InvalidOid
-    InvalidTimestamp
-    InvalidIpLength { length: u64 }
-    TooManyCertificates { max: u64 }
-    TooManySanEntries { max: u64 }
-    NotCertificateHandshake { msg_type: u8 }
-}
+/// Maximum number of RDN attributes extracted from a single Distinguished Name.
+pub const MAX_RDN_ATTRS: u64 = 64
 
 /// Subject Alternative Name (SAN) entry.
 @derive(Eq, Show, std.Json)
@@ -93,19 +54,9 @@ pub enum SignatureAlgorithm {
 /// Returns `true` when the signature algorithm is a post-quantum algorithm.
 pub fn SignatureAlgorithm.is_pqc(alg: SignatureAlgorithm) -> bool {
     match alg {
-        .MlDsa44 => true,
-        .MlDsa65 => true,
-        .MlDsa87 => true,
-        .SlhDsa => true,
+        .MlDsa44 | .MlDsa65 | .MlDsa87 | .SlhDsa => true,
         _ => false,
     }
-}
-
-/// Parsed X.509 timestamp (`UTCTime` or `GeneralizedTime`) as Unix epoch seconds.
-@derive(Eq, Show, std.Json)
-pub struct X509Timestamp {
-    pub unix_seconds: i64,
-    pub raw: str,
 }
 
 /// Extracted metadata from an ASN.1 DER X.509 certificate.
@@ -139,146 +90,6 @@ pub fn X509Certificate.is_expired_at(cert: X509Certificate, now_unix_seconds: i6
 pub fn X509Certificate.is_valid_at(cert: X509Certificate, now_unix_seconds: i64) -> bool {
     now_unix_seconds >= cert.not_before.unix_seconds &&
         now_unix_seconds <= cert.not_after.unix_seconds
-}
-
-/// A single ASN.1 DER TLV (tag, value slice).
-@derive(Copy)
-priv struct DerTlv {
-    tag: u8,
-    value: [u8],
-}
-
-priv fn read_u8_x509(mut r: std.bytes.Reader) -> u8 fails { X509Error } {
-    let avail = r.remaining()
-    let .Some(b) = r.u8() else {
-        fail .Truncated { needed: 1, available: avail }
-    }
-    b
-}
-
-priv fn read_slice_x509(mut r: std.bytes.Reader, len: u64) -> [u8] fails { X509Error } {
-    let avail = r.remaining()
-    if avail < len {
-        fail .LengthOverflow { length: len, remaining: avail }
-    }
-    let .Some(s) = r.take(len) else {
-        fail .Truncated { needed: len, available: avail }
-    }
-    s
-}
-
-/// Reads a definite-length ASN.1 DER length field with canonical encoding checks.
-priv fn read_der_length(mut r: std.bytes.Reader) -> u64 fails { X509Error } {
-    let first = read_u8_x509(mut r)?
-    if first < 0x80 {
-        return first.to_u64()
-    }
-    if first == 0x80 {
-        fail .IndefiniteLength
-    }
-    if first == 0xFF {
-        fail .NonCanonicalLength
-    }
-    let num_octets = (first & 0x7F).to_u64()
-    if num_octets > 4 {
-        fail .NonCanonicalLength
-    }
-    let avail = r.remaining()
-    if avail < num_octets {
-        fail .Truncated { needed: num_octets, available: avail }
-    }
-    let len: u64 = 0
-    for i in 0..num_octets {
-        let b = read_u8_x509(mut r)?
-        if i == 0 && b == 0 {
-            fail .NonCanonicalLength
-        }
-        len = (len << 8) | b.to_u64()
-    }
-    if num_octets == 1 && len < 128 {
-        fail .NonCanonicalLength
-    }
-    len
-}
-
-/// Reads one ASN.1 DER TLV, enforcing nesting depth and definite-length bounds.
-priv fn read_tlv(mut r: std.bytes.Reader, depth: u64) -> DerTlv fails { X509Error } {
-    if depth > MAX_ASN1_DEPTH {
-        fail .NestingTooDeep { max: MAX_ASN1_DEPTH }
-    }
-    let tag = read_u8_x509(mut r)?
-    let len = read_der_length(mut r)?
-    let value = read_slice_x509(mut r, len)?
-    DerTlv { tag, value }
-}
-
-/// Reads an ASN.1 DER TLV expecting `expected_tag`.
-priv fn read_expected_tlv(mut r: std.bytes.Reader, expected_tag: u8, depth: u64) -> [u8] fails { X509Error } {
-    let tlv = read_tlv(mut r, depth)?
-    if tlv.tag != expected_tag {
-        fail .UnexpectedTag { expected: expected_tag, actual: tlv.tag }
-    }
-    tlv.value
-}
-
-/// Reads a base-128 VLQ OID subidentifier (up to 8 octets, rejecting non-canonical leading 0x80).
-priv fn read_oid_subid(mut r: std.bytes.Reader, initial: Option<u8>) -> u64 fails { X509Error } {
-    let val: u64 = 0
-    let count: u64 = 0
-    if initial is .Some(b0) {
-        val = (b0 & 0x7F).to_u64()
-        if val == 0 {
-            fail .InvalidOid
-        }
-        count = 1
-    }
-    while true {
-        if r.is_empty() || count >= 8 {
-            fail .InvalidOid
-        }
-        let b = read_u8_x509(mut r)?
-        if count == 0 && b == 0x80 {
-            fail .InvalidOid
-        }
-        val = (val << 7) | (b & 0x7F).to_u64()
-        count += 1
-        if (b & 0x80) == 0 {
-            break
-        }
-    }
-    val
-}
-
-/// Decodes a DER OBJECT IDENTIFIER value (without tag/length) into dotted string form.
-pub fn decode_oid(bytes: [u8]) -> str fails { X509Error } {
-    if bytes.is_empty() {
-        fail .InvalidOid
-    }
-    let r = std.bytes.Reader.new(bytes)
-    let b0 = read_u8_x509(mut r)?
-    let out = std.bytes.Bytes.new()
-    if b0 < 80 {
-        out.push_u64((b0 / 40).to_u64())
-        out.push_byte('.')
-        out.push_u64((b0 % 40).to_u64())
-    } else if b0 < 128 {
-        out.push_str("2.")
-        out.push_u64((b0 - 80).to_u64())
-    } else {
-        let val = read_oid_subid(mut r, .Some(b0))?
-        if val < 80 {
-            fail .InvalidOid
-        }
-        out.push_str("2.")
-        out.push_u64(val - 80)
-    }
-
-    while !r.is_empty() {
-        let val = read_oid_subid(mut r, .None)?
-        out.push_byte('.')
-        out.push_u64(val)
-    }
-    out.to_str() catch { std.Malformed { .. } => fail .InvalidOid }
 }
 
 priv fn oid_to_attr_name(oid: str) -> str {
@@ -339,7 +150,31 @@ priv fn classify_signature_oid(oid: str) -> SignatureAlgorithm {
     }
 }
 
-/// Parses an ASN.1 `Name` SEQUENCE into a comma-separated Distinguished Name string.
+priv fn decode_dn_value(val_tlv: DerTlv) -> str {
+    if val_tlv.tag == TAG_BMP_STRING {
+        // Best-effort ASCII extraction from UTF-16BE BMPString
+        let sb = std.bytes.Bytes.new()
+        let idx: u64 = 0
+        while idx + 1 < val_tlv.value.len() {
+            if val_tlv.value[idx] == 0 {
+                sb.push_byte(val_tlv.value[idx + 1])
+            }
+            idx += 2
+        }
+        return std.text.from_utf8_lossy(sb)
+    }
+    std.text.from_utf8_lossy(val_tlv.value)
+}
+
+priv fn validate_remaining_bounds(mut r: std.bytes.Reader, depth: u64) fails { X509Error } {
+    if !r.is_empty() {
+        let rest = read_slice_x509(mut r, r.remaining())?
+        validate_der_bounds(rest, depth)?
+    }
+}
+
+/// Parses an ASN.1 `Name` SEQUENCE into a comma-separated Distinguished Name string,
+/// enforcing `MAX_RDN_ATTRS` to bound allocation and CPU cost.
 priv fn parse_name(name_bytes: [u8], depth: u64) -> str fails { X509Error } {
     if depth > MAX_ASN1_DEPTH {
         fail .NestingTooDeep { max: MAX_ASN1_DEPTH }
@@ -347,129 +182,34 @@ priv fn parse_name(name_bytes: [u8], depth: u64) -> str fails { X509Error } {
     let r = std.bytes.Reader.new(name_bytes)
     let out = std.bytes.Bytes.new()
     let first = true
+    let attr_count: u64 = 0
     while !r.is_empty() {
         let rdn_bytes = read_expected_tlv(mut r, TAG_SET, depth + 1)?
         let rr = std.bytes.Reader.new(rdn_bytes)
         while !rr.is_empty() {
+            if attr_count >= MAX_RDN_ATTRS {
+                fail .TooManyRdnAttrs { max: MAX_RDN_ATTRS }
+            }
+            attr_count += 1
             let atv_bytes = read_expected_tlv(mut rr, TAG_SEQUENCE, depth + 2)?
             let ar = std.bytes.Reader.new(atv_bytes)
             let oid_bytes = read_expected_tlv(mut ar, TAG_OBJECT_IDENTIFIER, depth + 3)?
             let oid = decode_oid(oid_bytes)?
             let val_tlv = read_tlv(mut ar, depth + 3)?
-            let val_str = match val_tlv.tag {
-                TAG_UTF8_STRING | TAG_PRINTABLE_STRING | TAG_IA5_STRING | TAG_TELETEX_STRING => {
-                    std.text.from_utf8_lossy(val_tlv.value)
-                }
-                TAG_BMP_STRING => {
-                    // Best-effort ASCII extraction from UTF-16BE BMPString
-                    let sb = std.bytes.Bytes.new()
-                    let idx: u64 = 0
-                    while idx + 1 < val_tlv.value.len() {
-                        if val_tlv.value[idx] == 0 {
-                            sb.push_byte(val_tlv.value[idx + 1])
-                        }
-                        idx += 2
-                    }
-                    std.text.from_utf8_lossy(sb)
-                }
-                _ => std.text.from_utf8_lossy(val_tlv.value),
+            if (val_tlv.tag & 0x20) != 0 {
+                validate_der_bounds(val_tlv.value, depth + 4)?
             }
+            validate_remaining_bounds(mut ar, depth + 3)?
             if !first {
                 out.push_str(", ")
             }
             first = false
             out.push_str(oid_to_attr_name(oid))
             out.push_byte('=')
-            out.push_str(val_str)
+            out.push_str(decode_dn_value(val_tlv))
         }
     }
     std.text.from_utf8_lossy(out)
-}
-
-priv fn parse_2_digits(bytes: [u8], pos: u64) -> i64 fails { X509Error } {
-    if pos + 2 > bytes.len() {
-        fail .InvalidTimestamp
-    }
-    let d0 = bytes[pos]
-    let d1 = bytes[pos + 1]
-    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' {
-        fail .InvalidTimestamp
-    }
-    ((d0 - '0').to_i64() * 10) + (d1 - '0').to_i64()
-}
-
-priv fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
-priv fn days_in_month(year: i64, month: i64) -> i64 {
-    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
-        return 31
-    }
-    if month == 4 || month == 6 || month == 9 || month == 11 {
-        return 30
-    }
-    if is_leap_year(year) { 29 } else { 28 }
-}
-
-/// Converts a UTC calendar date/time into Unix epoch seconds (Howard Hinnant's civil-from-days formula).
-priv fn civil_to_unix(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year }
-    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
-    let yoe = y - era * 400
-    let m_adj = if month > 2 { month - 3 } else { month + 9 }
-    let doy = (153 * m_adj + 2) / 5 + day - 1
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-    let days = era * 146097 + doe - 719468
-    days * 86400 + hour * 3600 + minute * 60 + second
-}
-
-/// Parses an ASN.1 `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) into `X509Timestamp`.
-priv fn parse_x509_time(tlv: DerTlv) -> X509Timestamp fails { X509Error } {
-    let b = tlv.value
-    let year: i64 = 0
-    let offset: u64 = 0
-    if tlv.tag == TAG_UTC_TIME {
-        // YYMMDDHHMMSSZ (13 bytes)
-        if b.len() != 13 || b[12] != 'Z' {
-            fail .InvalidTimestamp
-        }
-        let yy = parse_2_digits(b, 0)?
-        year = if yy >= 50 { 1900 + yy } else { 2000 + yy }
-        offset = 2
-    } else if tlv.tag == TAG_GENERALIZED_TIME {
-        // YYYYMMDDHHMMSSZ (15 bytes)
-        if b.len() != 15 || b[14] != 'Z' {
-            fail .InvalidTimestamp
-        }
-        let hi = parse_2_digits(b, 0)?
-        let lo = parse_2_digits(b, 2)?
-        year = hi * 100 + lo
-        offset = 4
-    } else {
-        fail .UnexpectedTag { expected: TAG_UTC_TIME, actual: tlv.tag }
-    }
-
-    let month = parse_2_digits(b, offset)?
-    let day = parse_2_digits(b, offset + 2)?
-    let hour = parse_2_digits(b, offset + 4)?
-    let minute = parse_2_digits(b, offset + 6)?
-    let second = parse_2_digits(b, offset + 8)?
-
-    if month < 1 || month > 12 {
-        fail .InvalidTimestamp
-    }
-    let max_day = days_in_month(year, month)
-    if day < 1 || day > max_day {
-        fail .InvalidTimestamp
-    }
-    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 {
-        fail .InvalidTimestamp
-    }
-
-    let unix_seconds = civil_to_unix(year, month, day, hour, minute, second)
-    let raw = std.text.from_utf8_lossy(b)
-    X509Timestamp { unix_seconds, raw }
 }
 
 priv fn format_ip_bytes(bytes: [u8]) -> str fails { X509Error } {
@@ -489,9 +229,7 @@ priv fn format_ip_bytes(bytes: [u8]) -> str fails { X509Error } {
             if i > 0 {
                 out.push_byte(':')
             }
-            let hi = bytes[i * 2].to_u64()
-            let lo = bytes[i * 2 + 1].to_u64()
-            let group = (hi << 8) | lo
+            let group = (bytes[i * 2].to_u64() << 8) | bytes[i * 2 + 1].to_u64()
             out.push_hex(group, 4, .Lower)
         }
         return std.text.from_utf8_lossy(out)
@@ -516,8 +254,11 @@ priv fn parse_san_extension(ext_value: [u8], depth: u64, mut out: Vec<SanEntry>)
                 fail .TooManySanEntries { max: MAX_SAN_ENTRIES }
             }
             out.push(.Ip(format_ip_bytes(gn.value)?))
+        } else if (gn.tag & 0x20) != 0 {
+            validate_der_bounds(gn.value, depth + 3)?
         }
     }
+    validate_remaining_bounds(mut er, depth + 1)?
 }
 
 /// Parses `[3] EXPLICIT Extensions` inside `TBSCertificate`, extracting SAN entries.
@@ -539,10 +280,12 @@ priv fn parse_tbs_extensions(ext_wrapper: [u8], depth: u64) -> Vec<SanEntry> fai
         } else {
             fail .UnexpectedTag { expected: TAG_OCTET_STRING, actual: next_tlv.tag }
         }
+        validate_remaining_bounds(mut er, depth + 3)?
         if oid == "2.5.29.17" {
             parse_san_extension(ext_value, depth + 3, mut san)?
         }
     }
+    validate_remaining_bounds(mut wr, depth + 1)?
     san
 }
 
@@ -550,6 +293,7 @@ priv fn parse_tbs_extensions(ext_wrapper: [u8], depth: u64) -> Vec<SanEntry> fai
 priv fn parse_algorithm_identifier(alg_bytes: [u8], depth: u64) -> str fails { X509Error } {
     let ar = std.bytes.Reader.new(alg_bytes)
     let oid_bytes = read_expected_tlv(mut ar, TAG_OBJECT_IDENTIFIER, depth + 1)?
+    validate_remaining_bounds(mut ar, depth + 1)?
     decode_oid(oid_bytes)?
 }
 
@@ -569,6 +313,7 @@ priv fn parse_tbs_certificate(tbs_bytes: [u8]) -> TbsCertData fails { X509Error 
     let serial_tlv = if first_tlv.tag == TAG_EXPLICIT_VERSION {
         let vr = std.bytes.Reader.new(first_tlv.value)
         let _ver = read_expected_tlv(mut vr, TAG_INTEGER, 3)?
+        validate_remaining_bounds(mut vr, 3)?
         read_tlv(mut tr, 2)?
     } else {
         first_tlv
@@ -577,39 +322,33 @@ priv fn parse_tbs_certificate(tbs_bytes: [u8]) -> TbsCertData fails { X509Error 
         fail .UnexpectedTag { expected: TAG_INTEGER, actual: serial_tlv.tag }
     }
 
-    // TBS signature AlgorithmIdentifier
-    let _tbs_sig = read_expected_tlv(mut tr, TAG_SEQUENCE, 2)?
+    let tbs_sig = read_expected_tlv(mut tr, TAG_SEQUENCE, 2)?
+    validate_der_bounds(tbs_sig, 3)?
+    let issuer = parse_name(read_expected_tlv(mut tr, TAG_SEQUENCE, 2)?, 2)?
 
-    // Issuer Name
-    let issuer_bytes = read_expected_tlv(mut tr, TAG_SEQUENCE, 2)?
-    let issuer = parse_name(issuer_bytes, 2)?
-
-    // Validity
     let validity_bytes = read_expected_tlv(mut tr, TAG_SEQUENCE, 2)?
     let vr = std.bytes.Reader.new(validity_bytes)
-    let nb_tlv = read_tlv(mut vr, 3)?
-    let not_before = parse_x509_time(nb_tlv)?
-    let na_tlv = read_tlv(mut vr, 3)?
-    let not_after = parse_x509_time(na_tlv)?
+    let not_before = parse_x509_time(read_tlv(mut vr, 3)?)?
+    let not_after = parse_x509_time(read_tlv(mut vr, 3)?)?
+    validate_remaining_bounds(mut vr, 3)?
 
-    // Subject Name
-    let subject_bytes = read_expected_tlv(mut tr, TAG_SEQUENCE, 2)?
-    let subject = parse_name(subject_bytes, 2)?
+    let subject = parse_name(read_expected_tlv(mut tr, TAG_SEQUENCE, 2)?, 2)?
 
-    // SubjectPublicKeyInfo
     let spki_bytes = read_expected_tlv(mut tr, TAG_SEQUENCE, 2)?
     let sr = std.bytes.Reader.new(spki_bytes)
     let spki_alg_bytes = read_expected_tlv(mut sr, TAG_SEQUENCE, 3)?
     let public_key_oid = parse_algorithm_identifier(spki_alg_bytes, 3)?
     let public_key_type = classify_public_key_oid(public_key_oid)
     let _spki_bits = read_expected_tlv(mut sr, TAG_BIT_STRING, 3)?
+    validate_remaining_bounds(mut sr, 3)?
 
-    // Optional issuerUniqueID [1], subjectUniqueID [2], extensions [3]
     let san: Vec<SanEntry> = []
     while !tr.is_empty() {
         let opt = read_tlv(mut tr, 2)?
         if opt.tag == TAG_EXPLICIT_EXTENSIONS {
             san = parse_tbs_extensions(opt.value, 2)?
+        } else if (opt.tag & 0x20) != 0 {
+            validate_der_bounds(opt.value, 3)?
         }
     }
 
@@ -624,23 +363,8 @@ priv fn parse_tbs_certificate(tbs_bytes: [u8]) -> TbsCertData fails { X509Error 
     }
 }
 
-/// Validates ASN.1 DER definite-length bounds and nesting depth across all constructed TLVs.
-pub fn validate_der_bounds(data: [u8], depth: u64) fails { X509Error } {
-    if depth > MAX_ASN1_DEPTH {
-        fail .NestingTooDeep { max: MAX_ASN1_DEPTH }
-    }
-    let r = std.bytes.Reader.new(data)
-    while !r.is_empty() {
-        let tlv = read_tlv(mut r, depth)?
-        if (tlv.tag & 0x20) != 0 {
-            validate_der_bounds(tlv.value, depth + 1)?
-        }
-    }
-}
-
-/// Decodes an ASN.1 DER-encoded X.509 `Certificate`.
+/// Decodes an ASN.1 DER-encoded X.509 `Certificate` in a single pass.
 pub fn parse_x509_der(data: [u8]) -> X509Certificate fails { X509Error } {
-    validate_der_bounds(data, 0)?
     let r = std.bytes.Reader.new(data)
     let cert_seq = read_expected_tlv(mut r, TAG_SEQUENCE, 0)?
     let cr = std.bytes.Reader.new(cert_seq)
@@ -651,6 +375,9 @@ pub fn parse_x509_der(data: [u8]) -> X509Certificate fails { X509Error } {
     let sig_alg = classify_signature_oid(sig_alg_oid)
     let _sig_val = read_expected_tlv(mut cr, TAG_BIT_STRING, 1)?
 
+    if !cr.is_empty() {
+        fail .TrailingBytes { remaining: cr.remaining() }
+    }
     if !r.is_empty() {
         fail .TrailingBytes { remaining: r.remaining() }
     }
@@ -693,10 +420,7 @@ pub fn parse_certificate_body(body: [u8], is_tls13: bool) -> TlsCertificateMessa
     let request_context: Vec<u8> = []
     if is_tls13 {
         let ctx_len = read_u8_x509(mut r)?
-        let ctx_slice = read_slice_x509(mut r, ctx_len.to_u64())?
-        let b = std.bytes.Bytes.new()
-        b.push_bytes(ctx_slice)
-        request_context = b.into_vec()
+        request_context = read_slice_x509(mut r, ctx_len.to_u64())?.to_vec()
     }
 
     let list_len = read_u24_x509(mut r)?.to_u64()
@@ -714,7 +438,6 @@ pub fn parse_certificate_body(body: [u8], is_tls13: bool) -> TlsCertificateMessa
         certificates.push(move cert)
 
         if is_tls13 {
-            // Skip per-certificate extensions (2-byte length + extension bytes)
             let ext_len = read_u16_x509(mut lr)?.to_u64()
             let _ = read_slice_x509(mut lr, ext_len)?
         }
