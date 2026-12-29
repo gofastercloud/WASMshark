@@ -1,0 +1,184 @@
+/// WCAG AAA contrast, swatch parity, accessibility toggle, and headless scene tests
+/// for WASMShark's BorderSquirrel Design System integration (zero wall-clock sleeps).
+namespace wasmshark.ui
+
+@derive(Copy, Eq)
+priv enum TestMsg {
+    Primary
+    Secondary
+    ToggleMotion
+    ToggleContrast
+}
+
+@derive(Copy)
+priv struct CockpitModel {
+    target: BsqTarget = .WasmShark
+    prefs: CockpitPrefs = CockpitPrefs {}
+    primary_clicks: u64 = 0
+    secondary_clicks: u64 = 0
+}
+
+priv fn make_sample_spark() -> hero.ChartData {
+    let cats: Vec<str> = ["t0", "t1", "t2", "t3"]
+    let vals: Vec<f64> = [2.4, 3.8, 3.1, 4.2]
+    let series: Vec<hero.ChartSeries> = [hero.ChartSeries { label: "ms", values: move vals }]
+    hero.ChartData.new(move cats, move series, .Decimal)
+}
+
+impl ui.App<TestMsg> for CockpitModel {
+    fn draw(s: CockpitModel, mut v: ui.View<TestMsg>) {
+        let t = cockpit_theme(s.target, s.prefs)
+        cockpit_shell(mut v, "shell", s.target, s.prefs, t) { mut v =>
+            cockpit_header(mut v, "hdr", s.target, "WASMShark Cockpit", "Pure-Blood 0.0.25", "Live", .Success, t)
+            cockpit_a11y_toggles(mut v, "a11y", s.prefs, t, .ToggleMotion, .ToggleContrast)
+            cockpit_target_chips(mut v, "targets", s.target, t)
+            let spark = make_sample_spark()
+            let spec = MetricSpec { kicker: "FRAME P95", value: "4.2 ms", note: "Nominal", color: .Success }
+            cockpit_spark_card(mut v, "latency", spec, spark, t, s.prefs.reduced_motion)
+            cockpit_status_banner(mut v, "banner", "Telemetry nominal", "All streams locked to Obsidian Noir.", .Success, t)
+            cockpit_progress_ring(mut v, "budget", "Budget", 0.72, .Accent, t)
+            cockpit_action_bar(mut v, "actions", "Inspect", "Export", t, .Primary, .Secondary)
+        }
+    }
+
+    fn on(mut s: CockpitModel, msg: TestMsg, mut _cmds: ui.Cmds<TestMsg>) {
+        match msg {
+            .Primary => s.primary_clicks += 1
+            .Secondary => s.secondary_clicks += 1
+            .ToggleMotion => s.prefs.reduced_motion = !s.prefs.reduced_motion
+            .ToggleContrast => s.prefs.high_contrast = !s.prefs.high_contrast
+        }
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 { return .Some((b - 48).to_u32()) }
+    if b >= 65 && b <= 70 { return .Some((b - 55).to_u32()) }
+    if b >= 97 && b <= 102 { return .Some((b - 87).to_u32()) }
+    .None
+}
+
+priv fn parse_hex_color(hex: str) -> Option<hero.core.RgbaColor> {
+    if hex.len() != 7 || hex.byte(0) != 35 { return .None }
+    let r = (hex_nibble(hex.byte(1))? * 16 + hex_nibble(hex.byte(2))?) << 24
+    let g = (hex_nibble(hex.byte(3))? * 16 + hex_nibble(hex.byte(4))?) << 16
+    let b = (hex_nibble(hex.byte(5))? * 16 + hex_nibble(hex.byte(6))?) << 8
+    .Some(hero.core.rgba32(r | g | b | 0xFFu32))
+}
+
+priv fn channel_close(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn color_close(a: hero.core.RgbaColor, b: hero.core.RgbaColor, tol: f32) -> bool {
+    channel_close(a.r, b.r, tol)
+        && channel_close(a.g, b.g, tol)
+        && channel_close(a.b, b.b, tol)
+        && channel_close(a.a, b.a, tol)
+}
+
+test "canonical contrast invariants pass for all targets" {
+    let targets: [BsqTarget; 4] = [.Playground, .JugularWebUi, .WasmShark, .Pacemaker]
+    for target in targets {
+        let t = bsq_theme(target)
+        assert(t.is_dark())
+        assert(t.preset == .BloodRed)
+        assert(bsq_contrast_ok(t))
+        assert(hero.core.contrast(text_primary(), obsidian_void()) >= 7.0)
+        assert(hero.core.contrast(text_primary(), obsidian_surface()) >= 7.0)
+        assert(hero.core.contrast(crimson_text(), obsidian_surface()) >= 7.0)
+        assert(hero.core.contrast(cyan_core(), obsidian_surface()) >= 7.0)
+        assert(hero.core.contrast(telemetry_pacing(), obsidian_surface()) >= 7.0)
+    }
+}
+
+test "high contrast mode meets strict WCAG AAA across all UI roles" {
+    let hc_prefs = CockpitPrefs { high_contrast: true }
+    let t = cockpit_theme(.WasmShark, hc_prefs)
+    assert(t.is_dark())
+    assert(t.vibrant)
+    assert(high_contrast_ok(t))
+    assert(hero.core.contrast(hc_crimson_text(), hc_surface()) >= 7.0)
+    assert(hero.core.contrast(hc_crimson_text(), hc_void()) >= 7.0)
+    let gp = gpu_palette(hc_prefs)
+    assert(hero.core.contrast(gp.selection, gp.clear_bg) >= 7.0)
+    assert(hero.core.contrast(gp.anomaly, gp.clear_bg) >= 7.0)
+    assert(hero.core.contrast(gp.pqc_flow, gp.clear_bg) >= 7.0)
+    assert(hero.core.contrast(gp.grid_line, gp.clear_bg) >= 7.0)
+}
+
+test "oklch swatch palette matches canonical hex references" {
+    let swatches = palette_swatches()
+    assert(swatches.len() == 21)
+    for sw in swatches {
+        assert(sw.css_var.starts_with("--bsq-"))
+        let .Some(expected) = parse_hex_color(sw.hex_value) else {
+            assert(false)
+            continue
+        }
+        assert(color_close(sw.color, expected, 0.03))
+    }
+}
+
+test "target secondary accents and ids match contract" {
+    assert(BsqTarget.Playground.id() == "bordersquirrel-playground-noir")
+    assert(BsqTarget.JugularWebUi.id() == "jugular-webui-noir")
+    assert(BsqTarget.WasmShark.id() == "wasmshark-bloodheroui-v020")
+    assert(BsqTarget.Pacemaker.id() == "pacemaker-webui-noir")
+    assert(target_secondary_accent(.WasmShark) == cyan_core())
+    assert(target_secondary_accent(.Pacemaker) == telemetry_pacing())
+}
+
+test "theme json round trips through ThemeDocument" {
+    let json = bsq_theme_json(.WasmShark)
+    assert(json.contains("\"dark\"") || json.contains("\"Dark\""))
+    assert(json.contains("\"BloodRed\"") || json.contains("\"blood-red\""))
+    let doc = bsq_theme_from_json(json)?
+    let resolved = doc.resolve()
+    assert(resolved.is_dark())
+    assert(resolved.preset == .BloodRed)
+    assert(bsq_contrast_ok(resolved))
+}
+
+test "typography scale, brand motif, and motion prefs obey contract" {
+    let ts = canonical_type_scale()
+    assert(ts.caption_pt == 12.0)
+    assert(ts.body_sm_pt == 14.0)
+    assert(ts.body_pt == 16.0)
+    assert(ts.heading_pt == 20.0)
+    assert(ts.title_pt == 30.0)
+    assert(ts.display_pt == 36.0)
+    assert(ts.line_height_ratio == 1.5)
+
+    let spec = bsq_brand_spec()
+    assert(spec.watermark_opacity >= 0.03 && spec.watermark_opacity <= 0.06)
+    assert(!spec.monogram_path.is_empty())
+    assert(!spec.tail_divider_path.is_empty())
+    assert(spec.monogram_viewbox == "0 0 24 24")
+    assert(bsq_island_spec(.WasmShark).mount_id == "bsq-wasmshark-island")
+
+    let reduced = CockpitPrefs { reduced_motion: true, high_contrast: true }
+    let adjusted = brand_spec_for(reduced)
+    assert(adjusted.tail_flick_deg == 0.0)
+    assert(adjusted.watermark_opacity == 0.0)
+    assert(reduced.motion_pref() == .Reduced)
+    assert((CockpitPrefs {}).motion_pref() == .Full)
+    let t_red = cockpit_theme(.WasmShark, reduced)
+    assert(t_red.scroll_behavior == .Instant)
+}
+
+test "cockpit widgets render and dispatch actions and a11y toggles" {
+    let h = hero.scene.Harness.open<CockpitModel, TestMsg>(CockpitModel {}, 960.0, 640.0, true)
+    h.redraw()
+    assert(h.speak("shell").contains("WASMShark"))
+    assert(h.click("shell/content/target-marker/actions/primary/action"))
+    assert(h.model.primary_clicks == 1)
+    assert(h.click("shell/content/target-marker/actions/secondary/action"))
+    assert(h.model.secondary_clicks == 1)
+    assert(h.click("shell/content/target-marker/a11y/reduced-motion/action"))
+    assert(h.model.prefs.reduced_motion)
+    assert(h.click("shell/content/target-marker/a11y/high-contrast/action"))
+    assert(h.model.prefs.high_contrast)
+    h.redraw()
+    assert(h.speak("shell").contains("WASMShark"))
+}
