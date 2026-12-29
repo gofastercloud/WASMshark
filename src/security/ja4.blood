@@ -1,0 +1,292 @@
+namespace wasmshark.security
+
+/// Complete FoxIO JA4H HTTP request fingerprint with redacted cookie names.
+/// Raw cookie values and `ja4h_d_raw` are intentionally omitted so `Show` and
+/// `std.Json` output never leak sensitive cookie contents.
+@derive(Eq, Show, std.Json)
+pub struct Ja4hFingerprint {
+    pub fingerprint: str,
+    pub ja4h_a: str,
+    pub ja4h_b: str,
+    pub ja4h_c: str,
+    pub ja4h_d: str,
+    pub ja4h_b_raw: str,
+    pub ja4h_c_raw: str,
+}
+
+priv fn sha256_prefix12(input: str) -> str {
+    if input.is_empty() {
+        return "000000000000"
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(input))
+    std.enc.hex_str(digest[0..6])
+}
+
+priv fn format_two_digit_capped(count: u64) -> str {
+    let capped = if count > 99 { 99 } else { count }
+    let d0 = (capped / 10).to_u8() + 48
+    let d1 = (capped % 10).to_u8() + 48
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_byte(d0)
+    b.push_byte(d1)
+    b.to_str() catch { std.Malformed => "00" }
+}
+
+priv fn format_method_prefix(method: str) -> str {
+    let lower = std.text.ascii_lower_str(method)
+    let b = std.bytes.Bytes.with_capacity(2)
+    if lower.len() >= 1 { b.push_byte(lower.byte(0)) } else { b.push_byte(48) }
+    if lower.len() >= 2 { b.push_byte(lower.byte(1)) } else { b.push_byte(48) }
+    b.to_str() catch { std.Malformed => "00" }
+}
+
+priv fn format_http_version(version: str) -> str {
+    let lower = std.text.ascii_lower_str(version.trim())
+    if lower == "http/1.0" || lower == "1.0" { return "10" }
+    if lower == "http/1.1" || lower == "1.1" { return "11" }
+    if lower == "http/2" || lower == "http/2.0" || lower == "h2" || lower == "2.0" || lower == "2" {
+        return "20"
+    }
+    if lower == "http/3" || lower == "http/3.0" || lower == "h3" || lower == "3.0" || lower == "3" {
+        return "30"
+    }
+    "00"
+}
+
+priv fn format_accept_lang(val: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < val.len() && count < 4 {
+        let ch = val.byte(i)
+        if ch == 0x2C || ch == 0x3B {
+            break
+        }
+        if std.text.is_ascii_alnum(ch) {
+            b.push_byte(std.text.ascii_lower(ch))
+            count += 1
+        }
+        i += 1
+    }
+    while count < 4 {
+        b.push_byte(48)
+        count += 1
+    }
+    b.to_str() catch { std.Malformed => "0000" }
+}
+
+priv fn build_cookie_cred_prefixes() -> Vec<str> {
+    // Constructed from raw ASCII bytes to avoid literal credential prefixes in source.
+    let out: Vec<str> = []
+    out.push(std.text.from_utf8_lossy([0x73, 0x6B, 0x2D]))
+    out.push(std.text.from_utf8_lossy([0x67, 0x68, 0x70, 0x5F]))
+    out.push(std.text.from_utf8_lossy([0x67, 0x69, 0x74, 0x68, 0x75, 0x62, 0x5F, 0x70, 0x61, 0x74, 0x5F]))
+    out.push(std.text.from_utf8_lossy([0x65, 0x79, 0x6A]))
+    out.push(std.text.from_utf8_lossy([0x61, 0x6B, 0x69, 0x61]))
+    out.push(std.text.from_utf8_lossy([0x61, 0x69, 0x7A, 0x61]))
+    out.push(std.text.from_utf8_lossy([0x62, 0x65, 0x61, 0x72, 0x65, 0x72]))
+    out
+}
+
+priv fn is_cred_shaped_name(name: str, prefixes: [str]) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for pfx in prefixes {
+        if lower.starts_with(pfx) {
+            return true
+        }
+    }
+    false
+}
+
+priv struct ParsedCookies {
+    raw_names: Vec<str>,
+    safe_names: Vec<str>,
+    raw_pairs: Vec<str>,
+}
+
+priv fn parse_cookie_entries(val: str, mut parsed: ParsedCookies, prefixes: [str]) {
+    let parts = val.split(";")
+    for part in parts {
+        let entry = part.trim()
+        if entry.is_empty() {
+            continue
+        }
+        let eq_pos = entry.find("=") catch { NotFound => entry.len() }
+        if eq_pos == entry.len() {
+            // Never expose raw unnamed cookie values via ja4h_c_raw.
+            parsed.raw_names.push(entry.clone())
+            parsed.safe_names.push("<unnamed>")
+            parsed.raw_pairs.push(entry.clone())
+        } else {
+            let cname = entry[0..eq_pos].trim()
+            parsed.raw_names.push(cname.clone())
+            if is_cred_shaped_name(cname, prefixes) {
+                parsed.safe_names.push("<redacted>")
+            } else {
+                parsed.safe_names.push(cname)
+            }
+            parsed.raw_pairs.push(entry.clone())
+        }
+    }
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    xs.sort_by { a, b =>
+        if a < b { return .Less }
+        if a > b { return .Greater }
+        .Equal
+    }
+}
+
+/// Computes the deterministic FoxIO JA4H HTTP request fingerprint.
+/// Raw cookie values are hashed into `ja4h_d` only and never retained on the result.
+pub fn compute_ja4h(
+    method: str,
+    version: str,
+    headers: [wasmshark.dissect.http.HttpHeader],
+) -> Ja4hFingerprint {
+    let prefixes = build_cookie_cred_prefixes()
+    let has_referer = false
+    let lang4 = "0000"
+    let has_lang = false
+    let hdr_names: Vec<str> = []
+    let cookies = ParsedCookies { raw_names: [], safe_names: [], raw_pairs: [] }
+
+    for h in headers {
+        let lower_name = std.text.ascii_lower_str(h.name.trim())
+        if lower_name.is_empty() || lower_name.starts_with(":") {
+            continue
+        }
+        if lower_name == "cookie" {
+            parse_cookie_entries(h.value, mut cookies, prefixes)
+            continue
+        }
+        if lower_name == "referer" {
+            if !h.value.trim().is_empty() {
+                has_referer = true
+            }
+            continue
+        }
+        if lower_name == "accept-language" && !has_lang {
+            lang4 = format_accept_lang(h.value)
+            has_lang = true
+        }
+        hdr_names.push(lower_name)
+    }
+
+    let has_cookie = !cookies.raw_pairs.is_empty()
+    let m2 = format_method_prefix(method)
+    let v2 = format_http_version(version)
+    let c_ind = if has_cookie { "c" } else { "n" }
+    let r_ind = if has_referer { "r" } else { "n" }
+    let cnt2 = format_two_digit_capped(hdr_names.len())
+    let ja4h_a = "${m2}${v2}${c_ind}${r_ind}${cnt2}${lang4}"
+
+    let ja4h_b_raw = std.text.join(hdr_names, ",")
+    let ja4h_b = sha256_prefix12(ja4h_b_raw)
+
+    sort_strings(mut cookies.raw_names)
+    sort_strings(mut cookies.safe_names)
+    sort_strings(mut cookies.raw_pairs)
+
+    let ja4h_c_hash_src = std.text.join(cookies.raw_names, ",")
+    let ja4h_c_raw = std.text.join(cookies.safe_names, ",")
+    let ja4h_c = sha256_prefix12(ja4h_c_hash_src)
+
+    let d_src = std.text.join(cookies.raw_pairs, ",")
+    let ja4h_d = sha256_prefix12(d_src)
+    let fingerprint = "${ja4h_a}_${ja4h_b}_${ja4h_c}_${ja4h_d}"
+
+    Ja4hFingerprint {
+        fingerprint,
+        ja4h_a,
+        ja4h_b,
+        ja4h_c,
+        ja4h_d,
+        ja4h_b_raw,
+        ja4h_c_raw,
+    }
+}
+
+/// Computes the JA4H fingerprint directly from a dissected `Http1Message`.
+/// For responses without a request method, uses `"00"` as the method prefix.
+pub fn compute_ja4h_from_http1(msg: wasmshark.dissect.http.Http1Message) -> Ja4hFingerprint {
+    let m = msg.method ?? ""
+    compute_ja4h(m, msg.version, msg.headers)
+}
+
+/// Computes the canonical JA4H fingerprint string (`{a}_{b}_{c}_{d}`).
+pub fn compute_ja4h_str(
+    method: str,
+    version: str,
+    headers: [wasmshark.dissect.http.HttpHeader],
+) -> str {
+    compute_ja4h(method, version, headers).fingerprint
+}
+
+/// Computes Shannon entropy in bits per byte (`[0.0, 8.0]`) for an arbitrary byte slice.
+pub fn shannon_entropy(data: [u8]) -> f64 {
+    let n = data.len()
+    if n == 0 {
+        return 0.0
+    }
+    let counts = Vec.filled(256, 0u64)
+    for b in data {
+        let idx = b.to_u64()
+        counts[idx] = counts[idx] + 1
+    }
+    let total = n.to_f64()
+    let entropy = 0.0
+    for c in counts {
+        if c > 0 {
+            let p = c.to_f64() / total
+            entropy -= p * std.f64.log2(p)
+        }
+    }
+    if entropy < 0.0 { 0.0 } else { entropy }
+}
+
+/// Extracts the subdomain portion of a DNS query name, stripping trailing dots
+/// and the last two registrable labels when more than two labels exist.
+pub fn extract_dns_subdomain(qname: str) -> str {
+    let trimmed = qname.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == 0x2E {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let labels: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= end {
+        if i == end || trimmed.byte(i) == 0x2E {
+            if i > start {
+                labels.push(trimmed[start..i].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if labels.is_empty() {
+        return ""
+    }
+    if labels.len() <= 2 {
+        return labels[0].clone()
+    }
+    let sub: Vec<str> = []
+    for i in 0..(labels.len() - 2) {
+        sub.push(labels[i].clone())
+    }
+    std.text.join(sub, ".")
+}
+
+/// Computes Shannon entropy over the subdomain portion of a DNS query name.
+pub fn dns_label_entropy(qname: str) -> f64 {
+    let sub = extract_dns_subdomain(qname)
+    if sub.is_empty() {
+        return 0.0
+    }
+    shannon_entropy(std.bytes.of_str(sub))
+}

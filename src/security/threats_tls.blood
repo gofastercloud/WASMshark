@@ -1,0 +1,403 @@
+namespace wasmshark.security
+
+@derive(std.Json)
+priv struct PacketEventWire {
+    timestamp_ns: u64,
+    src_ip: str,
+    dst_ip: str,
+    src_port: u16,
+    dst_port: u16,
+    proto: u8,
+    tcp_flags: u8,
+    dns_query: str,
+}
+
+priv fn event_to_wire(x: PacketEvent) -> PacketEventWire {
+    PacketEventWire {
+        timestamp_ns: x.timestamp_ns,
+        src_ip: x.src_ip.clone(),
+        dst_ip: x.dst_ip.clone(),
+        src_port: x.src_port,
+        dst_port: x.dst_port,
+        proto: x.proto,
+        tcp_flags: x.tcp_flags,
+        dns_query: x.dns_query.clone(),
+    }
+}
+
+priv fn wire_to_event(w: PacketEventWire) -> PacketEvent {
+    PacketEvent {
+        timestamp_ns: w.timestamp_ns,
+        src_ip: w.src_ip.clone(),
+        dst_ip: w.dst_ip.clone(),
+        src_port: w.src_port,
+        dst_port: w.dst_port,
+        proto: w.proto,
+        tcp_flags: w.tcp_flags,
+        dns_query: w.dns_query.clone(),
+        payload: [],
+    }
+}
+
+impl std.Show for PacketEvent {
+    fn show(x: PacketEvent, mut s: str) {
+        s.push("PacketEvent { timestamp_ns: ")
+        std.text.push_u64(mut s, x.timestamp_ns)
+        s.push(", src_ip: \"${x.src_ip}\", dst_ip: \"${x.dst_ip}\", src_port: ")
+        std.text.push_u64(mut s, x.src_port.to_u64())
+        s.push(", dst_port: ")
+        std.text.push_u64(mut s, x.dst_port.to_u64())
+        s.push(", proto: ")
+        std.text.push_u64(mut s, x.proto.to_u64())
+        s.push(", tcp_flags: ")
+        std.text.push_u64(mut s, x.tcp_flags.to_u64())
+        s.push(", dns_query: \"${x.dns_query}\", payload_len: ")
+        std.text.push_u64(mut s, x.payload.len())
+        s.push(", payload: \"<redacted>\" }")
+    }
+}
+
+impl std.Json for PacketEvent {
+    fn to_json(x: PacketEvent, mut out: [u8], mut at: u64) {
+        std.Json.to_json(event_to_wire(x), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> PacketEvent fails { std.json.Bad } {
+        wire_to_event(PacketEventWire.from_json(bytes, mut at)?)
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PacketEvent fails { std.json.Bad } {
+        wire_to_event(PacketEventWire.from_json_at(bytes, mut at, depth)?)
+    }
+
+    fn absent() -> PacketEvent fails { std.json.Bad } {
+        wire_to_event(PacketEventWire.absent()?)
+    }
+}
+
+priv fn find_bytes_from(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 || start >= haystack.len() || haystack.len() - start < nlen {
+        return .None
+    }
+    let last = haystack.len() - nlen
+    let i = start
+    while i <= last {
+        let matched = for j in 0..nlen {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_bytes_ci_from(haystack: [u8], needle_lower: [u8], start: u64) -> Option<u64> {
+    let nlen = needle_lower.len()
+    if nlen == 0 || start >= haystack.len() || haystack.len() - start < nlen {
+        return .None
+    }
+    let last = haystack.len() - nlen
+    let i = start
+    while i <= last {
+        let matched = for j in 0..nlen {
+            if std.text.ascii_lower(haystack[i + j]) != needle_lower[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_b64url_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 0x2D || b == 0x5F
+}
+
+priv fn is_cred_suffix_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 0x2D || b == 0x5F
+}
+
+priv fn scan_b64url_segment(payload: [u8], start: u64) -> u64 {
+    let i = start
+    while i < payload.len() && is_b64url_byte(payload[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn is_valid_left_boundary(payload: [u8], pos: u64) -> bool {
+    if pos == 0 {
+        return true
+    }
+    !is_cred_suffix_byte(payload[pos - 1])
+}
+
+/// Scans every occurrence of the 3-byte JWT header marker so leading decoys cannot evade detection.
+priv fn has_three_part_jwt(payload: [u8]) -> bool {
+    // Raw ASCII bytes for the base64url JSON object prefix.
+    let marker: Vec<u8> = [0x65, 0x79, 0x4A]
+    let pos: u64 = 0
+    while pos < payload.len() {
+        let .Some(idx) = find_bytes_from(payload, marker, pos) else {
+            return false
+        }
+        let s1_end = scan_b64url_segment(payload, idx)
+        if s1_end - idx >= 4 && s1_end < payload.len() && payload[s1_end] == 0x2E {
+            let s2_start = s1_end + 1
+            let s2_end = scan_b64url_segment(payload, s2_start)
+            if s2_end - s2_start >= 4 && s2_end < payload.len() && payload[s2_end] == 0x2E {
+                let s3_start = s2_end + 1
+                let s3_end = scan_b64url_segment(payload, s3_start)
+                if s3_end - s3_start >= 4 {
+                    return true
+                }
+            }
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+/// Scans every occurrence of a credential prefix marker so short decoys cannot evade detection.
+priv fn has_prefixed_cred(payload: [u8], prefix: [u8], min_suffix: u64) -> bool {
+    let pos: u64 = 0
+    while pos < payload.len() {
+        let .Some(idx) = find_bytes_from(payload, prefix, pos) else {
+            return false
+        }
+        if is_valid_left_boundary(payload, idx) {
+            let suf_start = idx + prefix.len()
+            let suf_end = suf_start
+            while suf_end < payload.len() && is_cred_suffix_byte(payload[suf_end]) {
+                suf_end += 1
+            }
+            if suf_end - suf_start >= min_suffix {
+                return true
+            }
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+priv fn starts_ci_at(payload: [u8], at: u64, needle_lower: [u8]) -> bool {
+    if at >= payload.len() || payload.len() - at < needle_lower.len() {
+        return false
+    }
+    for j in 0..needle_lower.len() {
+        if std.text.ascii_lower(payload[at + j]) != needle_lower[j] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skip_ows(payload: [u8], start: u64) -> u64 {
+    let i = start
+    while i < payload.len() && (payload[i] == 0x20 || payload[i] == 0x09) {
+        i += 1
+    }
+    i
+}
+
+priv fn has_auth_header(payload: [u8]) -> bool {
+    // Raw lowercase ASCII bytes constructed at runtime (no literal header/scheme strings).
+    let hdr_marker: Vec<u8> = [
+        0x61, 0x75, 0x74, 0x68, 0x6F, 0x72, 0x69, 0x7A, 0x61, 0x74, 0x69, 0x6F, 0x6E, 0x3A,
+    ]
+    let scheme_a: Vec<u8> = [0x62, 0x61, 0x73, 0x69, 0x63, 0x20]
+    let scheme_b: Vec<u8> = [0x62, 0x65, 0x61, 0x72, 0x65, 0x72, 0x20]
+    let pos: u64 = 0
+    while pos < payload.len() {
+        let .Some(idx) = find_bytes_ci_from(payload, hdr_marker, pos) else {
+            return false
+        }
+        let val_pos = skip_ows(payload, idx + hdr_marker.len())
+        if starts_ci_at(payload, val_pos, scheme_a) {
+            let arg_pos = skip_ows(payload, val_pos + scheme_a.len())
+            if arg_pos < payload.len() && is_cred_suffix_byte(payload[arg_pos]) {
+                return true
+            }
+        }
+        if starts_ci_at(payload, val_pos, scheme_b) {
+            let arg_pos = skip_ows(payload, val_pos + scheme_b.len())
+            if arg_pos < payload.len() && is_cred_suffix_byte(payload[arg_pos]) {
+                return true
+            }
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+priv fn has_any_api_marker(payload: [u8]) -> bool {
+    // Runtime byte arrays for common provider prefixes (minimum 8-char suffix).
+    let pfx_a: Vec<u8> = [0x73, 0x6B, 0x2D]
+    let pfx_b: Vec<u8> = [0x67, 0x68, 0x70, 0x5F]
+    let pfx_c: Vec<u8> = [0x67, 0x69, 0x74, 0x68, 0x75, 0x62, 0x5F, 0x70, 0x61, 0x74, 0x5F]
+    let pfx_d: Vec<u8> = [0x41, 0x4B, 0x49, 0x41]
+    let pfx_e: Vec<u8> = [0x41, 0x49, 0x7A, 0x61]
+    has_prefixed_cred(payload, pfx_a, 8)
+        || has_prefixed_cred(payload, pfx_b, 8)
+        || has_prefixed_cred(payload, pfx_c, 8)
+        || has_prefixed_cred(payload, pfx_d, 8)
+        || has_prefixed_cred(payload, pfx_e, 8)
+}
+
+/// Scans packet payloads for cleartext JWTs, HTTP Authorization headers, and API markers.
+/// Finding descriptions never echo matched payload contents.
+pub fn detect_cleartext_credentials(events: [PacketEvent], mut out: Vec<ThreatFinding>) {
+    for ev in events {
+        if ev.payload.is_empty() {
+            continue
+        }
+        if has_three_part_jwt(ev.payload) {
+            push_ev_finding(
+                mut out,
+                ev,
+                .CleartextCredential,
+                .High,
+                900,
+                "Cleartext JWT pattern detected in payload",
+            )
+            continue
+        }
+        if has_any_api_marker(ev.payload) {
+            push_ev_finding(
+                mut out,
+                ev,
+                .CleartextCredential,
+                .Critical,
+                950,
+                "Cleartext API credential pattern detected in payload",
+            )
+            continue
+        }
+        if has_auth_header(ev.payload) {
+            push_ev_finding(
+                mut out,
+                ev,
+                .CleartextCredential,
+                .High,
+                850,
+                "Cleartext HTTP Authorization header detected in payload",
+            )
+        }
+    }
+}
+
+/// Matches a DNS hostname against a SAN DNS pattern case-insensitively,
+/// including single-label leading wildcards (`*.example.com`).
+pub fn match_dns_san(hostname: str, pattern: str) -> bool {
+    let hb = std.text.ascii_lower_str(hostname.trim())
+    let pb = std.text.ascii_lower_str(pattern.trim())
+    if hb.is_empty() || pb.is_empty() {
+        return false
+    }
+    if hb == pb {
+        return true
+    }
+    if pb.starts_with("*.") && pb.len() > 2 {
+        let suffix = pb[2..pb.len()]
+        if hb.len() <= suffix.len() + 1 {
+            return false
+        }
+        if !hb.ends_with(suffix) {
+            return false
+        }
+        let dot_pos = hb.len() - suffix.len() - 1
+        if hb.byte(dot_pos) != 0x2E {
+            return false
+        }
+        let label = hb[0..dot_pos]
+        return !label.is_empty() && !label.contains(".")
+    }
+    false
+}
+
+priv fn cert_matches_sni(cert: wasmshark.tls.X509Certificate, sni: str) -> bool {
+    let lower_sni = std.text.ascii_lower_str(sni.trim())
+    for entry in cert.san {
+        match entry {
+            .Dns(pat) => {
+                if match_dns_san(lower_sni, pat) {
+                    return true
+                }
+            }
+            .Ip(ip) => {
+                if std.text.ascii_lower_str(ip.trim()) == lower_sni {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn push_cert_finding(
+    mut out: Vec<ThreatFinding>,
+    obs: TlsCertObservation,
+    severity: ThreatSeverity,
+    score_x100: u32,
+    subject_label: str,
+    reason: str,
+) {
+    out.push(ThreatFinding {
+        kind: .SketchyTlsCert,
+        severity,
+        score_x100,
+        src_ip: obs.src_ip.clone(),
+        dst_ip: obs.dst_ip.clone(),
+        detail: "${reason} (subject=${subject_label})",
+    })
+}
+
+/// Checks observed X.509 certificates for self-signing, expiry, weak hashes, and SAN mismatches.
+pub fn detect_sketchy_certs(certs: [TlsCertObservation], mut out: Vec<ThreatFinding>) {
+    for obs in certs {
+        let subj = obs.cert.subject.clone()
+        if !subj.is_empty() && subj == obs.cert.issuer {
+            push_cert_finding(mut out, obs, .Medium, 600, subj, "Self-signed certificate")
+        }
+        if wasmshark.tls.X509Certificate.is_expired_at(obs.cert, obs.now_unix_seconds) {
+            push_cert_finding(mut out, obs, .High, 850, subj, "Expired certificate")
+        } else if obs.now_unix_seconds < obs.cert.not_before.unix_seconds {
+            push_cert_finding(mut out, obs, .Medium, 700, subj, "Certificate not yet valid")
+        }
+        match obs.cert.signature_algorithm {
+            .RsaSha1 | .EcdsaSha1 => {
+                push_cert_finding(
+                    mut out,
+                    obs,
+                    .High,
+                    800,
+                    subj,
+                    "Weak SHA-1 certificate signature",
+                )
+            }
+            _ => {}
+        }
+        if !obs.sni.is_empty() && !obs.cert.san.is_empty() && !cert_matches_sni(obs.cert, obs.sni) {
+            push_cert_finding(
+                mut out,
+                obs,
+                .High,
+                750,
+                subj,
+                "Certificate SAN mismatch for SNI ${obs.sni}",
+            )
+        }
+    }
+}

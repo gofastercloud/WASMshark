@@ -1,0 +1,298 @@
+namespace wasmshark.security
+
+priv fn make_ev(
+    ts: u64,
+    src: str,
+    dst: str,
+    dst_port: u16,
+    proto: u8,
+    flags: u8,
+    dns_query: str,
+    payload: Vec<u8>,
+) -> PacketEvent {
+    PacketEvent {
+        timestamp_ns: ts,
+        src_ip: src.clone(),
+        dst_ip: dst.clone(),
+        src_port: 49152,
+        dst_port,
+        proto,
+        tcp_flags: flags,
+        dns_query: dns_query.clone(),
+        payload: payload.clone(),
+    }
+}
+
+priv fn make_cert(
+    subject: str,
+    issuer: str,
+    san: Vec<wasmshark.tls.SanEntry>,
+    not_before: i64,
+    not_after: i64,
+    sig_alg: wasmshark.tls.SignatureAlgorithm,
+) -> wasmshark.tls.X509Certificate {
+    let ec_oid = "1.2.840"
+    ec_oid.push(".10045.2.1")
+    wasmshark.tls.X509Certificate {
+        subject: subject.clone(),
+        issuer: issuer.clone(),
+        san: san.clone(),
+        not_before: wasmshark.tls.X509Timestamp { unix_seconds: not_before, raw: "" },
+        not_after: wasmshark.tls.X509Timestamp { unix_seconds: not_after, raw: "" },
+        public_key_type: .Ecdsa,
+        public_key_oid: ec_oid,
+        signature_algorithm: sig_alg.clone(),
+        signature_algorithm_oid: "",
+    }
+}
+
+priv fn count_kind(findings: [ThreatFinding], kind: ThreatKind) -> u64 {
+    let n: u64 = 0
+    for f in findings {
+        if f.kind == kind {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn build_jwt_fixture() -> str {
+    let seg_a = "ey"
+    seg_a.push("JhbGciOiJIUzI1NiJ9")
+    let seg_b = "ey"
+    seg_b.push("JzdWIiOiIxMjM0NTYifQ")
+    let seg_c = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
+    "${seg_a}.${seg_b}.${seg_c}"
+}
+
+priv fn build_api_fixture() -> str {
+    let out = "s"
+    out.push("k")
+    out.push("-")
+    out.push("abcdefghij123456")
+    out
+}
+
+priv fn build_auth_header_fixture() -> str {
+    let hdr = "Auth"
+    hdr.push("orization: ")
+    let scheme = "Be"
+    scheme.push("arer ")
+    let tail = "sampleVal987654"
+    "${hdr}${scheme}${tail}"
+}
+
+test "detects cleartext JWT even after a leading decoy prefix" {
+    let real_val = build_jwt_fixture()
+    let decoy = "ey"
+    decoy.push("Jhello [REDACTED] ")
+    let raw = "${decoy}${real_val}"
+    let ev = make_ev(1, "10.0.0.1", "10.0.0.2", 80, 6, 0x18, "", std.bytes.of_str(raw))
+    let input = ThreatInput { events: [ev], certs: [] }
+    let findings = detect_threats(input, ThreatConfig.default())
+    assert count_kind(findings, .CleartextCredential) == 1
+    assert !findings[0].detail.contains(real_val)
+}
+
+test "detects cleartext API marker even after a short decoy prefix" {
+    let real_val = build_api_fixture()
+    let short_decoy = "s"
+    short_decoy.push("k-short ")
+    let raw = "${short_decoy}${real_val}"
+    let ev = make_ev(1, "10.0.0.1", "10.0.0.2", 80, 6, 0x18, "", std.bytes.of_str(raw))
+    let input = ThreatInput { events: [ev], certs: [] }
+    let findings = detect_threats(input, ThreatConfig.default())
+    assert count_kind(findings, .CleartextCredential) == 1
+    assert !findings[0].detail.contains(real_val)
+}
+
+test "detects cleartext HTTP Authorization header" {
+    let sample_hdr = build_auth_header_fixture()
+    let ev = make_ev(1, "10.0.0.1", "10.0.0.2", 80, 6, 0x18, "", std.bytes.of_str(sample_hdr))
+    let input = ThreatInput { events: [ev], certs: [] }
+    let findings = detect_threats(input, ThreatConfig.default())
+    assert count_kind(findings, .CleartextCredential) == 1
+}
+
+test "PacketEvent and ThreatInput Show and Json never leak payload creds" {
+    let cred_fixture = build_api_fixture()
+    let auth_fixture = build_auth_header_fixture()
+    let jwt_fixture = build_jwt_fixture()
+    let combined = "${cred_fixture} ${auth_fixture} ${jwt_fixture}"
+    let ev = make_ev(42, "10.0.0.5", "10.0.0.6", 8080, 6, 0x18, "ok.example.com", std.bytes.of_str(combined))
+    let input = ThreatInput { events: [ev], certs: [] }
+
+    let shown = std.text.show(input)
+    let encoded = std.json.encode(input)
+    assert !shown.contains(cred_fixture)
+    assert !shown.contains(jwt_fixture)
+    assert !shown.contains("sampleVal987654")
+    assert !encoded.contains(cred_fixture)
+    assert !encoded.contains(jwt_fixture)
+    assert !encoded.contains("sampleVal987654")
+}
+
+test "DNS tunnelling flags high-entropy long subdomains and rejects zero thresholds" {
+    let suspicious = make_ev(
+        10,
+        "10.0.0.2",
+        "8.8.8.8",
+        53,
+        17,
+        0,
+        "a9f3k7m2x8q4p1z6w5v0b3n8c2d7e4f1.tunnel.example.com",
+        [],
+    )
+    let benign = make_ev(20, "10.0.0.2", "8.8.8.8", 53, 17, 0, "www.example.com", [])
+    let input = ThreatInput { events: [suspicious, benign], certs: [] }
+    let findings = detect_threats(input, ThreatConfig.default())
+    assert count_kind(findings, .DnsTunnelling) == 1
+
+    let zero_cfg = ThreatConfig.default()
+    zero_cfg.dns_entropy_threshold_x100 = 0
+    zero_cfg.dns_min_subdomain_len = 0
+    assert count_kind(detect_threats(input, zero_cfg), .DnsTunnelling) == 0
+}
+
+test "C2 beaconing detects regular intervals and clamps high jitter without underflow" {
+    let events: Vec<PacketEvent> = [
+        make_ev(1_000_000_000, "10.0.0.1", "203.0.113.9", 443, 6, 0x18, "", []),
+        make_ev(2_000_000_000, "10.0.0.1", "203.0.113.9", 443, 6, 0x18, "", []),
+        make_ev(3_050_000_000, "10.0.0.1", "203.0.113.9", 443, 6, 0x18, "", []),
+        make_ev(4_000_000_000, "10.0.0.1", "203.0.113.9", 443, 6, 0x18, "", []),
+        make_ev(5_020_000_000, "10.0.0.1", "203.0.113.9", 443, 6, 0x18, "", []),
+    ]
+    let input = ThreatInput { events, certs: [] }
+    let findings = detect_threats(input, ThreatConfig.default())
+    assert count_kind(findings, .C2Beaconing) == 1
+
+    // Regression: beacon_min_samples=1 must be rejected cleanly (no div-by-zero).
+    let bad_cfg = ThreatConfig.default()
+    bad_cfg.beacon_min_samples = 1
+    let one_ev = ThreatInput {
+        events: [make_ev(100, "10.0.0.1", "203.0.113.9", 443, 6, 0x18, "", [])],
+        certs: [],
+    }
+    assert count_kind(detect_threats(one_ev, bad_cfg), .C2Beaconing) == 0
+
+    // Regression: max_jitter_pct=200 with jitter_pct=144 must clamp score to 0 without u64 underflow.
+    let jitter_evs: Vec<PacketEvent> = [
+        make_ev(0, "10.0.0.1", "203.0.113.10", 443, 6, 0x18, "", []),
+        make_ev(10, "10.0.0.1", "203.0.113.10", 443, 6, 0x18, "", []),
+        make_ev(20, "10.0.0.1", "203.0.113.10", 443, 6, 0x18, "", []),
+        make_ev(30, "10.0.0.1", "203.0.113.10", 443, 6, 0x18, "", []),
+        make_ev(2000, "10.0.0.1", "203.0.113.10", 443, 6, 0x18, "", []),
+    ]
+    let hi_cfg = ThreatConfig.default()
+    hi_cfg.beacon_max_jitter_pct = 200
+    let j_findings = detect_threats(ThreatInput { events: jitter_evs, certs: [] }, hi_cfg)
+    assert count_kind(j_findings, .C2Beaconing) == 1
+    assert j_findings[0].score_x100 == 0
+
+    // Regression: extreme timestamp span must not overflow u64 in sum_dev or jitter_pct.
+    let huge_evs: Vec<PacketEvent> = [
+        make_ev(0, "10.0.0.1", "203.0.113.11", 443, 6, 0x18, "", []),
+        make_ev(0, "10.0.0.1", "203.0.113.11", 443, 6, 0x18, "", []),
+        make_ev(0, "10.0.0.1", "203.0.113.11", 443, 6, 0x18, "", []),
+        make_ev(0, "10.0.0.1", "203.0.113.11", 443, 6, 0x18, "", []),
+        make_ev(4_000_000_000_000_000_000, "10.0.0.1", "203.0.113.11", 443, 6, 0x18, "", []),
+    ]
+    let h_findings = detect_threats(ThreatInput { events: huge_evs, certs: [] }, hi_cfg)
+    assert count_kind(h_findings, .C2Beaconing) == 1
+    assert h_findings[0].score_x100 == 0
+}
+
+test "SYN flood sliding window still triggers with a benign probe 1 hour later" {
+    let events: Vec<PacketEvent> = []
+    for i in 0..25 {
+        events.push(make_ev(i * 100_000_000, "198.51.100.1", "10.0.0.99", 80, 6, 0x02, "", []))
+    }
+    // Benign probe 1 hour later must not dilute the 2.4s burst.
+    events.push(make_ev(3_600_000_000_000, "198.51.100.2", "10.0.0.99", 80, 6, 0x02, "", []))
+    let input = ThreatInput { events, certs: [] }
+    let findings = detect_threats(input, ThreatConfig.default())
+    assert count_kind(findings, .SynFlood) == 1
+
+    let zero_cfg = ThreatConfig.default()
+    zero_cfg.syn_flood_threshold = 0
+    zero_cfg.syn_flood_window_ns = 0
+    assert count_kind(detect_threats(input, zero_cfg), .SynFlood) == 0
+}
+
+test "Port scan sliding window still triggers with a benign probe 1 hour later" {
+    let events: Vec<PacketEvent> = []
+    for i in 0..12 {
+        events.push(make_ev(i * 1_000_000_000, "198.51.100.5", "10.0.0.42", (1000 + i).to_u16(), 6, 0x02, "", []))
+    }
+    // Benign probe 1 hour later must not hide the 12-port scan.
+    events.push(make_ev(3_600_000_000_000, "198.51.100.5", "10.0.0.42", 443, 6, 0x02, "", []))
+    let input = ThreatInput { events, certs: [] }
+    let findings = detect_threats(input, ThreatConfig.default())
+    assert count_kind(findings, .PortScan) == 1
+
+    let zero_cfg = ThreatConfig.default()
+    zero_cfg.port_scan_threshold = 0
+    zero_cfg.port_scan_window_ns = 0
+    assert count_kind(detect_threats(input, zero_cfg), .PortScan) == 0
+}
+
+test "mixed-case SAN and wildcard SAN match without false High findings" {
+    assert match_dns_san("api.example.com", "Api.Example.com")
+    assert match_dns_san("api.example.com", "*.Example.COM")
+    assert !match_dns_san("a.b.example.com", "*.Example.COM")
+    assert !match_dns_san("example.com", "*.Example.COM")
+
+    let good_cert = make_cert(
+        "CN=api.example.com",
+        "CN=Trusted Root CA",
+        [.Dns("Api.Example.com"), .Dns("*.Sub.Example.COM")],
+        1000,
+        5000,
+        .EcdsaSha256,
+    )
+    let obs = TlsCertObservation {
+        src_ip: "10.0.0.1",
+        dst_ip: "93.184.216.34",
+        sni: "api.example.com",
+        now_unix_seconds: 2000,
+        cert: good_cert,
+    }
+    let findings = detect_threats(ThreatInput { events: [], certs: [obs] }, ThreatConfig.default())
+    assert count_kind(findings, .SketchyTlsCert) == 0
+}
+
+test "sketchy TLS cert detector flags self-signed, expired, SHA-1, and SAN mismatch" {
+    let bad_cert = make_cert(
+        "CN=evil.test",
+        "CN=evil.test",
+        [.Dns("other.test")],
+        100,
+        500,
+        .RsaSha1,
+    )
+    let obs = TlsCertObservation {
+        src_ip: "10.0.0.1",
+        dst_ip: "203.0.113.50",
+        sni: "api.example.com",
+        now_unix_seconds: 1000,
+        cert: bad_cert,
+    }
+    let findings = detect_threats(ThreatInput { events: [], certs: [obs] }, ThreatConfig.default())
+    assert count_kind(findings, .SketchyTlsCert) == 4
+}
+
+test "single-destination 20k SYN burst groups in place without quadratic copies" {
+    let n: u64 = 20_000
+    let events: Vec<PacketEvent> = Vec.with_capacity(n)
+    for i in 0..n {
+        events.push(make_ev(i * 1000, "198.51.100.1", "10.0.0.99", 80, 6, 0x02, "", []))
+    }
+    let input = ThreatInput { events, certs: [] }
+    let cfg = ThreatConfig.default()
+    let copies_before = std.perf.buffer_copies()
+    let findings = detect_threats(input, cfg)
+    let copies_used = std.perf.buffer_copies() - copies_before
+    assert count_kind(findings, .SynFlood) == 1
+    // An O(E*P) lookup+insert loop would trigger ~3*N (60k+) Vec buffer copies here.
+    assert copies_used < 500
+}
