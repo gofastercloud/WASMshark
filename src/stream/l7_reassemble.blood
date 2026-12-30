@@ -171,13 +171,16 @@ pub fn reassemble_http_stream(c2s: [u8], s2c: [u8]) -> HttpStreamSummary {
 }
 
 priv fn inspect_tls_records(data: [u8], mut summary: TlsStreamSummary) {
-    let pos: u64 = 0
-    while pos + 5 <= data.len() && summary.record_count < wireglass.tls.MAX_TLS_RECORDS {
-        let rem = data[pos..data.len()]
-        let rec_res = try { wireglass.tls.parse_record(rem)? }
+    let r = std.bytes.Reader.new(data)
+    while r.remaining() >= 5 && summary.record_count < wireglass.tls.MAX_TLS_RECORDS {
+        let rec_res = try { wireglass.tls.read_record(mut r)? }
         let .Ok(rec) = rec_res else { break }
-        let total = 5 + rec.length.to_u64()
         summary.record_count += 1
+        // Once ChangeCipherSpec is seen, subsequent Handshake records (e.g., TLS 1.2
+        // encrypted Finished) are ciphertext and must not be parsed as handshakes.
+        if rec.content_type == wireglass.tls.CONTENT_TYPE_CHANGE_CIPHER_SPEC {
+            break
+        }
         if rec.content_type == wireglass.tls.CONTENT_TYPE_ALERT {
             summary.has_alert = true
         }
@@ -212,8 +215,6 @@ priv fn inspect_tls_records(data: [u8], mut summary: TlsStreamSummary) {
                 }
             }
         }
-        if total > rem.len() { break }
-        pos += total
     }
 }
 
@@ -321,4 +322,40 @@ pub fn format_follow_stream(res: FollowStreamResult) -> str {
         out.push("\n")
     }
     out
+}
+
+test "reassemble_tls_stream dissects multiple records and stops at ChangeCipherSpec" {
+    let sh = std.bytes.Bytes.new()
+    sh.push_u16_be(0x0303)
+    for i in 0..32 { sh.push_byte((0x10 + i).to_u8()) }
+    sh.push_byte(0)
+    sh.push_u16_be(0xC02F)
+    sh.push_byte(0)
+    let hs = std.bytes.Bytes.new()
+    hs.push_byte(0x02)
+    hs.push_u24_be(sh.len().to_u32())
+    hs.push_bytes(sh.view_of())
+
+    let s2c = std.bytes.Bytes.new()
+    // Record 1: ServerHello
+    s2c.push_byte(wireglass.tls.CONTENT_TYPE_HANDSHAKE)
+    s2c.push_u16_be(wireglass.tls.TLS_VERSION_1_2)
+    s2c.push_u16_be(hs.len().to_u16())
+    s2c.push_bytes(hs.view_of())
+    // Record 2: ChangeCipherSpec
+    s2c.push_byte(wireglass.tls.CONTENT_TYPE_CHANGE_CIPHER_SPEC)
+    s2c.push_u16_be(wireglass.tls.TLS_VERSION_1_2)
+    s2c.push_u16_be(1)
+    s2c.push_byte(0x01)
+    // Record 3: Encrypted Handshake/Alert ciphertext that must NOT be parsed
+    s2c.push_byte(wireglass.tls.CONTENT_TYPE_ALERT)
+    s2c.push_u16_be(wireglass.tls.TLS_VERSION_1_2)
+    s2c.push_u16_be(2)
+    s2c.push_bytes(b"\x02\x28")
+
+    let sum = reassemble_tls_stream(b"", s2c.view_of())
+    assert sum.record_count == 2
+    assert sum.has_handshake
+    assert !sum.has_alert
+    assert sum.version == .Some(.Tls12)
 }

@@ -324,7 +324,18 @@ pub fn dissect_packet_with_tls(
                     _ => false,
                 }
                 if is_quic {
-                    tls = try { dissect_quic_initial(l7, now_unix_seconds)? }
+                    let from_server = match packet.flow {
+                        .Some(f) => f.direction == .ResponderToInitiator,
+                        .None => false,
+                    }
+                    let protected: Option<TlsDissectionResult> = try {
+                        dissect_quic_initial_protected(l7, from_server, now_unix_seconds)?
+                    }
+                    tls = if protected.is_some() {
+                        protected
+                    } else {
+                        try { dissect_quic_initial(l7, now_unix_seconds)? }
+                    }
                 }
             }
             _ => {}

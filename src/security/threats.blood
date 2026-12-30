@@ -180,11 +180,22 @@ priv fn compute_jitter_pct(ts: [u64]) -> Option<u64> {
     .Some(jitter)
 }
 
-priv fn detect_c2_beaconing(events: [PacketEvent], cfg: ThreatConfig, mut out: Vec<ThreatFinding>) {
+priv fn default_threat_sip_key() -> std.crypto.SipKey {
+    // Deterministic fallback for cap-free callers; pass a host/CSPRNG key to
+    // `detect_threats_with_key` when processing adversarial untrusted traffic.
+    std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+}
+
+priv fn detect_c2_beaconing(
+    events: [PacketEvent],
+    cfg: ThreatConfig,
+    sip_key: std.crypto.SipKey,
+    mut out: Vec<ThreatFinding>,
+) {
     if cfg.beacon_min_samples < 2 {
         return
     }
-    let idx_map: Map<str, u64> = Map.new()
+    let idx_map = std.SecureMap.with_key<str, u64>(sip_key)
     let groups: Vec<BeaconGroup> = []
     for ev in events {
         let gid = "${ev.src_ip}->${ev.dst_ip}:${ev.dst_port}"
@@ -244,11 +255,16 @@ priv fn max_window_count(ts: [u64], window_ns: u64) -> u64 {
     best
 }
 
-priv fn detect_syn_flood(events: [PacketEvent], cfg: ThreatConfig, mut out: Vec<ThreatFinding>) {
+priv fn detect_syn_flood(
+    events: [PacketEvent],
+    cfg: ThreatConfig,
+    sip_key: std.crypto.SipKey,
+    mut out: Vec<ThreatFinding>,
+) {
     if cfg.syn_flood_threshold == 0 || cfg.syn_flood_window_ns == 0 {
         return
     }
-    let idx_map: Map<str, u64> = Map.new()
+    let idx_map = std.SecureMap.with_key<str, u64>(sip_key)
     let dsts: Vec<str> = []
     let buckets: Vec<Vec<u64>> = []
     for ev in events {
@@ -297,17 +313,21 @@ priv struct PortGroup {
     samples: Vec<PortSample>,
 }
 
-priv fn max_distinct_ports_in_window(samples: [PortSample], window_ns: u64) -> u64 {
-    let counts: Map<u16, u64> = Map.new()
+priv fn max_distinct_ports_in_window(
+    samples: [PortSample],
+    window_ns: u64,
+    sip_key: std.crypto.SipKey,
+) -> u64 {
+    let counts = std.SecureMap.with_key<u16, u64>(sip_key)
     let left: u64 = 0
     let best: u64 = 0
     for right in 0..samples.len() {
         let rp = samples[right].port
-        let prev = counts.lookup(rp) ?? 0
+        let prev = counts.get_cloned(rp) ?? 0
         counts.insert(rp, prev + 1)
         while samples[right].ts - samples[left].ts > window_ns {
             let lp = samples[left].port
-            let lc = counts.lookup(lp) ?? 0
+            let lc = counts.get_cloned(lp) ?? 0
             if lc <= 1 {
                 let _ = counts.remove(lp)
             } else {
@@ -322,11 +342,16 @@ priv fn max_distinct_ports_in_window(samples: [PortSample], window_ns: u64) -> u
     best
 }
 
-priv fn detect_port_scan(events: [PacketEvent], cfg: ThreatConfig, mut out: Vec<ThreatFinding>) {
+priv fn detect_port_scan(
+    events: [PacketEvent],
+    cfg: ThreatConfig,
+    sip_key: std.crypto.SipKey,
+    mut out: Vec<ThreatFinding>,
+) {
     if cfg.port_scan_threshold == 0 || cfg.port_scan_window_ns == 0 {
         return
     }
-    let idx_map: Map<str, u64> = Map.new()
+    let idx_map = std.SecureMap.with_key<str, u64>(sip_key)
     let groups: Vec<PortGroup> = []
     for ev in events {
         if !is_tcp_syn_only(ev) {
@@ -355,7 +380,7 @@ priv fn detect_port_scan(events: [PacketEvent], cfg: ThreatConfig, mut out: Vec<
             if a.ts > b.ts { return .Greater }
             .Equal
         }
-        let peak = max_distinct_ports_in_window(g.samples, cfg.port_scan_window_ns)
+        let peak = max_distinct_ports_in_window(g.samples, cfg.port_scan_window_ns, sip_key)
         if peak >= cfg.port_scan_threshold {
             let sev = if peak >= cfg.port_scan_threshold * 3 { ThreatSeverity.High } else { ThreatSeverity.Medium }
             let score = if peak >= 50 { 1000 } else { (peak * 20).to_u32() }
@@ -371,14 +396,24 @@ priv fn detect_port_scan(events: [PacketEvent], cfg: ThreatConfig, mut out: Vec<
     }
 }
 
-/// Runs all deterministic threat and anomaly detectors across events and TLS certs.
-pub fn detect_threats(input: ThreatInput, cfg: ThreatConfig) -> Vec<ThreatFinding> {
+/// Runs all deterministic threat and anomaly detectors using an explicit `SipKey`
+/// for HashDoS-resistant grouping maps.
+pub fn detect_threats_with_key(
+    input: ThreatInput,
+    cfg: ThreatConfig,
+    sip_key: std.crypto.SipKey,
+) -> Vec<ThreatFinding> {
     let out: Vec<ThreatFinding> = []
     detect_cleartext_credentials(input.events, mut out)
     detect_dns_tunnelling(input.events, cfg, mut out)
-    detect_c2_beaconing(input.events, cfg, mut out)
-    detect_syn_flood(input.events, cfg, mut out)
-    detect_port_scan(input.events, cfg, mut out)
+    detect_c2_beaconing(input.events, cfg, sip_key, mut out)
+    detect_syn_flood(input.events, cfg, sip_key, mut out)
+    detect_port_scan(input.events, cfg, sip_key, mut out)
     detect_sketchy_certs(input.certs, mut out)
     out
+}
+
+/// Runs all deterministic threat and anomaly detectors across events and TLS certs.
+pub fn detect_threats(input: ThreatInput, cfg: ThreatConfig) -> Vec<ThreatFinding> {
+    detect_threats_with_key(input, cfg, default_threat_sip_key())
 }

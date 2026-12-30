@@ -23,6 +23,11 @@ pub const FORMAT_PCAPNG: u32 = 2
 
 pub const FLAG_TRUNCATED: u32 = 1
 
+// Optional 20-byte host seed envelope for `dissect_capture`:
+// 4-byte LE magic ("WLGS") followed by a 16-byte SipKey seed.
+pub const SEED_ENVELOPE_MAGIC_LE: u32 = 0x5347_4c57
+pub const SEED_ENVELOPE_LEN: u32 = 20
+
 // Matches commit 1dbf618 512 MiB / 36B u32 record bound so 250+ MiB small-frame captures fit.
 const MAX_SERIALISED_PACKETS: u64 = 119_304_646
 
@@ -171,7 +176,7 @@ priv struct CaptureReadError {
     pub fmt_code: u32,
 }
 
-priv fn read_and_parse_capture(ptr: u32, len: u32) -> Result<ParsedCaptureInput, CaptureReadError> needs { AbiRt } {
+priv fn read_magic_le_checked(ptr: u32, len: u32) -> Result<u32, CaptureReadError> needs { AbiRt } {
     if ptr == 0 || len == 0 {
         return .Err(CaptureReadError { status: STATUS_NULL_OR_EMPTY, fmt_code: FORMAT_UNKNOWN })
     }
@@ -183,7 +188,11 @@ priv fn read_and_parse_capture(ptr: u32, len: u32) -> Result<ParsedCaptureInput,
     if tag == 2 {
         return .Err(CaptureReadError { status: STATUS_TOO_SHORT, fmt_code: FORMAT_UNKNOWN })
     }
-    let magic_le: u32 = (packed_magic & 0xffff_ffff).to_u32()
+    .Ok((packed_magic & 0xffff_ffff).to_u32())
+}
+
+priv fn read_and_parse_capture(ptr: u32, len: u32) -> Result<ParsedCaptureInput, CaptureReadError> needs { AbiRt } {
+    let magic_le: u32 = read_magic_le_checked(ptr, len)?
     let .Some(detected_fmt) = detect_magic_format(magic_le) else {
         return .Err(CaptureReadError { status: STATUS_INVALID_MAGIC, fmt_code: FORMAT_UNKNOWN })
     }
@@ -301,15 +310,55 @@ priv fn build_session_json(
     }
 }
 
-priv fn dissect_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
-    let parsed = match read_and_parse_capture(ptr, len) {
-        .Ok(p) => p,
-        .Err(err) => return publish_json_error(err.status, err.fmt_code),
-    }
-    let sip_key = std.crypto.SipKey.from_bytes([
+priv struct SeededCaptureInput {
+    pub sip_key: std.crypto.SipKey,
+    pub parsed: ParsedCaptureInput,
+}
+
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
         0x57, 0x49, 0x52, 0x45, 0x47, 0x4c, 0x41, 0x53,
         0x53, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31,
     ])
+}
+
+priv fn read_dissect_input(ptr: u32, len: u32) -> Result<SeededCaptureInput, CaptureReadError> needs { AbiRt } {
+    let magic_le: u32 = read_magic_le_checked(ptr, len)?
+    if magic_le != SEED_ENVELOPE_MAGIC_LE {
+        let parsed = read_and_parse_capture(ptr, len)?
+        return .Ok(SeededCaptureInput { sip_key: default_sip_key(), parsed })
+    }
+    if len < SEED_ENVELOPE_LEN {
+        return .Err(CaptureReadError { status: STATUS_TOO_SHORT, fmt_code: FORMAT_UNKNOWN })
+    }
+    if len == SEED_ENVELOPE_LEN {
+        return .Err(CaptureReadError { status: STATUS_NULL_OR_EMPTY, fmt_code: FORMAT_UNKNOWN })
+    }
+    let seed_buf = std.bytes.Bytes.zeroed(16)
+    let seed_dst = seed_buf.slice_mut(0, 16)
+    if AbiRt.rt_copy_in(ptr + 4, mut seed_dst, 16) == 0 {
+        std.crypto.Wipe.wipe_in_place(mut seed_buf)
+        return .Err(CaptureReadError { status: STATUS_OUT_OF_BOUNDS, fmt_code: FORMAT_UNKNOWN })
+    }
+    let seed_arr: [u8; 16] = [0; 16]
+    let seed_view = seed_buf.view_of()
+    for i in 0..16 {
+        seed_arr[i] = seed_view[i]
+    }
+    let sip_key = std.crypto.SipKey.from_bytes(seed_arr)
+    std.crypto.Wipe.wipe_in_place(mut seed_arr)
+    std.crypto.Wipe.wipe_in_place(mut seed_buf)
+    let parsed = read_and_parse_capture(ptr + SEED_ENVELOPE_LEN, len - SEED_ENVELOPE_LEN)?
+    .Ok(SeededCaptureInput { sip_key, parsed })
+}
+
+priv fn dissect_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
+    let input = match read_dissect_input(ptr, len) {
+        .Ok(inp) => inp,
+        .Err(err) => return publish_json_error(err.status, err.fmt_code),
+    }
+    let sip_key = input.sip_key
+    let parsed = input.parsed
     let tracker = wireglass.dissect.session.SessionTracker.with_key(sip_key)
     let flow_keys: Vec<wireglass.dissect.session.FlowKey> = []
     let seen_flows = std.SecureMap.with_key<wireglass.dissect.session.FlowKey, bool>(sip_key)
@@ -395,4 +444,41 @@ test "MAX_CERT_CHAIN_LEN caps merged flow certificates at 32" {
     let .Some(st2) = tls_map.get_cloned(key) else { assert false
         return }
     assert st2.certificates.len() == 32
+}
+
+test "dissect_capture accepts host-supplied SipKey seed envelope" {
+    provide { DissectTestMemRt } {
+        let f0 = build_tcp_frame(b"\x0A\x00\x00\x01", b"\x0A\x00\x00\x02", 50000, 80, 1, 1, 0x18, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        let cap = build_pcap_from_frames([f0])
+        let seeds: [[u8; 16]] = [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]]
+        let ids: Vec<u64> = []
+        for seed in seeds {
+            let env = std.bytes.Bytes.new()
+            env.push_u32_le(SEED_ENVELOPE_MAGIC_LE)
+            env.push_bytes(seed[0..16])
+            env.push_bytes(cap.view_of())
+            let n = env.len().to_u32()
+            let p = alloc(n)
+            write_dissect_bytes(p, env.view_of())
+            let st = dissect_capture(p, n)
+            dealloc(p, n)
+            assert st == STATUS_OK
+            let j = read_dissect_result_str(result_ptr(), result_len())
+            let d = std.json.decode<DissectCaptureResultJson>(j) catch {
+                std.json.Bad => {
+                    assert false
+                    return
+                }
+            }
+            ids.push(d.sessions[0].flow_id)
+        }
+        assert ids.len() == 2 && ids[0] != 0 && ids[1] != 0 && ids[0] != ids[1]
+        let short_env = std.bytes.Bytes.new()
+        short_env.push_u32_le(SEED_ENVELOPE_MAGIC_LE)
+        short_env.push_bytes(b"\x01\x02\x03\x04")
+        let ps = alloc(short_env.len().to_u32())
+        write_dissect_bytes(ps, short_env.view_of())
+        assert dissect_capture(ps, short_env.len().to_u32()) == STATUS_TOO_SHORT
+        dealloc(ps, short_env.len().to_u32())
+    }
 }
