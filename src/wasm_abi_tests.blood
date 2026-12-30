@@ -253,3 +253,32 @@ test "wasm_abi handles null, empty, out-of-bounds, bad magic, and malformed head
         dealloc(cng_ptr, 12)
     }
 }
+
+test "MAX_CERT_CHAIN_LEN caps merged flow certificates at 32" {
+    assert MAX_CERT_CHAIN_LEN == 32
+    let sip_key = std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    let tls_map = std.SecureMap.with_key<wireglass.dissect.session.FlowKey, FlowTlsState>(sip_key)
+    let ip = wireglass.dissect.session.IpAddr.V4(wireglass.dissect.l2l3.Ipv4Addr { b0: 10, b1: 0, b2: 0, b3: 1 })
+    let key = wireglass.dissect.session.FlowKey { ip_a: ip, port_a: 1234, ip_b: ip, port_b: 443, proto: 6 }
+    let ts = wireglass.tls.X509Timestamp { unix_seconds: 0, raw: "" }
+    let cert = wireglass.tls.X509Certificate {
+        subject: "cn=test", issuer: "cn=ca", san: [], not_before: ts.clone(), not_after: ts,
+        public_key_type: .Ecdsa, public_key_oid: "", signature_algorithm: .EcdsaSha256, signature_algorithm_oid: "",
+    }
+    let certs: Vec<wireglass.tls.X509Certificate> = []
+    for _i in 0..35 { certs.push(cert.clone()) }
+    let posture = wireglass.tls.analyze_session(.None, .None, [], .Tcp, 0).posture
+    let res = wireglass.tls.TlsDissectionResult {
+        transport: .Tcp, records: [], handshakes: [], client_hello: .None, server_hello: .None,
+        hello_retry_request: .None, encrypted_extensions: .None, certificates: certs,
+        ja4: .None, ja4s: .None, posture,
+    }
+    merge_flow_tls(mut tls_map, key, move res.clone(), 100)
+    let .Some(st1) = tls_map.get_cloned(key) else { assert false
+        return }
+    assert st1.certificates.len() == 32
+    merge_flow_tls(mut tls_map, key, move res, 200)
+    let .Some(st2) = tls_map.get_cloned(key) else { assert false
+        return }
+    assert st2.certificates.len() == 32
+}

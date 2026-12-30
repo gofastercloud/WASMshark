@@ -5,6 +5,7 @@ typedef __SIZE_TYPE__ usize;
 
 static u32 g_result_ptr = 0u;
 static u32 g_result_len = 0u;
+static u32 g_result_cap = 0u;
 
 #if __SIZEOF_POINTER__ == 4
 
@@ -155,6 +156,7 @@ void wireglass_rt_dealloc(u32 ptr, u32 len) {
     if (ptr == g_result_ptr) {
         g_result_ptr = 0u;
         g_result_len = 0u;
+        g_result_cap = 0u;
     }
     raw_free(ptr, len);
 }
@@ -190,23 +192,49 @@ u32 wireglass_rt_write_span(u32 dst_ptr, const u8 *src, u32 len) {
 }
 #endif
 
+extern u32 wireglass_rt_parse_slice(const u8 *data, usize len);
+extern u32 wireglass_rt_dissect_slice(const u8 *data, usize len);
+
+u32 wireglass_rt_with_slice(u32 ptr, u32 len, u32 mode) {
+    if (!valid_span(ptr, len)) {
+        return 8u;
+    }
+    const u8 *data = ptr_at(ptr);
+    if (mode == 0u) {
+        return wireglass_rt_parse_slice(data, (usize)len);
+    }
+    return wireglass_rt_dissect_slice(data, (usize)len);
+}
+
 u32 wireglass_rt_publish_result(const u8 *src, u32 len) {
-    if (g_result_ptr != 0u) {
-        u32 old_p = g_result_ptr;
-        u32 old_l = g_result_len;
-        g_result_ptr = 0u;
-        g_result_len = 0u;
-        raw_free(old_p, old_l);
-    }
     if (src == (const u8 *)0 || len == 0u) {
+        if (g_result_ptr != 0u) {
+            u32 old_p = g_result_ptr;
+            u32 old_c = g_result_cap;
+            g_result_ptr = 0u;
+            g_result_len = 0u;
+            g_result_cap = 0u;
+            raw_free(old_p, old_c);
+        }
         return 0u;
     }
-    u32 out_ptr = raw_alloc(len);
-    if (out_ptr == 0u) {
-        return 0u;
+    if (g_result_ptr == 0u || len > g_result_cap) {
+        if (g_result_ptr != 0u) {
+            u32 old_p = g_result_ptr;
+            u32 old_c = g_result_cap;
+            g_result_ptr = 0u;
+            g_result_len = 0u;
+            g_result_cap = 0u;
+            raw_free(old_p, old_c);
+        }
+        u32 out_ptr = raw_alloc(len);
+        if (out_ptr == 0u) {
+            return 0u;
+        }
+        g_result_ptr = out_ptr;
+        g_result_cap = len;
     }
-    __builtin_memmove(ptr_at(out_ptr), src, (usize)len);
-    g_result_ptr = out_ptr;
+    __builtin_memmove(ptr_at(g_result_ptr), src, (usize)len);
     g_result_len = len;
     return 1u;
 }

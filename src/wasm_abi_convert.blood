@@ -2,9 +2,9 @@ namespace wireglass.wasm_abi
 
 // Dissection summary conversion, formatting, and per-flow TLS aggregation.
 
-const MAX_CERT_CHAIN_LEN: u64 = 32
+pub const MAX_CERT_CHAIN_LEN: u64 = 32
 
-priv struct FlowTlsState {
+pub struct FlowTlsState {
     pub client_hello: Option<wireglass.tls.ClientHello>,
     pub server_hello: Option<wireglass.tls.ServerHello>,
     pub encrypted_extensions: Option<wireglass.tls.EncryptedExtensions>,
@@ -50,7 +50,7 @@ priv fn format_ipv6(ip: wireglass.dissect.l2l3.Ipv6Addr) -> str {
     b.to_str() catch { std.Malformed => "" }
 }
 
-priv fn format_ip(ip: wireglass.dissect.session.IpAddr) -> str {
+pub fn format_ip(ip: wireglass.dissect.session.IpAddr) -> str {
     match ip {
         .V4(v4) => format_ipv4(v4),
         .V6(v6) => format_ipv6(v6),
@@ -61,7 +61,7 @@ priv fn convert_vlan(v: wireglass.dissect.l2l3.VlanTag) -> VlanJson {
     VlanJson { tpid: v.tpid, pcp: v.pcp, dei: v.dei, vid: v.vid }
 }
 
-priv fn convert_link(link: wireglass.dissect.pipeline.LinkSummary) -> LinkJson {
+pub fn convert_link(link: wireglass.dissect.pipeline.LinkSummary) -> LinkJson {
     let kind = match link.kind {
         .Ethernet => "ethernet",
         .LinuxSll => "linux_sll",
@@ -77,7 +77,7 @@ priv fn convert_link(link: wireglass.dissect.pipeline.LinkSummary) -> LinkJson {
     }
 }
 
-priv fn convert_network(net: wireglass.dissect.pipeline.NetworkSummary) -> Option<NetworkJson> {
+pub fn convert_network(net: wireglass.dissect.pipeline.NetworkSummary) -> Option<NetworkJson> {
     match net {
         .None => .None,
         .Arp(a) => .Some(.Arp(ArpJson {
@@ -103,7 +103,7 @@ priv fn convert_network(net: wireglass.dissect.pipeline.NetworkSummary) -> Optio
     }
 }
 
-priv fn convert_transport(tr: wireglass.dissect.pipeline.TransportSummary) -> Option<TransportJson> {
+pub fn convert_transport(tr: wireglass.dissect.pipeline.TransportSummary) -> Option<TransportJson> {
     match tr {
         .None => .None,
         .Tcp(t) => .Some(.Tcp(TcpJson {
@@ -152,7 +152,7 @@ priv fn convert_dns_rdata(rdata: wireglass.dissect.dns.DnsRdata) -> str {
     }
 }
 
-priv fn convert_app(move app: wireglass.dissect.pipeline.AppSummary) -> Option<AppJson> {
+pub fn convert_app(move app: wireglass.dissect.pipeline.AppSummary) -> Option<AppJson> {
     match app {
         .None => .None,
         .Http2Preface => .Some(.Http2Preface),
@@ -221,7 +221,7 @@ priv fn convert_app(move app: wireglass.dissect.pipeline.AppSummary) -> Option<A
     }
 }
 
-priv fn convert_diagnostics(diags: [wireglass.dissect.pipeline.DissectDiagnostic]) -> Vec<DiagnosticJson> {
+pub fn convert_diagnostics(diags: [wireglass.dissect.pipeline.DissectDiagnostic]) -> Vec<DiagnosticJson> {
     let out: Vec<DiagnosticJson> = []
     for d in diags {
         let layer = match d.layer {
@@ -293,7 +293,7 @@ priv fn build_tls_summary(
     }
 }
 
-priv fn packet_tls_summary(move t: wireglass.tls.TlsDissectionResult) -> TlsSummaryJson {
+pub fn packet_tls_summary(move t: wireglass.tls.TlsDissectionResult) -> TlsSummaryJson {
     let analysis = wireglass.tls.TlsSessionAnalysis {
         transport: t.transport, ja4: t.ja4, ja4s: t.ja4s, posture: t.posture,
     }
@@ -303,15 +303,28 @@ priv fn packet_tls_summary(move t: wireglass.tls.TlsDissectionResult) -> TlsSumm
     )
 }
 
-priv fn safe_ts_i64(ts_sec: u64) -> i64 {
+pub fn safe_ts_i64(ts_sec: u64) -> i64 {
     let max_u64: u64 = std.i64.MAX.to_u64()
     if ts_sec > max_u64 { std.i64.MAX } else { ts_sec.to_i64() }
 }
 
-priv fn merge_flow_tls(
+pub fn packet_tls_summary_borrowed(t: wireglass.tls.TlsDissectionResult) -> TlsSummaryJson {
+    let analysis = wireglass.tls.TlsSessionAnalysis {
+        transport: t.transport, ja4: t.ja4.clone(), ja4s: t.ja4s.clone(), posture: t.posture.clone(),
+    }
+    build_tls_summary(
+        move analysis,
+        t.client_hello,
+        t.server_hello,
+        t.encrypted_extensions,
+        t.certificates.len(),
+    )
+}
+
+pub fn merge_flow_tls(
     mut tls_map: std.SecureMap<wireglass.dissect.session.FlowKey, FlowTlsState>,
     key: wireglass.dissect.session.FlowKey,
-    t: wireglass.tls.TlsDissectionResult,
+    move t: wireglass.tls.TlsDissectionResult,
     ts_sec: i64,
 ) {
     let state: FlowTlsState = if tls_map.get_cloned(key) is .Some(existing) {
@@ -326,27 +339,28 @@ priv fn merge_flow_tls(
             now_unix_seconds: ts_sec,
         }
     }
-    if state.client_hello.is_none() && t.client_hello is .Some(ch) {
-        state.client_hello = .Some(ch.clone())
+    let transport = t.transport
+    if state.client_hello.is_none() && t.client_hello.is_some() {
+        state.client_hello = move t.client_hello
     }
-    if state.server_hello.is_none() && t.server_hello is .Some(sh) {
-        state.server_hello = .Some(sh.clone())
+    if state.server_hello.is_none() && t.server_hello.is_some() {
+        state.server_hello = move t.server_hello
     }
-    if state.encrypted_extensions.is_none() && t.encrypted_extensions is .Some(ee) {
-        state.encrypted_extensions = .Some(ee.clone())
+    if state.encrypted_extensions.is_none() && t.encrypted_extensions.is_some() {
+        state.encrypted_extensions = move t.encrypted_extensions
     }
-    for c in t.certificates {
+    for c in move t.certificates {
         if state.certificates.len() >= MAX_CERT_CHAIN_LEN {
             break
         }
-        state.certificates.push(c.clone())
+        state.certificates.push(move c)
     }
-    if t.transport == .Quic { state.transport = .Quic }
+    if transport == .Quic { state.transport = .Quic }
     if ts_sec > state.now_unix_seconds { state.now_unix_seconds = ts_sec }
     tls_map.insert(key, move state)
 }
 
-priv fn session_tls_summary(
+pub fn session_tls_summary(
     tls_map: std.SecureMap<wireglass.dissect.session.FlowKey, FlowTlsState>,
     key: wireglass.dissect.session.FlowKey,
 ) -> Option<TlsSummaryJson> {
