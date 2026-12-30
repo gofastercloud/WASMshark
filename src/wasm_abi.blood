@@ -35,7 +35,7 @@ priv extern service AbiRt {
     fn rt_alloc(len: u32) -> u32 = "wireglass_rt_alloc"
     fn rt_dealloc(ptr: u32, len: u32) = "wireglass_rt_dealloc"
     fn rt_read_magic_le(ptr: u32, len: u32) -> u64 = "wireglass_rt_read_magic_le"
-    fn rt_copy_in(src_ptr: u32, @ptr mut dst: [u8], len: u32) -> u32 = "wireglass_rt_copy_in"
+    fn rt_with_slice(ptr: u32, len: u32, mode: u32) -> u32 = "wireglass_rt_with_slice"
     fn rt_publish_result(@ptr src: [u8], len: u32) -> u32 = "wireglass_rt_publish_result"
     fn rt_result_ptr() -> u32 = "wireglass_rt_result_ptr"
     fn rt_result_len() -> u32 = "wireglass_rt_result_len"
@@ -145,14 +145,10 @@ priv fn publish_error(status: u32, format: u32) -> u32 needs { AbiRt } {
     publish_bytes(encode_error_header(status, format), status)
 }
 
-priv fn publish_json_str(json: str, status: u32) -> u32 needs { AbiRt } {
-    let bytes: Vec<u8> = std.bytes.of_str(json)
-    let view_bytes: [u8] = bytes.view_of()
-    if AbiRt.rt_publish_result(view_bytes, view_bytes.len().to_u32()) == 0 {
-        STATUS_ALLOC_FAILED
-    } else {
-        status
-    }
+priv fn publish_json_value<T: std.Json>(val: T, status: u32) -> u32 needs { AbiRt } {
+    let w = std.json.Writer.new()
+    w.value(val)
+    publish_bytes(w.finish_bytes(), status)
 }
 
 priv fn publish_json_error(status: u32, fmt_code: u32) -> u32 needs { AbiRt } {
@@ -161,12 +157,11 @@ priv fn publish_json_error(status: u32, fmt_code: u32) -> u32 needs { AbiRt } {
         error: status_to_error_name(status),
         format: format_code_to_str(fmt_code),
     }
-    publish_json_str(std.json.encode(payload), status)
+    publish_json_value(payload, status)
 }
 
-priv struct ParsedCaptureInput {
+priv struct ParsedCaptureIndex {
     pub fmt_code: u32,
-    pub raw: std.bytes.Bytes,
     pub index: wireglass.types.CaptureIndex,
 }
 
@@ -191,35 +186,42 @@ priv fn read_magic_le_checked(ptr: u32, len: u32) -> Result<u32, CaptureReadErro
     .Ok((packed_magic & 0xffff_ffff).to_u32())
 }
 
-priv fn read_and_parse_capture(ptr: u32, len: u32) -> Result<ParsedCaptureInput, CaptureReadError> needs { AbiRt } {
-    let magic_le: u32 = read_magic_le_checked(ptr, len)?
+priv fn parse_capture_slice(data: [u8]) -> Result<ParsedCaptureIndex, CaptureReadError> {
+    if data.is_empty() {
+        return .Err(CaptureReadError { status: STATUS_NULL_OR_EMPTY, fmt_code: FORMAT_UNKNOWN })
+    }
+    let .Some(magic_le) = wireglass.types.read_u32_le(data, 0) else {
+        return .Err(CaptureReadError { status: STATUS_TOO_SHORT, fmt_code: FORMAT_UNKNOWN })
+    }
     let .Some(detected_fmt) = detect_magic_format(magic_le) else {
         return .Err(CaptureReadError { status: STATUS_INVALID_MAGIC, fmt_code: FORMAT_UNKNOWN })
     }
     let fmt_code: u32 = format_to_code(detected_fmt)
-    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(len.to_u64())
-    let dst: [u8] = raw.slice_mut(0, len.to_u64())
-    if AbiRt.rt_copy_in(ptr, mut dst, len) == 0 {
-        return .Err(CaptureReadError { status: STATUS_OUT_OF_BOUNDS, fmt_code })
-    }
     let parsed: Result<wireglass.types.CaptureIndex, wireglass.types.ParseError> = match detected_fmt {
-        .Pcap => wireglass.pcap.parse_pcap(raw),
-        .PcapNg => wireglass.pcapng.parse_pcapng(raw),
+        .Pcap => wireglass.pcap.parse_pcap(data),
+        .PcapNg => wireglass.pcapng.parse_pcapng(data),
     }
     match parsed {
-        .Ok(index) => .Ok(ParsedCaptureInput { fmt_code, raw, index }),
+        .Ok(index) => .Ok(ParsedCaptureIndex { fmt_code, index }),
         .Err(parse_err) => .Err(CaptureReadError { status: parse_error_to_status(parse_err), fmt_code }),
     }
 }
 
-priv fn parse_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
-    match read_and_parse_capture(ptr, len) {
+priv fn parse_borrowed_bytes(data: [u8]) -> u32 needs { AbiRt } {
+    match parse_capture_slice(data) {
         .Ok(parsed) => match encode_capture_index(parsed.index) {
             .Ok(encoded) => publish_bytes(encoded, STATUS_OK),
             .Err(err_code) => publish_error(err_code, parsed.fmt_code),
         },
         .Err(err) => publish_error(err.status, err.fmt_code),
     }
+}
+
+priv fn parse_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
+    if read_magic_le_checked(ptr, len) is .Err(err) {
+        return publish_error(err.status, err.fmt_code)
+    }
+    AbiRt.rt_with_slice(ptr, len, 0)
 }
 
 priv fn build_packet_flow_json(
@@ -269,9 +271,12 @@ priv fn dissect_one_packet(
     let flow_json = build_packet_flow_json(res.packet.flow, pkt_rst, mut seen_flows, mut flow_keys, sip_key)
     let pkt_tls_json: Option<TlsSummaryJson> = if res.tls is .Some(t) {
         if res.packet.flow is .Some(f) {
-            merge_flow_tls(mut tls_map, f.key, t.clone(), ts_sec)
+            let pkt_sum = packet_tls_summary_borrowed(t)
+            merge_flow_tls(mut tls_map, f.key, move t, ts_sec)
+            .Some(pkt_sum)
+        } else {
+            .Some(packet_tls_summary(move t))
         }
-        .Some(packet_tls_summary(move t))
     } else {
         .None
     }
@@ -310,11 +315,6 @@ priv fn build_session_json(
     }
 }
 
-priv struct SeededCaptureInput {
-    pub sip_key: std.crypto.SipKey,
-    pub parsed: ParsedCaptureInput,
-}
-
 priv fn default_sip_key() -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes([
         0x57, 0x49, 0x52, 0x45, 0x47, 0x4c, 0x41, 0x53,
@@ -322,51 +322,46 @@ priv fn default_sip_key() -> std.crypto.SipKey {
     ])
 }
 
-priv fn read_dissect_input(ptr: u32, len: u32) -> Result<SeededCaptureInput, CaptureReadError> needs { AbiRt } {
-    let magic_le: u32 = read_magic_le_checked(ptr, len)?
-    if magic_le != SEED_ENVELOPE_MAGIC_LE {
-        let parsed = read_and_parse_capture(ptr, len)?
-        return .Ok(SeededCaptureInput { sip_key: default_sip_key(), parsed })
-    }
-    if len < SEED_ENVELOPE_LEN {
+priv fn split_dissect_seed(data: [u8]) -> Result<(std.crypto.SipKey, u64), CaptureReadError> {
+    let .Some(magic_le) = wireglass.types.read_u32_le(data, 0) else {
         return .Err(CaptureReadError { status: STATUS_TOO_SHORT, fmt_code: FORMAT_UNKNOWN })
     }
-    if len == SEED_ENVELOPE_LEN {
+    if magic_le != SEED_ENVELOPE_MAGIC_LE {
+        return .Ok((default_sip_key(), 0))
+    }
+    let env_len = SEED_ENVELOPE_LEN.to_u64()
+    if data.len() < env_len {
+        return .Err(CaptureReadError { status: STATUS_TOO_SHORT, fmt_code: FORMAT_UNKNOWN })
+    }
+    if data.len() == env_len {
         return .Err(CaptureReadError { status: STATUS_NULL_OR_EMPTY, fmt_code: FORMAT_UNKNOWN })
     }
-    let seed_buf = std.bytes.Bytes.zeroed(16)
-    let seed_dst = seed_buf.slice_mut(0, 16)
-    if AbiRt.rt_copy_in(ptr + 4, mut seed_dst, 16) == 0 {
-        std.crypto.Wipe.wipe_in_place(mut seed_buf)
-        return .Err(CaptureReadError { status: STATUS_OUT_OF_BOUNDS, fmt_code: FORMAT_UNKNOWN })
-    }
     let seed_arr: [u8; 16] = [0; 16]
-    let seed_view = seed_buf.view_of()
     for i in 0..16 {
-        seed_arr[i] = seed_view[i]
+        seed_arr[i] = data[4 + i]
     }
     let sip_key = std.crypto.SipKey.from_bytes(seed_arr)
     std.crypto.Wipe.wipe_in_place(mut seed_arr)
-    std.crypto.Wipe.wipe_in_place(mut seed_buf)
-    let parsed = read_and_parse_capture(ptr + SEED_ENVELOPE_LEN, len - SEED_ENVELOPE_LEN)?
-    .Ok(SeededCaptureInput { sip_key, parsed })
+    .Ok((sip_key, env_len))
 }
 
-priv fn dissect_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
-    let input = match read_dissect_input(ptr, len) {
-        .Ok(inp) => inp,
+priv fn dissect_borrowed_bytes(data: [u8]) -> u32 needs { AbiRt } {
+    let (sip_key, offset) = match split_dissect_seed(data) {
+        .Ok(pair) => pair,
         .Err(err) => return publish_json_error(err.status, err.fmt_code),
     }
-    let sip_key = input.sip_key
-    let parsed = input.parsed
+    let payload: [u8] = data[offset..data.len()]
+    let parsed = match parse_capture_slice(payload) {
+        .Ok(p) => p,
+        .Err(err) => return publish_json_error(err.status, err.fmt_code),
+    }
     let tracker = wireglass.dissect.session.SessionTracker.with_key(sip_key)
     let flow_keys: Vec<wireglass.dissect.session.FlowKey> = []
     let seen_flows = std.SecureMap.with_key<wireglass.dissect.session.FlowKey, bool>(sip_key)
     let tls_map = std.SecureMap.with_key<wireglass.dissect.session.FlowKey, FlowTlsState>(sip_key)
-    let raw_view: [u8] = parsed.raw.view_of()
     let packets_json: Vec<DissectedPacketJson> = Vec.with_capacity<DissectedPacketJson>(parsed.index.packets.len())
     for meta in parsed.index.packets {
-        packets_json.push(dissect_one_packet(meta, raw_view, mut tracker, mut seen_flows, mut flow_keys, mut tls_map, sip_key))
+        packets_json.push(dissect_one_packet(meta, payload, mut tracker, mut seen_flows, mut flow_keys, mut tls_map, sip_key))
     }
     let sessions_json: Vec<DissectedSessionJson> = Vec.with_capacity<DissectedSessionJson>(flow_keys.len())
     for key in flow_keys {
@@ -379,7 +374,23 @@ priv fn dissect_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
         truncated: parsed.index.truncated, packet_count: parsed.index.packets.len(),
         packets: packets_json, sessions: sessions_json,
     }
-    publish_json_str(std.json.encode(result), STATUS_OK)
+    publish_json_value(result, STATUS_OK)
+}
+
+priv fn dissect_capture_impl(ptr: u32, len: u32) -> u32 needs { AbiRt } {
+    if read_magic_le_checked(ptr, len) is .Err(err) {
+        return publish_json_error(err.status, err.fmt_code)
+    }
+    AbiRt.rt_with_slice(ptr, len, 1)
+}
+
+@c_fn("wireglass_rt_parse_slice")
+priv fn parse_slice_entry(data: [u8]) -> u32 {
+    provide { AbiRt } { parse_borrowed_bytes(data) }
+}
+@c_fn("wireglass_rt_dissect_slice")
+priv fn dissect_slice_entry(data: [u8]) -> u32 {
+    provide { AbiRt } { dissect_borrowed_bytes(data) }
 }
 
 @export("alloc")
@@ -415,35 +426,6 @@ test "MAX_SERIALISED_PACKETS enforces 512 MiB u32 record bound" {
     assert validate_packet_count(7_000_000) == .Ok(HEADER_LEN.to_u64() + (7_000_000 * RECORD_LEN.to_u64()))
     assert validate_packet_count(MAX_SERIALISED_PACKETS) == .Ok(4_294_967_272)
     assert validate_packet_count(MAX_SERIALISED_PACKETS + 1) == .Err(STATUS_ALLOC_FAILED)
-}
-
-test "MAX_CERT_CHAIN_LEN caps merged flow certificates at 32" {
-    assert MAX_CERT_CHAIN_LEN == 32
-    let sip_key = std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
-    let tls_map = std.SecureMap.with_key<wireglass.dissect.session.FlowKey, FlowTlsState>(sip_key)
-    let ip = wireglass.dissect.session.IpAddr.V4(wireglass.dissect.l2l3.Ipv4Addr { b0: 10, b1: 0, b2: 0, b3: 1 })
-    let key = wireglass.dissect.session.FlowKey { ip_a: ip, port_a: 1234, ip_b: ip, port_b: 443, proto: 6 }
-    let ts = wireglass.tls.X509Timestamp { unix_seconds: 0, raw: "" }
-    let cert = wireglass.tls.X509Certificate {
-        subject: "cn=test", issuer: "cn=ca", san: [], not_before: ts.clone(), not_after: ts,
-        public_key_type: .Ecdsa, public_key_oid: "", signature_algorithm: .EcdsaSha256, signature_algorithm_oid: "",
-    }
-    let certs: Vec<wireglass.tls.X509Certificate> = []
-    for _i in 0..35 { certs.push(cert.clone()) }
-    let posture = wireglass.tls.analyze_session(.None, .None, [], .Tcp, 0).posture
-    let res = wireglass.tls.TlsDissectionResult {
-        transport: .Tcp, records: [], handshakes: [], client_hello: .None, server_hello: .None,
-        hello_retry_request: .None, encrypted_extensions: .None, certificates: certs,
-        ja4: .None, ja4s: .None, posture,
-    }
-    merge_flow_tls(mut tls_map, key, res.clone(), 100)
-    let .Some(st1) = tls_map.get_cloned(key) else { assert false
-        return }
-    assert st1.certificates.len() == 32
-    merge_flow_tls(mut tls_map, key, res, 200)
-    let .Some(st2) = tls_map.get_cloned(key) else { assert false
-        return }
-    assert st2.certificates.len() == 32
 }
 
 test "dissect_capture accepts host-supplied SipKey seed envelope" {

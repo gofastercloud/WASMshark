@@ -24,68 +24,65 @@ pub struct FlowKey {
     pub proto: u8,
 }
 
-priv fn push_ip_bytes(mut buf: std.bytes.Bytes, ip: IpAddr) {
+priv fn write_u16_be(mut dst: [u8; 39], at: u64, v: u16) -> u64 {
+    dst[at] = (v >> 8).to_u8()
+    dst[at + 1] = (v & 0xff).to_u8()
+    at + 2
+}
+
+priv fn write_u64_be(mut dst: [u8; 39], at: u64, v: u64) -> u64 {
+    for i in 0..8 {
+        dst[at + i] = ((v >> ((7 - i) * 8)) & 0xff).to_u8()
+    }
+    at + 8
+}
+
+priv fn write_ip_bytes(mut dst: [u8; 39], at: u64, ip: IpAddr) -> u64 {
     match ip {
         .V4(v4) => {
-            buf.push_byte(0x04)
-            buf.push_byte(v4.b0)
-            buf.push_byte(v4.b1)
-            buf.push_byte(v4.b2)
-            buf.push_byte(v4.b3)
+            dst[at] = 0x04
+            dst[at + 1] = v4.b0
+            dst[at + 2] = v4.b1
+            dst[at + 3] = v4.b2
+            dst[at + 4] = v4.b3
+            at + 5
         }
         .V6(v6) => {
-            buf.push_byte(0x06)
-            buf.push_u64_be(v6.hi)
-            buf.push_u64_be(v6.lo)
+            dst[at] = 0x06
+            let next = write_u64_be(mut dst, at + 1, v6.hi)
+            write_u64_be(mut dst, next, v6.lo)
         }
     }
 }
 
 impl std.SipHash for FlowKey {
     fn sip_hash(x: FlowKey, key: std.crypto.SipKey) -> u64 {
-        let buf = std.bytes.Bytes.with_capacity(39)
-        push_ip_bytes(mut buf, x.ip_a)
-        buf.push_u16_be(x.port_a)
-        push_ip_bytes(mut buf, x.ip_b)
-        buf.push_u16_be(x.port_b)
-        buf.push_byte(x.proto)
-        key.hash13(buf.view_of())
+        let buf: [u8; 39] = [0; 39]
+        let pos = write_ip_bytes(mut buf, 0, x.ip_a)
+        pos = write_u16_be(mut buf, pos, x.port_a)
+        pos = write_ip_bytes(mut buf, pos, x.ip_b)
+        pos = write_u16_be(mut buf, pos, x.port_b)
+        buf[pos] = x.proto
+        pos += 1
+        key.hash13(buf[0..pos])
     }
-}
-
-priv fn compare_u8(a: u8, b: u8) -> Ordering {
-    if a < b { return .Less }
-    if a > b { return .Greater }
-    .Equal
-}
-
-priv fn compare_u16(a: u16, b: u16) -> Ordering {
-    if a < b { return .Less }
-    if a > b { return .Greater }
-    .Equal
-}
-
-priv fn compare_u64(a: u64, b: u64) -> Ordering {
-    if a < b { return .Less }
-    if a > b { return .Greater }
-    .Equal
 }
 
 priv fn compare_ip(a: IpAddr, b: IpAddr) -> Ordering {
     match (a, b) {
         (.V4(va), .V4(vb)) => {
-            let c0 = compare_u8(va.b0, vb.b0)
+            let c0 = std.Ord.cmp(va.b0, vb.b0)
             if c0 != .Equal { return c0 }
-            let c1 = compare_u8(va.b1, vb.b1)
+            let c1 = std.Ord.cmp(va.b1, vb.b1)
             if c1 != .Equal { return c1 }
-            let c2 = compare_u8(va.b2, vb.b2)
+            let c2 = std.Ord.cmp(va.b2, vb.b2)
             if c2 != .Equal { return c2 }
-            compare_u8(va.b3, vb.b3)
+            std.Ord.cmp(va.b3, vb.b3)
         }
         (.V6(va), .V6(vb)) => {
-            let chi = compare_u64(va.hi, vb.hi)
+            let chi = std.Ord.cmp(va.hi, vb.hi)
             if chi != .Equal { return chi }
-            compare_u64(va.lo, vb.lo)
+            std.Ord.cmp(va.lo, vb.lo)
         }
         (.V4(_), .V6(_)) => .Less,
         (.V6(_), .V4(_)) => .Greater,
@@ -97,7 +94,7 @@ priv fn compare_endpoint(ip_a: IpAddr, port_a: u16, ip_b: IpAddr, port_b: u16) -
     if cip != .Equal {
         return cip
     }
-    compare_u16(port_a, port_b)
+    std.Ord.cmp(port_a, port_b)
 }
 
 /// Normalizes `(src_ip, dst_ip, proto, src_port, dst_port)` into a canonical `FlowKey`.

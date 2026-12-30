@@ -122,16 +122,6 @@ pub fn PacketRow.posture_tone(row: PacketRow) -> ui.kit.BadgeTone {
     }
 }
 
-priv fn ascii_lower_str(s: str) -> str {
-    let out: str = ""
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
-        out.push(std.text.from_utf8_slice([lb]) catch { std.Malformed => "?" })
-    }
-    out
-}
-
 priv fn row_matches_token(row: PacketRow, tok: str) -> bool {
     if tok.is_empty() { return true }
     if tok == "anomaly" {
@@ -140,11 +130,11 @@ priv fn row_matches_token(row: PacketRow, tok: str) -> bool {
     if tok == "handshake" { return row.is_handshake }
     if tok.starts_with("proto:") {
         let want = tok[6..tok.len()]
-        return ascii_lower_str(row.proto_label()) == want
+        return std.text.ascii_lower_str(row.proto_label()) == want
     }
     if tok.starts_with("posture:") {
         let want = tok[8..tok.len()]
-        return ascii_lower_str(row.posture_label()) == want
+        return std.text.ascii_lower_str(row.posture_label()) == want
     }
     if tok.starts_with("frame:") {
         let want = tok[6..tok.len()]
@@ -152,19 +142,19 @@ priv fn row_matches_token(row: PacketRow, tok: str) -> bool {
     }
     let frame_txt = "${row.frame_number}"
     frame_txt == tok
-        || ascii_lower_str(row.proto_label()).contains(tok)
-        || ascii_lower_str(row.posture_label()).contains(tok)
-        || ascii_lower_str(row.src_endpoint).contains(tok)
-        || ascii_lower_str(row.dst_endpoint).contains(tok)
-        || ascii_lower_str(row.info).contains(tok)
-        || ascii_lower_str(row.asn_label).contains(tok)
+        || std.text.ascii_lower_str(row.proto_label()).contains(tok)
+        || std.text.ascii_lower_str(row.posture_label()).contains(tok)
+        || std.text.ascii_lower_str(row.src_endpoint).contains(tok)
+        || std.text.ascii_lower_str(row.dst_endpoint).contains(tok)
+        || std.text.ascii_lower_str(row.info).contains(tok)
+        || std.text.ascii_lower_str(row.asn_label).contains(tok)
 }
 
 /// Evaluate whether `row` matches a whitespace-separated cockpit filter query.
 pub fn PacketRow.matches_filter(row: PacketRow, query: str) -> bool {
     let trimmed = query.trim()
     if trimmed.is_empty() { return true }
-    let lowered = ascii_lower_str(trimmed)
+    let lowered = std.text.ascii_lower_str(trimmed)
     let tokens = lowered.split(" ")
     for tok in tokens {
         let t = tok.trim()
@@ -221,27 +211,18 @@ priv fn compare_rows(a: PacketRow, b: PacketRow, col: SortColumn) -> Ordering {
 pub fn sort_packet_indices(
     rows: [PacketRow], mut indices: Vec<u64>, col: SortColumn, dir: SortDirection,
 ) {
-    let n = indices.len()
-    for i in 1..n {
-        let pick = indices[i]
-        let j = i
-        while j > 0 {
-            let prev = indices[j - 1]
-            let raw = compare_rows(rows[prev], rows[pick], col)
-            let ord: Ordering = if dir == .Desc {
-                match raw { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
-            } else {
-                raw
-            }
-            let tie = ord == .Equal && rows[prev].frame_number > rows[pick].frame_number
-            if ord == .Greater || tie {
-                indices[j] = prev
-                j -= 1
-            } else {
-                break
-            }
+    indices.sort_by { a, b =>
+        let raw = compare_rows(rows[a], rows[b], col)
+        let ord: Ordering = if dir == .Desc {
+            match raw { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+        } else {
+            raw
         }
-        indices[j] = pick
+        if ord == .Equal {
+            cmp_u64(rows[a].frame_number, rows[b].frame_number)
+        } else {
+            ord
+        }
     }
 }
 
